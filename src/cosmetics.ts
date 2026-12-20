@@ -58,10 +58,10 @@ export function admitLoadout(
   return result;
 }
 
-/** Serves a versioned catalog whose ETag binds every item and asset digest. */
+/** Serves a versioned catalog whose ETag binds every item and asset digest; any site may read it, such as the store's previews. */
 export async function catalogResponse(bucket?: R2Bucket): Promise<Response> {
   const { body, etag } = await encodedCatalog(bucket ? await loadCatalog(bucket) : catalog);
-  return new Response(body, { headers: { ETag: etag, "Content-Type": "application/json" } });
+  return new Response(body, { headers: { ETag: etag, "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } });
 }
 
 /** Applies conditional GETs after cache lookup, so cold and cached catalog responses share ETag behavior. */
@@ -85,6 +85,6 @@ export async function assetResponse(hash: string, bucket: R2Bucket): Promise<Res
   return new Response(object.body, { headers: {
     "Content-Type": entry.kind === "texture" ? "image/png" : "application/json",
     ETag: `"${hash}"`,
-    "X-Content-Type-Options": "nosniff", Link: `<${entry.license}>; rel="license"`,
+    "X-Content-Type-Options": "nosniff", Link: `<${entry.license}>; rel="license"`, "Access-Control-Allow-Origin": "*",
   } });
 }
