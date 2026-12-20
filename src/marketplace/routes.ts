@@ -8,7 +8,7 @@ import { clip, malformedText } from "./policy";
 import { USERNAME_RULES, linkCode, normalizeLinkCode, randomToken, sha256Base64Url } from "./auth";
 import { authorizeUrl, googleIdentity } from "./google";
 import { MAX_RETURN_TO, OAUTH_STATE_MS, openSignIn, sealSignIn } from "./oauth-state";
-import { PLAYER_SESSION_MS, anonymousResult, type Caller, type MarketCall, type MarketResult, type MediaFile } from "./store";
+import { SESSION_MS, anonymousResult, type Caller, type MarketCall, type MarketResult, type MediaFile } from "./store";
 import { BodyLimitError, MAX_IMAGES, MAX_UPLOAD_BYTES, imageType, readLimited, sha256, storeComponentIcon } from "./uploads";
 import { isMarketplaceUpdateQuery } from "./updates";
 import { OFFICIAL_SLUG } from "./official";
@@ -186,7 +186,7 @@ marketplaceRoutes.get("/auth/google/callback", async (c) => {
     console.error("Google sign-in was refused by the store:", signedIn.status);
     return back("failed");
   }
-  setCookie(c, SESSION_COOKIE, token, { prefix: "host", httpOnly: true, sameSite: "Lax", maxAge: PLAYER_SESSION_MS / 1000 });
+  setCookie(c, SESSION_COOKIE, token, { prefix: "host", httpOnly: true, sameSite: "Lax", maxAge: SESSION_MS / 1000 });
   return back();
 });
 

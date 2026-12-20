@@ -8,7 +8,7 @@ export const USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
 export function authorizeUrl(clientId: string, redirectUri: string, state: string, challenge: string): string {
   const url = new URL(AUTHORIZE_URL);
   url.search = new URLSearchParams({ client_id: clientId, response_type: "code", redirect_uri: redirectUri,
-    scope: "openid email", state, code_challenge: challenge, code_challenge_method: "S256", prompt: "select_account" }).toString();
+    scope: "openid email", state, code_challenge: challenge, code_challenge_method: "S256" }).toString();
   return url.toString();
 }
 
