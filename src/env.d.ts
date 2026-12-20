@@ -13,6 +13,10 @@ declare namespace Cloudflare {
     MARKETPLACE_ORIGIN?: string; // the website origin allowed to call marketplace routes with credentials
     GOOGLE_CLIENT_ID?: string; // Google web OAuth client ID
     OWNER_EMAILS?: string; // comma-separated verified account emails that hold the owner role
+    // Cosmetic shop, closed (503) until all three are set.
+    PAYNOW_STORE_ID?: string; // PayNow store ID, from the store's settings
+    PAYNOW_API_KEY?: string; // PayNow API key with customer, checkout, product and order access
+    PAYNOW_WEBHOOK_SECRETS?: string; // comma-separated signing secrets of the PayNow webhooks pointed at /v1/shop/paynow/webhook
   }
 }
 interface Env {
@@ -27,4 +31,7 @@ interface Env {
   MARKETPLACE_ORIGIN?: string;
   GOOGLE_CLIENT_ID?: string;
   OWNER_EMAILS?: string;
+  PAYNOW_STORE_ID?: string;
+  PAYNOW_API_KEY?: string;
+  PAYNOW_WEBHOOK_SECRETS?: string;
 }

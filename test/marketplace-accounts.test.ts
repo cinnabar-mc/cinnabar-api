@@ -79,7 +79,7 @@ describe("Cinnabar accounts", () => {
     const profile = { sub: "returning-account", name: "Returning Player", email: "returning@test.invalid", email_verified: true };
     const first = await browser(profile), second = await browser(profile);
     expect(first.me).toEqual({ account: { id: expect.any(String), username: null, email: profile.email,
-      role: "player", suspended: false, xbox: null }, library: [], csrf: expect.any(String), game_online: false });
+      role: "player", suspended: false, xbox: null }, library: [], csrf: expect.any(String), game_online: false, owned_cosmetics: [] });
     expect(first.me.account.id).toMatch(/^[0-9a-f-]{36}$/);
     expect(second.me.account.id).toBe(first.me.account.id);
     expect(second.session).not.toBe(first.session);

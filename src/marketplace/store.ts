@@ -415,6 +415,16 @@ export class MarketplaceStore {
       library: this.library(id), csrf: session.csrf, game_online: false });
   }
 
+  /** The signed-in, unsuspended writer and the Xbox account a purchase delivers to. */
+  buyer(caller: Caller, now: number): MarketResult {
+    const session = this.writer(caller, now);
+    if ("status" in session) return session;
+    if (session.account.suspended) return fail(403, "Your account is suspended.");
+    const xbox = this.xbox(session.account.id);
+    if (!xbox) return fail(409, "Link your Xbox account in Cinnabar first.");
+    return ok({ account_id: session.account.id, xbox });
+  }
+
   /** Sets a handle once, with at most five attempts per account per ten minutes, including invalid or taken names. */
   setUsername(caller: Caller, input: unknown, now: number): MarketResult {
     const session = this.writer(caller, now);
@@ -1085,7 +1095,7 @@ export type MarketCall = Caller & (
   | { op: "role"; body: unknown } | { op: "suspend"; body: unknown } | { op: "asset"; sha256: string }
   | { op: "media"; sha256: string } | { op: "private-media"; id: number; sha256: string }
   | { op: "signin"; identity: ProviderIdentity; newSession: string; newCsrf: string }
-  | { op: "link-code"; codeHash: string } | { op: "unlink" } | { op: "username"; body: unknown }
+  | { op: "link-code"; codeHash: string } | { op: "unlink" } | { op: "username"; body: unknown } | { op: "buyer" }
 );
 
 /**
@@ -1093,7 +1103,7 @@ export type MarketCall = Caller & (
  * the same answer from them. A test checks every one against the Hub's actual anonymous answer.
  */
 export const SESSION_OPS = ["me", "mine", "signout", "username", "link-code", "unlink", "send", "remove", "report", "upload-auth", "precheck", "submit", "version",
-  "decide", "pull", "hide", "resolve", "role", "suspend", "queue", "reports", "people", "audit", "private-media",
+  "decide", "pull", "hide", "resolve", "role", "suspend", "queue", "reports", "people", "audit", "private-media", "buyer",
 ] as const satisfies readonly MarketCall["op"][];
 
 /**
@@ -1102,7 +1112,7 @@ export const SESSION_OPS = ["me", "mine", "signout", "username", "link-code", "u
  */
 export function anonymousResult(op: MarketCall["op"]): MarketResult | null {
   if (!(SESSION_OPS as readonly string[]).includes(op)) return null;
-  if (op === "me") return ok({ account: null, library: [], csrf: null, game_online: false });
+  if (op === "me") return ok({ account: null, library: [], csrf: null, game_online: false, owned_cosmetics: [] });
   if (op === "signout") return ok({});
   if (op === "private-media") return fail(404, NO_SUCH_IMAGE);
   return fail(401, SIGN_IN_FIRST);
@@ -1115,6 +1125,7 @@ export function handle(store: MarketplaceStore, call: MarketCall, now: number): 
     case "username": return store.setUsername(call, call.body, now);
     case "link-code": return store.issueLinkCode(call, call.codeHash, now);
     case "unlink": return store.unlinkXbox(call, now);
+    case "buyer": return store.buyer(call, now);
     case "mods": return store.mods();
     case "mod": return store.mod(call.slug);
     case "release": return store.release(call.slug, call.version, call.sha256);

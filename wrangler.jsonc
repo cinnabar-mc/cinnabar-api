@@ -23,6 +23,8 @@
     "MARKETPLACE_ORIGIN": "https://cinnabar.gg",
     "GOOGLE_CLIENT_ID": "662205004327-ea4m7qoli4fdnulrcash7q9in385s557.apps.googleusercontent.com",
     "OWNER_EMAILS": "google@restartfu.com",
+    // The PayNow store selling restricted cosmetics; the API key and webhook secrets are Worker secrets.
+    "PAYNOW_STORE_ID": "638518234768736256",
     // The authorization service's OIDC issuer for Minecraft multiplayer tokens.
     "ISSUER": "https://authorization.franchise.minecraft-services.net/"
   },

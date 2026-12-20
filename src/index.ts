@@ -9,6 +9,7 @@ import { uploadModAsset, downloadModAsset } from "./mod-assets";
 import { isChannel, isModHostRevisionsRequest, isReleaseHookRequest } from "./protocol";
 import { hubFor } from "./routing";
 import { marketplaceRoutes } from "./marketplace/routes";
+import { shopRoutes } from "./shop";
 import { DEFAULT_HISTORY_RANGE, HISTORY_RANGES, loadHistory, snapshotHistory, type HistoryRange } from "./history-snapshot";
 
 export { Hub } from "./hub";
@@ -186,6 +187,7 @@ async function publishOfficial(body: ModRelease, env: Env): Promise<204 | 403 | 
 }
 
 app.route("/v1", marketplaceRoutes);
+app.route("/v1", shopRoutes);
 
 app.get("/v1/connect", (c) => {
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket") return c.body(null, 426, { Upgrade: "websocket" });

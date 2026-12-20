@@ -1406,7 +1406,7 @@ describe("anonymous load, sign-in state and moderation probes", () => {
       expect(await hub().marketplace(call), op).toEqual(anonymousResult(op));
     }
     expect(anonymousResult("mods")).toBeNull();
-    expect(anonymousResult("me")).toEqual({ status: 200, body: { account: null, library: [], csrf: null, game_online: false } });
+    expect(anonymousResult("me")).toEqual({ status: 200, body: { account: null, library: [], csrf: null, game_online: false, owned_cosmetics: [] } });
   });
 
   it("answers anonymous session-only routes without calling the Hub", async () => {
@@ -1438,7 +1438,7 @@ describe("anonymous load, sign-in state and moderation probes", () => {
       expect(answered.headers.get("Cache-Control"), path).toMatch(/no-store/);
     }
     // Through the whole Worker, an anonymous browser still sees the signed-out shape the website expects.
-    expect(await (await api("/me")).json()).toEqual({ account: null, library: [], csrf: null, game_online: false });
+    expect(await (await api("/me")).json()).toEqual({ account: null, library: [], csrf: null, game_online: false, owned_cosmetics: [] });
     expect(await (await api("/staff/queue")).json()).toEqual({ error: "Sign in to Cinnabar first." });
   });
 
