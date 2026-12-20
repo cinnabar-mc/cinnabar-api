@@ -73,6 +73,7 @@ describe("static cosmetic assets", () => {
         expect(values.filter((value) => value.startsWith("Link:"))).toEqual([`Link: <${asset.license}>; rel="license"`]);
         expect(values).toContain("Cache-Control: public, max-age=31536000, immutable");
         expect(values).toContain("X-Content-Type-Options: nosniff");
+        expect(values).toContain("Access-Control-Allow-Origin: *");
       }
     }
     expect(files.filter(({ asset }) => asset.license !== LICENSE)).toHaveLength(3);
@@ -80,7 +81,7 @@ describe("static cosmetic assets", () => {
     const capped = staticRules([...others, ...common.slice(0, 10)]);
     expect(capped.headers.trim().split(/\n(?=\/)/)).toHaveLength(100);
     expect(capped.files).toHaveLength(10 + 49);
-    expect(staticRules([])).toEqual({ files: [], headers: `/${STATIC_ASSET_PREFIX}*\n  Cache-Control: public, max-age=31536000, immutable\n  X-Content-Type-Options: nosniff\n`, redirects: "" });
+    expect(staticRules([])).toEqual({ files: [], headers: `/${STATIC_ASSET_PREFIX}*\n  Cache-Control: public, max-age=31536000, immutable\n  X-Content-Type-Options: nosniff\n  Access-Control-Allow-Origin: *\n`, redirects: "" });
   });
 
   it("verifies both size and digest", async () => {

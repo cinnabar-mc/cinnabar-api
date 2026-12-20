@@ -68,7 +68,7 @@ export function staticRules(assets: readonly StaticAsset[]): { files: StaticFile
     files.push({ asset, path: `${STATIC_FILE_PREFIX}${index}/${asset.sha256}.${asset.kind === "texture" ? "png" : "json"}` });
   }
   const rule = (path: string, license?: string, detach = false) =>
-    `${path}\n${detach ? "  ! Link\n" : `  Cache-Control: ${IMMUTABLE}\n  X-Content-Type-Options: nosniff\n`}` +
+    `${path}\n${detach ? "  ! Link\n" : `  Cache-Control: ${IMMUTABLE}\n  X-Content-Type-Options: nosniff\n  Access-Control-Allow-Origin: *\n`}` +
     (license === undefined ? "" : `  Link: <${license}>; rel="license"\n`);
   let headers = rule(`/${STATIC_ASSET_PREFIX}*`, common);
   headers += licenses.map((license, index) => rule(`/${STATIC_FILE_PREFIX}${index}/*`, license)).join("");

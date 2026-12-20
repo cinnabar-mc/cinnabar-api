@@ -12,6 +12,7 @@ import { signText } from "./marketplace/signing";
 import { reusableRevocations, type SignedRevocations } from "./marketplace/revocations";
 import { PresenceHistory } from "./presence-history";
 import { LoginRewards, type LoginReward } from "./login-rewards";
+import { ShopOrders } from "./shop-orders";
 import { count } from "./metrics";
 import { IssuerUnavailable, encodeBase64Url, identityUuid, issuerKeys, verifyProof } from "./identity";
 import {
@@ -115,6 +116,7 @@ export class Hub extends DurableObject<Env> {
   private revocationMemo: SignedRevocations | null = null;
   private readonly entitlements = new Map<string, Set<string>>();
   private readonly loginRewards: LoginRewards;
+  private readonly shopOrders: ShopOrders;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -128,6 +130,7 @@ export class Hub extends DurableObject<Env> {
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS lookup_budgets_expiry ON lookup_budgets (updated_at)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS cosmetic_entitlements (xuid TEXT NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY (xuid, item_id))");
     this.loginRewards = new LoginRewards(ctx.storage);
+    this.shopOrders = new ShopOrders(ctx.storage.sql);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS hub_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     ctx.storage.sql.exec("INSERT OR IGNORE INTO hub_config (key, value) VALUES ('ip_salt', ?)", crypto.randomUUID());
     this.ipSalt = ctx.storage.sql.exec<{ value: string }>("SELECT value FROM hub_config WHERE key = 'ip_salt'").one().value;
@@ -629,9 +632,14 @@ export class Hub extends DurableObject<Env> {
   async marketplace(call: MarketCall): Promise<MarketResult> {
     const result = this.ctx.storage.transactionSync(() => handle(this.market, call, Date.now()));
     if ((call.op === "me" || call.op === "username") && result.status === 200) {
-      const account = (result.body as { account: { xbox: { xuid: string } | null } | null }).account;
-      (result.body as { game_online: boolean }).game_online = !!account?.xbox && [...(this.byXuid.get(account.xbox.xuid) ?? [])]
-        .some((ws) => this.sessions.get(ws)?.stage === "ready");
+      const body = result.body as { account: { xbox: { xuid: string } | null } | null; game_online: boolean; owned_cosmetics: string[] };
+      const xbox = body.account?.xbox;
+      body.game_online = !!xbox && [...(this.byXuid.get(xbox.xuid) ?? [])].some((ws) => this.sessions.get(ws)?.stage === "ready");
+      body.owned_cosmetics = xbox ? this.ownedCosmetics(xbox.xuid) : [];
+    }
+    if (call.op === "buyer" && result.status === 200) {
+      const body = result.body as { xbox: { xuid: string }; owned_cosmetics: string[] };
+      body.owned_cosmetics = this.ownedCosmetics(body.xbox.xuid);
     }
     if (result.approved !== undefined) {
       const published = await this.publishMod(result.approved);
@@ -741,15 +749,7 @@ export class Hub extends DurableObject<Env> {
     this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS, Date.now(), true);
     if (!this.cosmeticCatalog.items.some((item) => item.id === itemId && !item.free)) return null;
     const revoked = this.loginRewards.stop(itemId);
-    for (const xuid of revoked) {
-      this.entitlements.delete(xuid);
-      const items = this.ownedCosmetics(xuid);
-      for (const ws of this.byXuid.get(xuid) ?? []) {
-        send(ws, { type: "cosmetic_ownership", owned_cosmetics: items });
-        const state = this.sessions.get(ws);
-        if (state?.stage === "ready") this.broadcastLoadout(state);
-      }
-    }
+    for (const xuid of revoked) this.refreshOwnership(xuid);
     return { item_id: itemId, revoked_accounts: revoked.length };
   }
 
@@ -775,6 +775,25 @@ export class Hub extends DurableObject<Env> {
         else this.ctx.storage.sql.exec("DELETE FROM cosmetic_entitlements WHERE xuid = ? AND item_id = ?", xuid, id);
       }
     });
+    return this.refreshOwnership(xuid);
+  }
+
+  /**
+   * Delivers a completed shop order's restricted catalog items, or withdraws a refunded or charged-back one, once per
+   * change, and updates the account's connected clients. Items no longer in the catalog as restricted are not granted.
+   */
+  async applyShopOrder(orderId: string, xuid: string, items: string[], delivered: boolean): Promise<void> {
+    this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS);
+    const restricted = new Set(this.cosmeticCatalog.items.filter((item) => !item.free).map((item) => item.id));
+    const now = Date.now();
+    const changed = this.ctx.storage.transactionSync(() => delivered
+      ? this.shopOrders.deliver(orderId, xuid, [...new Set(items)].filter((id) => restricted.has(id)), now) ? xuid : null
+      : this.shopOrders.withdraw(orderId, now));
+    if (changed) this.refreshOwnership(changed);
+  }
+
+  /** Rereads an account's grants and sends them, with its reconciled loadout, to every connected socket. */
+  private refreshOwnership(xuid: string): string[] {
     this.entitlements.delete(xuid);
     const items = this.ownedCosmetics(xuid);
     for (const ws of this.byXuid.get(xuid) ?? []) {

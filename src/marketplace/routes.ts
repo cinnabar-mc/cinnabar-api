@@ -30,7 +30,7 @@ const REVOCATIONS_CACHE = "public, max-age=60";
 type Ctx = Context<{ Bindings: Env }>;
 
 /** The configured website origin, normalised, or null while the marketplace's web access is unconfigured. */
-function siteOrigin(env: Env): string | null {
+export function siteOrigin(env: Env): string | null {
   try {
     return env.MARKETPLACE_ORIGIN ? new URL(env.MARKETPLACE_ORIGIN).origin : null;
   } catch {
@@ -39,13 +39,13 @@ function siteOrigin(env: Env): string | null {
 }
 
 /** The caller's session hash and CSRF header, read from the request. */
-async function caller(c: Ctx): Promise<Caller> {
+export async function caller(c: Ctx): Promise<Caller> {
   const token = getCookie(c, SESSION_COOKIE, "host");
   return { session: token ? await sha256Base64Url(token) : undefined, csrf: c.req.header(CSRF_HEADER) };
 }
 
 /** The store's answer to `request`; one that needs a session but carries none is answered here without calling the Hub. */
-async function call(c: Ctx, request: MarketCall): Promise<MarketResult> {
+export async function call(c: Ctx, request: MarketCall): Promise<MarketResult> {
   return (!request.session && anonymousResult(request.op)) || hubFor(c.env).marketplace(request);
 }
 
@@ -95,7 +95,7 @@ const callbackUrl = (c: Ctx) => new URL("/v1/auth/google/callback", c.req.url).t
 export const marketplaceRoutes = new Hono<{ Bindings: Env }>();
 
 /** Credentialed CORS for the configured website; anyone may read the public catalogue without credentials. */
-const cors = async (c: Ctx, next: () => Promise<void>) => {
+export const cors = async (c: Ctx, next: () => Promise<void>) => {
   const origin = c.req.header("Origin");
   const site = siteOrigin(c.env);
   const trusted = !!origin && origin === site;

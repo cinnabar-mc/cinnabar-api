@@ -102,6 +102,16 @@ jobs:
           : "${RELEASE_HOOK_SECRET:?Missing RELEASE_HOOK_SECRET}"
           printf '%s' "$RELEASE_HOOK_SECRET" | pnpm exec wrangler secret put RELEASE_HOOK_SECRET
       - if: steps.head.outputs.current == 'true'
+        name: Configure the PayNow cosmetic shop
+        env:
+          PAYNOW_API_KEY: ${{ secrets.PAYNOW_API_KEY }}
+          PAYNOW_WEBHOOK_SECRETS: ${{ secrets.PAYNOW_WEBHOOK_SECRETS }}
+        run: |
+          for name in PAYNOW_API_KEY PAYNOW_WEBHOOK_SECRETS; do
+            if [ -n "${!name}" ]; then printf '%s' "${!name}" | pnpm exec wrangler secret put "$name"
+            else echo "::warning::$name is not configured; the shop stays closed"; fi
+          done
+      - if: steps.head.outputs.current == 'true'
         name: Mirror cosmetic assets as static files
         run: node scripts/sync-static-assets.mjs static
       - if: steps.head.outputs.current == 'true'

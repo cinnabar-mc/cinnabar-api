@@ -409,7 +409,31 @@ idempotent grants or revocations. Only a signed GitHub Actions OIDC identity fro
 the configured private repository ID, exact administration workflow, main branch
 and manual dispatch is accepted. Ordinary client authentication cannot call it.
 Use the private repository entitlement workflow; it writes database rows rather
-than changing an account allowlist. No payment processing is implemented.
+than changing an account allowlist. Purchases go through the shop below.
+
+## Cosmetic shop
+
+The website sells restricted catalog items through the [PayNow](https://docs.paynow.gg) store
+`PAYNOW_STORE_ID`. A PayNow product's `cinnabar_items` metadata lists the comma-separated item IDs it delivers;
+products listing anything other than restricted catalog items, and hidden products, are not offered.
+Prices, names, descriptions and images come from PayNow.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /v1/shop/products` | Offered products, priced by PayNow for the caller's IP and country. Not cached. |
+| `POST /v1/shop/checkout` | Website session + CSRF. `{product_id}` opens a one-item PayNow checkout for the account's linked Xbox and returns `{url}`. 409 without a link or when every item is already owned. |
+| `POST /v1/shop/paynow/webhook` | PayNow webhooks for `OnOrderCompleted`, `OnRefund`, `OnChargeback` and `OnChargebackClosed`. |
+
+`GET /v1/me` includes `owned_cosmetics`, the linked Xbox account's restricted grants.
+Checkouts create or reuse a PayNow customer keyed by that XUID. Each webhook is verified as
+base64 HMAC-SHA256 of `<PayNow-Timestamp>.<body>` against any of the comma-separated
+`PAYNOW_WEBHOOK_SECRETS` (PayNow signs each event subscription separately), within five minutes.
+The Worker then rereads the order from PayNow: a `completed` order grants its items once to the
+customer's XUID; `refunded` and `chargeback` revoke them unless another delivered order still covers
+the item. Replayed or reordered events converge on the order's current status. Gift lines and
+orders without an Xbox customer are not delivered. The shop answers 503 until the store ID, the
+`PAYNOW_API_KEY` secret and the webhook secrets are configured; CI installs the secrets from the
+`production` environment when present.
 
 Optional animation JSON currently describes `wind` motion: an axis (`x`, `y` or `z`),
 `max_degrees`, forward `speed` in blocks/second, `rise` and `fall` response rates,

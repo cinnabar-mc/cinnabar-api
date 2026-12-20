@@ -1627,13 +1627,14 @@
       }
     },
     "MeResponse": {
-      "description": "GET /v1/me and successful POST /v1/me/username. Account, selections and CSRF belong to the Cinnabar account; game_online requires a linked Xbox with a live authenticated socket.",
+      "description": "GET /v1/me and successful POST /v1/me/username. Account, selections and CSRF belong to the Cinnabar account; game_online requires a linked Xbox with a live authenticated socket. owned_cosmetics lists the linked Xbox account's restricted item grants, empty without a link; free items are not listed.",
       "type": "object",
       "required": [
         "account",
         "library",
         "csrf",
-        "game_online"
+        "game_online",
+        "owned_cosmetics"
       ],
       "properties": {
         "account": {
@@ -1657,6 +1658,13 @@
         },
         "game_online": {
           "type": "boolean"
+        },
+        "owned_cosmetics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CosmeticItemId"
+          },
+          "uniqueItems": true
         }
       }
     },
@@ -1674,6 +1682,119 @@
         },
         "expires_in": {
           "const": 600
+        }
+      }
+    },
+    "ShopProductsResponse": {
+      "description": "GET /v1/shop/products. Visible PayNow products whose cinnabar_items metadata lists only restricted catalog items, priced for the caller, with each delivered item's catalog name, slot and tags. Amounts are integers in the currency's smallest unit; currency is a lowercase ISO 4217 code. 503 while the shop is unconfigured, 502 when PayNow is unreachable.",
+      "type": "object",
+      "required": [
+        "products"
+      ],
+      "properties": {
+        "products": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ShopProduct"
+          }
+        }
+      }
+    },
+    "ShopProduct": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "description",
+        "image_url",
+        "price",
+        "original_price",
+        "currency",
+        "items"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "image_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "price": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "original_price": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "currency": {
+          "type": "string"
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "display_name",
+              "slot",
+              "tags"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/CosmeticItemId"
+              },
+              "display_name": {
+                "type": "string"
+              },
+              "slot": {
+                "type": "string"
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "ShopCheckoutRequest": {
+      "description": "POST /v1/shop/checkout with the website session and X-Cinnabar-CSRF. Needs a linked Xbox account, which receives the items. 404 for an unknown product, 409 without an Xbox link or when every item is already owned.",
+      "type": "object",
+      "required": [
+        "product_id"
+      ],
+      "properties": {
+        "product_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        }
+      }
+    },
+    "ShopCheckoutResponse": {
+      "description": "The PayNow hosted checkout to send the browser to. It returns to /store/?checkout=complete or /store/?checkout=cancelled on the website.",
+      "type": "object",
+      "required": [
+        "url"
+      ],
+      "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^https://"
         }
       }
     }

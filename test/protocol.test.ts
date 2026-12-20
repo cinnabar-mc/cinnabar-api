@@ -109,7 +109,7 @@ describe("account response schema", () => {
     const validator = new Validator({ $ref: `${schema.$id}#/$defs/MeResponse` }, "2020-12");
     validator.addSchema(schema as unknown as Schema);
     const account = { id: "opaque-id", username: null, email: "player@test.invalid", role: "player", suspended: false, xbox: null };
-    const me = { account, library: [], csrf: "csrf", game_online: false };
+    const me = { account, library: [], csrf: "csrf", game_online: false, owned_cosmetics: [] };
     expect(validator.validate(me).valid).toBe(true);
     expect(validator.validate({ ...me, account: { ...account, username: "Player" } }).valid).toBe(true);
     expect(validator.validate({ ...me, account: { ...account, display_name: "Private Name" } }).valid).toBe(false);
