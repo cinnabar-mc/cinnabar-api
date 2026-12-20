@@ -11,8 +11,7 @@ import {
 import { revocationBody, withinRevocationBudget, type RevokedRow } from "./revocations";
 import { API_REVISION, CLIENT_REVISION, REVIEW_POLICY } from "./review";
 
-export const PLAYER_SESSION_MS = 30 * 24 * 3_600_000;
-const STAFF_SESSION_MS = 12 * 3_600_000;
+export const SESSION_MS = 30 * 24 * 3_600_000;
 /** Role changes need a sign-in this recent. */
 const ROLE_CHANGE_SIGN_IN_MS = 10 * 60_000;
 const MAX_PENDING_SUBMISSIONS = 5;
@@ -334,7 +333,7 @@ export class MarketplaceStore {
     this.sql.exec(`INSERT INTO identities (provider, subject, account_id, email, email_verified) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT (provider, subject) DO UPDATE SET email = excluded.email, email_verified = excluded.email_verified`,
       identity.provider, identity.subject, accountId, email, identity.email_verified ? 1 : 0);
-    this.sql.exec("DELETE FROM web_sessions WHERE created_at <= ?", now - PLAYER_SESSION_MS);
+    this.sql.exec("DELETE FROM web_sessions WHERE created_at <= ?", now - SESSION_MS);
     this.sql.exec("INSERT INTO web_sessions (id_hash, account_id, csrf, created_at) VALUES (?, ?, ?, ?)", sessionHash, accountId, csrf, now);
   }
 
@@ -363,15 +362,14 @@ export class MarketplaceStore {
     return (rows[0] && this.account(rows[0].id)) ?? fail(404, "No Cinnabar account with that username has signed in yet.");
   }
 
-  /** Resolves a live session; staff sessions expire after twelve hours, player sessions after thirty days. */
+  /** Resolves a live session; sessions expire thirty days after sign-in. */
   private session(caller: Caller, now: number): (SessionRow & { account: Account }) | null {
     if (!caller.session) return null;
     const row = this.sql.exec<SessionRow>("SELECT account_id, csrf, created_at FROM web_sessions WHERE id_hash = ?",
       caller.session).toArray()[0];
     const account = row && this.account(row.account_id);
     if (!row || !account) return null;
-    const lifetime = atLeast(account, "moderator") ? STAFF_SESSION_MS : PLAYER_SESSION_MS;
-    if (row.created_at + lifetime <= now) {
+    if (row.created_at + SESSION_MS <= now) {
       this.sql.exec("DELETE FROM web_sessions WHERE id_hash = ?", caller.session);
       return null;
     }

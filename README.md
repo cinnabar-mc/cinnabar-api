@@ -99,7 +99,7 @@ mod pages, files and revocations are public.
   is stored. Failed callbacks redirect with `signin_error=failed|cancelled` and never write to the Hub.
 - Writes need the website `Origin` and the session's `X-Cinnabar-CSRF` from `GET /v1/me`.
   Anonymous session routes are answered by the Worker without reaching the Hub.
-- Sessions last 30 days, or 12 hours for staff. A role change needs a sign-in from the last 10 minutes.
+- Sessions last 30 days. A role change needs a sign-in from the last 10 minutes.
 - `GET /v1/me` returns `{account: {id, username: string | null, email, role, suspended, xbox: {xuid, gamertag} | null} | null,
   library, csrf, game_online}`. Marketplace roles, submissions and libraries belong to account IDs.
 - `POST /v1/me/username` (session + CSRF) chooses a username exactly once and returns the updated `/v1/me` body.

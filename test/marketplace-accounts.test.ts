@@ -165,9 +165,11 @@ describe("provider-generic account matching and authority", () => {
     expect((await impostor.get("/staff/people")).status).toBe(403);
     expect((await owner.get("/staff/people")).status).toBe(200);
     await runInDurableObject(hub(), (_, state) => {
-      state.storage.sql.exec("UPDATE web_sessions SET created_at = ? WHERE account_id = ?", Date.now() - 12 * 3600_000, owner.me.account.id);
+      state.storage.sql.exec("UPDATE web_sessions SET created_at = ? WHERE account_id = ?", Date.now() - 29 * 24 * 3600_000, owner.me.account.id);
       state.storage.sql.exec("UPDATE accounts SET suspended = 1 WHERE id = ?", impostor.me.account.id);
     });
+    expect((await (await owner.get("/me")).json() as { account: { role: string } }).account.role).toBe("owner");
+    await runInDurableObject(hub(), (_, state) => state.storage.sql.exec("UPDATE web_sessions SET created_at = ? WHERE account_id = ?", Date.now() - 30 * 24 * 3600_000, owner.me.account.id));
     expect((await (await owner.get("/me")).json() as { account: unknown }).account).toBeNull();
     const suspended = await browser({ sub: "unverified-owner", email: "2535400000009001@test.invalid", email_verified: false, name: "Unverified Owner" });
     expect(suspended.me.account.suspended).toBe(true);
