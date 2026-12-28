@@ -38,11 +38,14 @@ export async function gamertagOf(xuid: string): Promise<string | null> {
   return typeof name === "string" && name.length > 0 && name.length <= 64 ? name : null;
 }
 
-/** Finds the Xbox account that holds a gamertag now, confirming the name in both directions so a stale one can't match. */
+/**
+ * Finds the Xbox account a gamertag belongs to, spelled as Xbox spells it. The service remembers answers for days and
+ * knows only some players, so a gamertag that just changed hands can still name its previous owner.
+ */
 export async function findPlayer(gamertag: string): Promise<XboxPlayer | null> {
   const id = await lookup(`xuid/${encodeURIComponent(gamertag)}`, "xuid");
-  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) return null;
-  const xuid = String(id);
+  const xuid = typeof id === "string" || Number.isSafeInteger(id) ? String(id) : "";
+  if (!/^[1-9][0-9]{0,19}$/.test(xuid)) return null;
   const current = await gamertagOf(xuid);
   return current && sameGamertag(current, gamertag) ? { xuid, gamertag: current } : null;
 }

@@ -123,8 +123,8 @@ mod pages, files and revocations are public.
 - Contributor is an independent membership of an Xbox account; it needs no website account and gives no staff
   permissions. Admins and owners manage it by gamertag on the dashboard, with the same session, CSRF, recent
   sign-in and reason checks as staff changes. Only they see the roster and its audit notes.
-- A gamertag is matched to a connected player's signed name first, then through GeyserMC's public Xbox lookup, and
-  confirmed in both directions. The membership is stored against the XUID, so a renamed player keeps it.
+- A gamertag is matched to a connected player's signed name first, then through GeyserMC's public Xbox lookup,
+  which knows only some players and can be days old. The membership is stored against the XUID, so a renamed player keeps it.
 - Every staff action is written to `staff_audit`.
 
 **Reach.** Each upload's `cinnabar:grants` section is read without compiling the component and filed on the

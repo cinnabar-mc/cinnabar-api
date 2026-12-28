@@ -1603,6 +1603,20 @@ describe("admin role dashboard", () => {
     const add = (gamertag: string) => owner.post(path, { action: "grant", gamertag, reason: "Helped" });
     expect((await add("Nobody")).status).toBe(404);
     expect((await add("OldName")).status).toBe(404);
+    // Losing the role while the lookup runs loses the grant.
+    const admin = await signIn("99016", "BriefAdmin");
+    await promote(owner, "BriefAdmin", "admin");
+    fakeProfiles({ "99104": "Late Grant" });
+    const spy = vi.mocked(globalThis.fetch), answer = spy.getMockImplementation()!;
+    spy.mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/xuid/Late%20Grant")) await runInDurableObject(hub(), (_: Hub, state) => {
+        state.storage.sql.exec("UPDATE accounts SET suspended = 1 WHERE username = 'BriefAdmin'");
+      });
+      return answer(input, init);
+    });
+    expect((await admin.post(path, { action: "grant", gamertag: "Late Grant", reason: "Helped" })).status).toBe(403);
+    expect((await admin.get(path)).status).toBe(403);
+    expect((await roster(owner)).some(row => row.xuid === "99104")).toBe(false);
     const { client } = await login({ xuid: "99103", xname: "Playing Now" });
     open.push(client);
     const before = asked.length;
@@ -1644,6 +1658,9 @@ describe("admin role dashboard", () => {
       expect(await next(client, "unlinked")).toMatchObject({ owned_cosmetics: [other.id, contributor.id] });
       expect(await next(client, "library")).toMatchObject({ type: "mod_library" });
       expect((await owner.post(path, { action: "revoke", id: members[0]!.contributor_id, reason: "Retired" })).status).toBe(200);
+      // An import recorded before the name was known is still shown by name after the membership ends.
+      const history = await (await owner.get(path + "/audit")).json() as { target: string; target_name: string }[];
+      expect(history.filter(entry => entry.target.includes(xuid)).map(entry => entry.target_name)).toEqual(["Artist Renamed", "Artist Renamed"]);
       expect(await next(client, "removed")).toMatchObject({ owned_cosmetics: [other.id] });
     } finally {
       await env.COSMETIC_ASSETS.delete(CATALOG_KEY);
@@ -1663,6 +1680,11 @@ describe("admin role dashboard", () => {
       expect(sql.exec("SELECT * FROM contributors ORDER BY id").toArray())
         .toEqual([{ id: 4, xuid: "501", gamertag: "Linked One" }, { id: 7, xuid: "502", gamertag: null }]);
       expect(sql.exec("SELECT target, owner_only FROM staff_audit").toArray()).toEqual([{ target: "unlinked", owner_only: 1 }]);
+      store.nameContributor("501", "Guessed", true);
+      store.nameContributor("502", "Guessed", true);
+      store.nameContributor("502", "Signed");
+      store.nameContributor("502", "Guessed", true);
+      expect(sql.exec<{ gamertag: string }>("SELECT gamertag FROM contributors ORDER BY id").toArray().map(row => row.gamertag)).toEqual(["Linked One", "Signed"]);
       expect(["501", "502"].map(xuid => store.collections(xuid))).toEqual([["contributor"], ["contributor"]]);
     });
   });

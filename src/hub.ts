@@ -670,7 +670,7 @@ export class Hub extends DurableObject<Env> {
     await Promise.all(rows.filter(row => row.xuid && !row.gamertag).slice(0, 10).map(async (row) => {
       const xuid = row.xuid!;
       row.gamertag = this.connectedPlayer(ready => ready.xuid === xuid)?.gamertag ?? await gamertagOf(xuid);
-      if (row.gamertag) this.market.nameContributor(xuid, row.gamertag);
+      if (row.gamertag) this.market.nameContributor(xuid, row.gamertag, true);
     }));
   }
 

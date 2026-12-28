@@ -1046,9 +1046,24 @@ export class MarketplaceStore {
     return !!id;
   }
 
-  /** Keeps a contributor's shown name current; does nothing for anyone else, so no other player's name is stored. */
-  nameContributor(xuid: string, gamertag: string): void {
-    this.sql.exec("UPDATE contributors SET gamertag = ? WHERE xuid = ? AND gamertag IS NOT ?", gamertag, xuid, gamertag);
+  /**
+   * Keeps a contributor's shown name current; does nothing for anyone else, so no other player's name is stored.
+   * A public lookup is only a `guess`: it fills an empty name and never replaces a signed one.
+   */
+  nameContributor(xuid: string, gamertag: string, guess = false): void {
+    this.sql.exec(`UPDATE contributors SET gamertag = ? WHERE xuid = ? AND ${guess ? "gamertag IS NULL" : "gamertag IS NOT ?"}`,
+      gamertag, xuid, ...(guess ? [] : [gamertag]));
+  }
+
+  /** The name to show for an audit target: an account's username, or the gamertag recorded for an Xbox account. */
+  private targetName(target: string): string | null {
+    const named = /^(.+) \(\d+\)$/.exec(target);
+    if (named) return named[1]!;
+    if (!/^\d+$/.test(target)) return this.account(target)?.username ?? null;
+    const row = this.sql.exec<{ gamertag: string | null }>("SELECT gamertag FROM contributors WHERE xuid = ?", target).toArray()[0]
+      ?? this.sql.exec<{ gamertag: string }>(`SELECT substr(target, 1, length(target) - length(?1) - 3) AS gamertag FROM staff_audit
+        WHERE target LIKE '% (' || ?1 || ')' ORDER BY id DESC LIMIT 1`, target).toArray()[0];
+    return row?.gamertag ?? null;
   }
 
   /** The combined roster of contributors, admins and owners, for admins and owners. Omits emails and session data. */
@@ -1169,8 +1184,7 @@ export class MarketplaceStore {
     return ok(this.sql.exec<{ at: number; actor: string; action: string; target: string; note: string }>(
       `SELECT at, actor, action, target, note FROM staff_audit WHERE (owner_only = 0 OR ?)
         ${rolesOnly ? "AND (action LIKE 'changed role%' OR action LIKE '% contributor')" : ""} ORDER BY id DESC LIMIT 200`, Number(admin)).toArray()
-      .map((e) => ({ ...e, actor_name: e.actor === "system" ? "Cinnabar" : this.name(e.actor), target_name: this.account(e.target)?.username
-        ?? this.sql.exec<{ gamertag: string | null }>("SELECT gamertag FROM contributors WHERE xuid = ?", e.target).toArray()[0]?.gamertag ?? null })));
+      .map((e) => ({ ...e, actor_name: e.actor === "system" ? "Cinnabar" : this.name(e.actor), target_name: this.targetName(e.target) })));
   }
 
   /** Recover interrupted publications using the same gate used by immediate publication. */
