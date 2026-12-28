@@ -80,6 +80,11 @@ app.post("/v1/cosmetics/entitlements", async (c) => {
   if (text === null) return c.body(null, 400);
   let value: unknown;
   try { value = JSON.parse(text); } catch { return c.body(null, 400); }
+  if (value && typeof value === "object" && Object.keys(value).length === 2
+    && "operation" in value && value.operation === "import-contributor" && "xuid" in value && typeof value.xuid === "string") {
+    const imported = await hubFor(c.env).importContributor(value.xuid);
+    return imported ? c.json(imported) : c.body(null, 409);
+  }
   const command = entitlementCommand(value);
   if (!command) return c.body(null, 400);
   const result = await hubFor(c.env).setCosmeticEntitlements(command.xuid, command.item_ids, command.owned);

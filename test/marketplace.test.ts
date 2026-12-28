@@ -1,3 +1,5 @@
+import { catalog } from "../src/cosmetics";
+import { CATALOG_KEY, loadCatalog } from "../src/catalog-store";
 import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -1529,5 +1531,69 @@ describe("listing addresses", () => {
     expect(listing({ name: "No source" }).errors.source).toBeUndefined();
     expect(listing({ name: "Bad source", source: "None" }).errors.source).toBeTruthy();
     expect(listing({ name: "Good source", source: "https://github.com/RestartFU/cinnaroids" }).errors.source).toBeUndefined();
+  });
+});
+
+describe("owner role dashboard", () => {
+  const path = "/staff/roles";
+  const grant = { username: "ArtistOne", action: "grant", reason: "Created a model" };
+  it("keeps contributor status independent, private and behind fresh owner authorization", async () => {
+    const owner = await signIn(OWNER, "OreKeeper");
+    const player = await signIn("99012", grant.username);
+    const admin = await signIn("99013", "StaffOne");
+    await promote(owner, "StaffOne", "admin");
+    for (const browser of [player, admin]) {
+      expect((await browser.get(path)).status).toBe(403);
+      expect((await browser.post(path, grant)).status).toBe(403);
+    }
+    expect((await api(path)).status).toBe(401);
+    expect((await api(path, { method: "POST", headers: { Cookie: owner.cookie, Origin: SITE,
+      "Content-Type": "application/json" }, body: JSON.stringify(grant) })).status).toBe(403);
+    expect((await owner.post(path, { ...grant, reason: "" })).status).toBe(400);
+    expect((await owner.post(path, grant)).status).toBe(200);
+    expect((await owner.post(path, grant)).status).toBe(409);
+    expect((await player.get("/staff/queue")).status).toBe(403);
+    expect(await (await admin.get("/staff/audit")).text()).not.toContain(grant.reason);
+    expect(await (await owner.get("/staff/audit")).text()).toContain(grant.reason);
+    expect(await (await owner.get(path)).text()).not.toContain("@test.invalid");
+    await runInDurableObject(hub(), (_: Hub, state) => {
+      state.storage.sql.exec("UPDATE web_sessions SET created_at = created_at - 3600000");
+    });
+    expect((await owner.post(path, grant)).status).toBe(401);
+  });
+
+  it("converts only complete grants, claims once on linking and refreshes live collections independently", async () => {
+    const xuid = "99014";
+    const make = (tag: string) => ({ ...catalog.items[0]!, id: "fixture:" + tag, free: false, tags: [tag] });
+    const contributor = make("contributor"), founder = make("founder"), other = make("gift");
+    await env.COSMETIC_ASSETS.put(CATALOG_KEY, JSON.stringify({ ...catalog, version: catalog.version + 1,
+      items: [...catalog.items, contributor, founder, other] }));
+    try {
+      const owner = await signIn(OWNER, "OreKeeper");
+      await hub().setCosmeticEntitlements(OWNER, [contributor.id], true);
+      expect(await hub().importContributor(OWNER)).toEqual({ linked: true, founder: true });
+      expect(await hub().importContributor(xuid)).toBeNull();
+      await hub().setCosmeticEntitlements(xuid, [contributor.id, other.id], true);
+      expect(await hub().importContributor(xuid)).toEqual({ linked: false, founder: false });
+      expect(await hub().importContributor(xuid)).toBeNull();
+      expect(await (await owner.get(path)).json()).toContainEqual(expect.objectContaining({ pending_xuid: xuid }));
+      const player = await signIn(xuid, "ArtistTwo");
+      const { client, welcome } = await login({ xuid });
+      open.push(client);
+      expect(welcome.owned_cosmetics).toEqual([other.id, contributor.id]);
+      await promote(owner, "ArtistTwo", "admin");
+      expect(await next(client, "promoted")).toMatchObject({ owned_cosmetics: [other.id, contributor.id, founder.id] });
+      const roster = await (await owner.get(path)).json() as { username: string; contributor_id: number }[];
+      const member = roster.find(r => r.username === "ArtistTwo")!;
+      expect(member).toMatchObject({ role: "admin", pending_xuid: null });
+      expect((await owner.post(path, { action: "revoke", id: member.contributor_id, reason: "Retired" })).status).toBe(200);
+      expect(await next(client, "removed")).toMatchObject({ owned_cosmetics: [other.id, founder.id] });
+      expect((await player.post("/me/xbox/unlink")).status).toBe(204);
+      expect(await next(client, "unlinked")).toMatchObject({ owned_cosmetics: [other.id] });
+      expect((await player.get("/staff/queue")).status).toBe(200);
+    } finally {
+      await env.COSMETIC_ASSETS.delete(CATALOG_KEY);
+      await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
+    }
   });
 });

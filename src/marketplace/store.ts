@@ -27,6 +27,8 @@ export interface MarketResult {
   status: number;
   body: unknown;
   notify?: string[];
+  /** A game identity whose effective collection may have changed. */
+  cosmetics?: string;
   /** A version whose approval completed, for the hub to sign. */
   approved?: number;
 }
@@ -238,6 +240,9 @@ export class MarketplaceStore {
         (SELECT version_id FROM mod_pipeline WHERE publish_mode = 'automatic')`,
       `UPDATE mod_pipeline SET publish_mode = NULL WHERE publish_mode = 'automatic'
         AND version_id IN (SELECT id FROM mod_versions WHERE status = 'submitted')`);
+    migrate(13, `CREATE TABLE contributors (id INTEGER PRIMARY KEY AUTOINCREMENT,
+      account_id TEXT UNIQUE, pending_xuid TEXT UNIQUE, CHECK ((account_id IS NULL) != (pending_xuid IS NULL)))`,
+      "ALTER TABLE staff_audit ADD COLUMN owner_only INTEGER NOT NULL DEFAULT 0");
   }
 
   /** Increases whenever the set of pulled versions changes, so callers can tell a memoized revocation list is stale. */
@@ -312,7 +317,7 @@ export class MarketplaceStore {
    * are verified and match after trim/lowercase normalization. Ambiguous verified matches never auto-link.
    * Existing identities stay attached to their account even when provider email claims change.
    */
-  signIn(identity: ProviderIdentity, sessionHash: string, csrf: string, now: number): void {
+  signIn(identity: ProviderIdentity, sessionHash: string, csrf: string, now: number): string | undefined {
     const email = identity.email.trim().toLowerCase();
     const existing = this.sql.exec<{ account_id: string }>(
       "SELECT account_id FROM identities WHERE provider = ? AND subject = ?", identity.provider, identity.subject).toArray()[0];
@@ -335,6 +340,7 @@ export class MarketplaceStore {
       identity.provider, identity.subject, accountId, email, identity.email_verified ? 1 : 0);
     this.sql.exec("DELETE FROM web_sessions WHERE created_at <= ?", now - SESSION_MS);
     this.sql.exec("INSERT INTO web_sessions (id_hash, account_id, csrf, created_at) VALUES (?, ?, ?, ?)", sessionHash, accountId, csrf, now);
+    return this.xbox(accountId)?.xuid;
   }
 
   /** End only the authenticated browser's session; suspended accounts can still sign out. */
@@ -397,9 +403,9 @@ export class MarketplaceStore {
       .toArray()[0]?.username ?? "Cinnabar player";
   }
 
-  private log(actor: string, action: string, target: string, note: string, now: number): void {
-    this.sql.exec("INSERT INTO staff_audit (at, actor, action, target, note) VALUES (?, ?, ?, ?, ?)",
-      now, actor, action, target, clip(note, 500));
+  private log(actor: string, action: string, target: string, note: string, now: number, ownerOnly = false): void {
+    this.sql.exec("INSERT INTO staff_audit (at, actor, action, target, note, owner_only) VALUES (?, ?, ?, ?, ?, ?)",
+      now, actor, action, target, clip(note, 500), Number(ownerOnly));
   }
 
   // --- Reads ---------------------------------------------------------------------------------------------
@@ -485,7 +491,7 @@ export class MarketplaceStore {
     const previous = this.xbox(session.account.id);
     this.sql.exec("DELETE FROM xbox_links WHERE account_id = ?", session.account.id);
     this.sql.exec("DELETE FROM account_link_codes WHERE account_id = ?", session.account.id);
-    return { status: 204, body: null, notify: previous ? [previous.xuid] : [] };
+    return { status: 204, body: null, cosmetics: previous?.xuid, notify: previous ? [previous.xuid] : [] };
   }
 
   /**
@@ -504,6 +510,9 @@ export class MarketplaceStore {
     if (!account || account.suspended) return { ok: false, error: "invalid" };
     if (this.accountForXbox(xuid) || this.xbox(account.id)) return { ok: false, error: "already_linked" };
     this.sql.exec("INSERT INTO xbox_links (xuid, account_id, gamertag, linked_at) VALUES (?, ?, ?, ?)", xuid, account.id, gamertag, now);
+    // Claim a pre-link grant once. Future link changes follow the marketplace account.
+    this.sql.exec("UPDATE OR IGNORE contributors SET account_id = ?, pending_xuid = NULL WHERE pending_xuid = ?", account.id, xuid);
+    this.sql.exec("DELETE FROM contributors WHERE pending_xuid = ?", xuid);
     this.sql.exec("DELETE FROM account_link_codes WHERE account_id = ?", account.id);
     return { ok: true, account: { username: account.username } };
   }
@@ -997,6 +1006,68 @@ export class MarketplaceStore {
     return ok({ id: String(id), status: "resolved" });
   }
 
+  /** Resolve cosmetic access from the current verified link. Contributor never changes staff authority. */
+  collections(xuid: string): string[] {
+    const id = this.accountForXbox(xuid);
+    const account = id && this.account(id);
+    const tags: string[] = [];
+    if (account && atLeast(account, "admin")) tags.push("founder");
+    if (this.sql.exec("SELECT 1 FROM contributors WHERE account_id = ? OR pending_xuid = ?", id, xuid).toArray().length)
+      tags.push("contributor");
+    return tags;
+  }
+
+  /** Convert a verified existing collection grant without conferring any staff privilege. */
+  importContributor(xuid: string, now: number): boolean {
+    const id = this.accountForXbox(xuid);
+    this.sql.exec("INSERT OR IGNORE INTO contributors (account_id, pending_xuid) VALUES (?, ?)", id, id ? null : xuid);
+    this.log("system", "imported contributor", id ?? xuid, "Converted direct collection grants", now, true);
+    return !!id;
+  }
+
+  /** Only owners can see the combined roster, including unclaimed imports. Omit emails and session data. */
+  roles(caller: Caller, now: number): MarketResult {
+    const staff = this.staff(caller, now, false);
+    if ("status" in staff) return staff;
+    if (staff.role !== "owner") return fail(403, "Owners only.");
+    const emails = [...this.owners];
+    const rows = this.sql.exec<{ account_id: string | null; username: string | null; gamertag: string | null;
+      contributor_id: number | null; pending_xuid: string | null }>(`
+      SELECT a.id AS account_id, a.username, x.gamertag, c.id AS contributor_id, NULL AS pending_xuid
+      FROM accounts a LEFT JOIN xbox_links x ON x.account_id = a.id LEFT JOIN contributors c ON c.account_id = a.id
+      WHERE c.id IS NOT NULL OR a.role = 'admin'
+      ${emails.length ? `OR (a.email_verified = 1 AND a.email IN (${emails.map(() => "?").join(",")}))` : ""}
+      UNION ALL SELECT NULL, NULL, NULL, id, pending_xuid FROM contributors WHERE pending_xuid IS NOT NULL
+      ORDER BY username`, ...emails).toArray();
+    return ok(rows.map(row => ({ ...row, role: row.account_id ? this.account(row.account_id)?.role : null })));
+  }
+
+  /** Add by marketplace identity or remove the exact membership the owner reviewed, even before linking. */
+  contributor(caller: Caller, input: unknown, now: number): MarketResult {
+    const session = this.writer(caller, now);
+    if ("status" in session) return session;
+    if (session.account.role !== "owner" || session.account.suspended) return fail(403, "Owners only.");
+    if (session.created_at + ROLE_CHANGE_SIGN_IN_MS <= now) return fail(401, "For safety, sign out and sign in again before changing roles.");
+    const body = fieldsOf(input);
+    if (malformedText(body.reason)) return fail(422, MALFORMED_TEXT);
+    const reason = trimmed(body.reason);
+    if (!reason) return fail(400, "Note why, for the audit log.");
+    if (body.action === "grant") {
+      const target = this.accountNamed(body);
+      if ("status" in target) return target;
+      const inserted = this.sql.exec("INSERT OR IGNORE INTO contributors (account_id) VALUES (?) RETURNING id", target.id);
+      if (!inserted.toArray().length) return fail(409, "This account is already a contributor.");
+      this.log(session.account.id, "added contributor", target.id, reason, now, true);
+      return ok({}, { cosmetics: this.xbox(target.id)?.xuid });
+    }
+    if (body.action !== "revoke" || typeof body.id !== "number" || !Number.isSafeInteger(body.id)) return fail(400, "Choose a contributor.");
+    const row = this.sql.exec<{ account_id: string | null; pending_xuid: string | null }>(
+      "DELETE FROM contributors WHERE id = ? RETURNING account_id, pending_xuid", body.id).toArray()[0];
+    if (!row) return fail(404, "Contributor no longer assigned.");
+    this.log(session.account.id, "removed contributor", row.account_id ?? row.pending_xuid!, reason, now, true);
+    return ok({}, { cosmetics: row.pending_xuid ?? this.xbox(row.account_id!)?.xuid });
+  }
+
   people(caller: Caller, now: number): MarketResult {
     const staff = this.staff(caller, now, false);
     if ("status" in staff) return staff;
@@ -1027,8 +1098,8 @@ export class MarketplaceStore {
     if (!reason) return fail(400, "Note why, for the audit log.");
     this.sql.exec("UPDATE accounts SET role = ? WHERE id = ?", role, target.id);
     if (role === "player") this.sql.exec("DELETE FROM web_sessions WHERE account_id = ?", target.id);
-    this.log(session.account.id, "changed role", target.id, reason, now);
-    return ok(this.account(target.id));
+    this.log(session.account.id, "changed role", target.id, reason, now, target.role === "admin" || role === "admin");
+    return ok(this.account(target.id), { cosmetics: this.xbox(target.id)?.xuid });
   }
 
   /** Suspends or restores a player: they can't submit, send or review while suspended. */
@@ -1054,7 +1125,7 @@ export class MarketplaceStore {
     const staff = this.staff(caller, now, false);
     if ("status" in staff) return staff;
     return ok(this.sql.exec<{ at: number; actor: string; action: string; target: string; note: string }>(
-      "SELECT at, actor, action, target, note FROM staff_audit ORDER BY id DESC LIMIT 200").toArray()
+      "SELECT at, actor, action, target, note FROM staff_audit WHERE owner_only = 0 OR ? ORDER BY id DESC LIMIT 200", Number(staff.role === "owner")).toArray()
       .map((e) => ({ ...e, actor_name: this.name(e.actor) })));
   }
 
@@ -1075,6 +1146,7 @@ export type MarketCall = Caller & (
   | { op: "release"; slug: string; version: string; sha256: string }
   | { op: "update"; slug: string; query: MarketplaceUpdateQuery }
   | { op: "me" } | { op: "mods" } | { op: "mod"; slug: string } | { op: "mine" } | { op: "queue" } | { op: "reports" }
+  | { op: "roles" } | { op: "contributor"; body: unknown }
   | { op: "people" } | { op: "audit" } | { op: "signout" }
   | { op: "send"; slug: string } | { op: "remove"; slug: string; body: unknown } | { op: "report"; slug: string; body: unknown }
   | { op: "upload-auth" } | { op: "precheck"; body: unknown } | { op: "submit"; body: unknown; file: SubmittedFile }
@@ -1091,7 +1163,7 @@ export type MarketCall = Caller & (
  * the same answer from them. A test checks every one against the Hub's actual anonymous answer.
  */
 export const SESSION_OPS = ["me", "mine", "signout", "username", "link-code", "unlink", "send", "remove", "report", "upload-auth", "precheck", "submit", "version",
-  "decide", "pull", "hide", "resolve", "role", "suspend", "queue", "reports", "people", "audit", "private-media",
+  "decide", "pull", "hide", "resolve", "role", "suspend", "queue", "reports", "people", "roles", "contributor", "audit", "private-media",
 ] as const satisfies readonly MarketCall["op"][];
 
 /**
@@ -1120,6 +1192,8 @@ export function handle(store: MarketplaceStore, call: MarketCall, now: number): 
     case "mine": return store.mine(call, now);
     case "queue": return store.queue(call, now);
     case "reports": return store.reports(call, now);
+    case "roles": return store.roles(call, now);
+    case "contributor": return store.contributor(call, call.body, now);
     case "people": return store.people(call, now);
     case "audit": return store.audit(call, now);
     case "send": return store.send(call, call.slug, now);
@@ -1138,9 +1212,10 @@ export function handle(store: MarketplaceStore, call: MarketCall, now: number): 
     case "asset": return ok({ allowed: store.assetAllowed(call.sha256) });
     case "media": return ok({ allowed: store.mediaAllowed(call.sha256) });
     case "private-media": return store.privateMedia(call, call.id, call.sha256, now);
-    case "signin":
-      store.signIn(call.identity, call.newSession, call.newCsrf, now);
-      return ok({});
+    case "signin": {
+      const linked = store.signIn(call.identity, call.newSession, call.newCsrf, now);
+      return ok({}, { cosmetics: linked });
+    }
     case "signout":
       return store.signOut(call, now);
   }
