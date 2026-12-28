@@ -7,7 +7,8 @@ import { readComponent } from "./marketplace/component";
 import { storeComponentIcon } from "./marketplace/uploads";
 import { modAssetKey, MAX_MOD_ASSET_BYTES } from "./mod-assets";
 import { DurableObject } from "cloudflare:workers";
-import { MarketplaceStore, handle, type MarketCall, type MarketResult } from "./marketplace/store";
+import { MarketplaceStore, handle, type MarketCall, type MarketResult, type RoleRow } from "./marketplace/store";
+import { findPlayer, gamertagOf, sameGamertag, type XboxPlayer } from "./xbox-profiles";
 import { signText } from "./marketplace/signing";
 import { reusableRevocations, type SignedRevocations } from "./marketplace/revocations";
 import { PresenceHistory } from "./presence-history";
@@ -518,6 +519,7 @@ export class Hub extends DurableObject<Env> {
     this.uniqueUsers.record(userDigest);
     this.save(ws, { stage: "ready", xuid, displayName, uuid, channel, visible, loadout, lastSeen: now });
     this.claimLoginRewards(xuid, now, ws);
+    this.market.nameContributor(xuid, displayName);
     const modLibrary = this.market.libraryForXbox(xuid);
     send(ws, { type: "welcome", xuid, loadout_revision: loadout?.revision ?? 0, owned_cosmetics: this.ownedCosmetics(xuid),
       ...(modLibrary.length ? { mod_library: modLibrary } : {}), ...SERVER_PARAMETERS });
@@ -631,7 +633,12 @@ export class Hub extends DurableObject<Env> {
     if (this.byXuid.size && ["contributor", "role", "signin", "unlink"].includes(call.op)) {
       this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS);
     }
+    if (call.op === "contributor") {
+      const gamertag = this.market.gamertagToFind(call, call.body, Date.now());
+      if (gamertag) call = { ...call, player: this.connectedPlayer(ready => sameGamertag(ready.displayName, gamertag)) ?? await findPlayer(gamertag) };
+    }
     const result = this.ctx.storage.transactionSync(() => handle(this.market, call, Date.now()));
+    if (call.op === "roles" && result.status === 200) await this.nameContributors(result.body as RoleRow[]);
     if ((call.op === "me" || call.op === "username") && result.status === 200) {
       const account = (result.body as { account: { xbox: { xuid: string } | null } | null }).account;
       (result.body as { game_online: boolean }).game_online = !!account?.xbox && [...(this.byXuid.get(account.xbox.xuid) ?? [])]
@@ -648,6 +655,23 @@ export class Hub extends DurableObject<Env> {
       this.notifyModLibrary(xuid);
     }
     return { status: result.status, body: result.body };
+  }
+
+  /** A connected player's signed identity, which is fresher than any public lookup. */
+  private connectedPlayer(matches: (session: Ready) => boolean): XboxPlayer | null {
+    for (const session of this.sessions.values()) {
+      if (session.stage === "ready" && matches(session)) return { xuid: session.xuid, gamertag: session.displayName };
+    }
+    return null;
+  }
+
+  /** Fills in and remembers the gamertags of contributors added by XUID; a failed lookup leaves the name empty. */
+  private async nameContributors(rows: RoleRow[]): Promise<void> {
+    await Promise.all(rows.filter(row => row.xuid && !row.gamertag).slice(0, 10).map(async (row) => {
+      const xuid = row.xuid!;
+      row.gamertag = this.connectedPlayer(ready => ready.xuid === xuid)?.gamertag ?? await gamertagOf(xuid);
+      if (row.gamertag) this.market.nameContributor(xuid, row.gamertag, true);
+    }));
   }
 
   /** Links only the authenticated socket's signed XUID/name, with ten attempts per connection across hibernation. */

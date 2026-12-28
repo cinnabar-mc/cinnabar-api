@@ -10,6 +10,7 @@ import {
 } from "./policy";
 import { revocationBody, withinRevocationBudget, type RevokedRow } from "./revocations";
 import { API_REVISION, CLIENT_REVISION, REVIEW_POLICY } from "./review";
+import { parseGamertag, type XboxPlayer } from "../xbox-profiles";
 
 export const SESSION_MS = 30 * 24 * 3_600_000;
 /** Role changes need a sign-in this recent. */
@@ -21,6 +22,7 @@ const REPORT_REASONS = ["broken", "advantage", "malicious", "stolen", "other"];
 const MALFORMED_TEXT = "Use valid Unicode text.";
 const SIGN_IN_FIRST = "Sign in to Cinnabar first.";
 const NO_SUCH_IMAGE = "No such image.";
+const DASHBOARD_ONLY = "Admins and owners only.";
 
 /** An HTTP-shaped answer, plus accounts whose live clients should receive their library again. */
 export interface MarketResult {
@@ -44,6 +46,15 @@ interface Account extends Actor {
   email: string;
   email_verified: boolean;
 }
+/** One person on the admin dashboard: a website account, an Xbox account, or both. */
+export type RoleRow = {
+  account_id: string | null;
+  username: string | null;
+  xuid: string | null;
+  gamertag: string | null;
+  contributor_id: number | null;
+  role: Role | null;
+};
 type SessionRow = {
   account_id: string;
   csrf: string;
@@ -243,6 +254,16 @@ export class MarketplaceStore {
     migrate(13, `CREATE TABLE contributors (id INTEGER PRIMARY KEY AUTOINCREMENT,
       account_id TEXT UNIQUE, pending_xuid TEXT UNIQUE, CHECK ((account_id IS NULL) != (pending_xuid IS NULL)))`,
       "ALTER TABLE staff_audit ADD COLUMN owner_only INTEGER NOT NULL DEFAULT 0");
+    // Contributors belong to an Xbox account and never need a website one. Record any membership that had no Xbox to keep.
+    migrate(14, `INSERT INTO staff_audit (at, actor, action, target, note, owner_only)
+        SELECT unixepoch() * 1000, 'system', 'removed contributor', account_id, 'No Xbox account was linked', 1
+        FROM contributors WHERE account_id NOT IN (SELECT account_id FROM xbox_links)`,
+      "ALTER TABLE contributors RENAME TO contributors_by_account",
+      "CREATE TABLE contributors (id INTEGER PRIMARY KEY AUTOINCREMENT, xuid TEXT NOT NULL UNIQUE, gamertag TEXT)",
+      `INSERT OR IGNORE INTO contributors (id, xuid, gamertag) SELECT c.id, COALESCE(c.pending_xuid, x.xuid), x.gamertag
+        FROM contributors_by_account c LEFT JOIN xbox_links x ON x.account_id = c.account_id
+        WHERE COALESCE(c.pending_xuid, x.xuid) IS NOT NULL`,
+      "DROP TABLE contributors_by_account");
   }
 
   /** Increases whenever the set of pulled versions changes, so callers can tell a memoized revocation list is stale. */
@@ -403,9 +424,10 @@ export class MarketplaceStore {
       .toArray()[0]?.username ?? "Cinnabar player";
   }
 
-  private log(actor: string, action: string, target: string, note: string, now: number, ownerOnly = false): void {
+  /** Appends to the staff audit log. `restricted` rows, about contributors and admins, are shown only to admins and owners. */
+  private log(actor: string, action: string, target: string, note: string, now: number, restricted = false): void {
     this.sql.exec("INSERT INTO staff_audit (at, actor, action, target, note, owner_only) VALUES (?, ?, ?, ?, ?, ?)",
-      now, actor, action, target, clip(note, 500), Number(ownerOnly));
+      now, actor, action, target, clip(note, 500), Number(restricted));
   }
 
   // --- Reads ---------------------------------------------------------------------------------------------
@@ -510,9 +532,6 @@ export class MarketplaceStore {
     if (!account || account.suspended) return { ok: false, error: "invalid" };
     if (this.accountForXbox(xuid) || this.xbox(account.id)) return { ok: false, error: "already_linked" };
     this.sql.exec("INSERT INTO xbox_links (xuid, account_id, gamertag, linked_at) VALUES (?, ?, ?, ?)", xuid, account.id, gamertag, now);
-    // Claim a pre-link grant once. Future link changes follow the marketplace account.
-    this.sql.exec("UPDATE OR IGNORE contributors SET account_id = ?, pending_xuid = NULL WHERE pending_xuid = ?", account.id, xuid);
-    this.sql.exec("DELETE FROM contributors WHERE pending_xuid = ?", xuid);
     this.sql.exec("DELETE FROM account_link_codes WHERE account_id = ?", account.id);
     return { ok: true, account: { username: account.username } };
   }
@@ -1006,66 +1025,101 @@ export class MarketplaceStore {
     return ok({ id: String(id), status: "resolved" });
   }
 
-  /** Resolve cosmetic access from the current verified link. Contributor never changes staff authority. */
+  /**
+   * The restricted cosmetic collections an Xbox account may wear. Contributor needs no website account; Founder
+   * follows the staff role of the linked one.
+   */
   collections(xuid: string): string[] {
     const id = this.accountForXbox(xuid);
     const account = id && this.account(id);
     const tags: string[] = [];
     if (account && atLeast(account, "admin")) tags.push("founder");
-    if (this.sql.exec("SELECT 1 FROM contributors WHERE account_id = ? OR pending_xuid = ?", id, xuid).toArray().length)
-      tags.push("contributor");
+    if (this.sql.exec("SELECT 1 FROM contributors WHERE xuid = ?", xuid).toArray().length) tags.push("contributor");
     return tags;
   }
 
-  /** Convert a verified existing collection grant without conferring any staff privilege. */
+  /** Convert a verified existing collection grant without conferring any staff privilege; true when a website account is linked. */
   importContributor(xuid: string, now: number): boolean {
     const id = this.accountForXbox(xuid);
-    this.sql.exec("INSERT OR IGNORE INTO contributors (account_id, pending_xuid) VALUES (?, ?)", id, id ? null : xuid);
-    this.log("system", "imported contributor", id ?? xuid, "Converted direct collection grants", now, true);
+    this.sql.exec("INSERT OR IGNORE INTO contributors (xuid, gamertag) VALUES (?, ?)", xuid, id ? this.xbox(id)!.gamertag : null);
+    this.log("system", "imported contributor", xuid, "Converted direct collection grants", now, true);
     return !!id;
   }
 
-  /** Only owners can see the combined roster, including unclaimed imports. Omit emails and session data. */
+  /**
+   * Keeps a contributor's shown name current; does nothing for anyone else, so no other player's name is stored.
+   * A public lookup is only a `guess`: it fills an empty name and never replaces a signed one.
+   */
+  nameContributor(xuid: string, gamertag: string, guess = false): void {
+    this.sql.exec(`UPDATE contributors SET gamertag = ? WHERE xuid = ? AND ${guess ? "gamertag IS NULL" : "gamertag IS NOT ?"}`,
+      gamertag, xuid, ...(guess ? [] : [gamertag]));
+  }
+
+  /** The name to show for an audit target: an account's username, or the gamertag recorded for an Xbox account. */
+  private targetName(target: string): string | null {
+    const named = /^(.+) \(\d+\)$/.exec(target);
+    if (named) return named[1]!;
+    if (!/^\d+$/.test(target)) return this.account(target)?.username ?? null;
+    const row = this.sql.exec<{ gamertag: string | null }>("SELECT gamertag FROM contributors WHERE xuid = ?", target).toArray()[0]
+      ?? this.sql.exec<{ gamertag: string }>(`SELECT substr(target, 1, length(target) - length(?1) - 3) AS gamertag FROM staff_audit
+        WHERE target LIKE '% (' || ?1 || ')' ORDER BY id DESC LIMIT 1`, target).toArray()[0];
+    return row?.gamertag ?? null;
+  }
+
+  /** The combined roster of contributors, admins and owners, for admins and owners. Omits emails and session data. */
   roles(caller: Caller, now: number): MarketResult {
     const staff = this.staff(caller, now, false);
     if ("status" in staff) return staff;
-    if (staff.role !== "owner") return fail(403, "Owners only.");
+    if (!managesStaff(staff)) return fail(403, DASHBOARD_ONLY);
     const emails = [...this.owners];
-    const rows = this.sql.exec<{ account_id: string | null; username: string | null; gamertag: string | null;
-      contributor_id: number | null; pending_xuid: string | null }>(`
-      SELECT a.id AS account_id, a.username, x.gamertag, c.id AS contributor_id, NULL AS pending_xuid
-      FROM accounts a LEFT JOIN xbox_links x ON x.account_id = a.id LEFT JOIN contributors c ON c.account_id = a.id
+    const rows = this.sql.exec<Omit<RoleRow, "role">>(`
+      SELECT a.id AS account_id, a.username, x.xuid, COALESCE(c.gamertag, x.gamertag) AS gamertag, c.id AS contributor_id
+      FROM accounts a LEFT JOIN xbox_links x ON x.account_id = a.id LEFT JOIN contributors c ON c.xuid = x.xuid
       WHERE c.id IS NOT NULL OR a.role = 'admin'
       ${emails.length ? `OR (a.email_verified = 1 AND a.email IN (${emails.map(() => "?").join(",")}))` : ""}
-      UNION ALL SELECT NULL, NULL, NULL, id, pending_xuid FROM contributors WHERE pending_xuid IS NOT NULL
-      ORDER BY username`, ...emails).toArray();
-    return ok(rows.map(row => ({ ...row, role: row.account_id ? this.account(row.account_id)?.role : null })));
+      UNION ALL SELECT NULL, NULL, xuid, gamertag, id FROM contributors WHERE xuid NOT IN (SELECT xuid FROM xbox_links)`,
+      ...emails).toArray();
+    return ok(rows.map((row): RoleRow => ({ ...row, role: (row.account_id && this.account(row.account_id)?.role) || null })));
   }
 
-  /** Add by marketplace identity or remove the exact membership the owner reviewed, even before linking. */
-  contributor(caller: Caller, input: unknown, now: number): MarketResult {
+  /** Checks a contributor change up to its target, so nobody else can make the API look up gamertags. */
+  private contributorChange(caller: Caller, input: unknown, now: number):
+    { actor: string; body: Record<string, unknown>; reason: string } | MarketResult {
     const session = this.writer(caller, now);
     if ("status" in session) return session;
-    if (session.account.role !== "owner" || session.account.suspended) return fail(403, "Owners only.");
+    if (!managesStaff(session.account)) return fail(403, DASHBOARD_ONLY);
     if (session.created_at + ROLE_CHANGE_SIGN_IN_MS <= now) return fail(401, "For safety, sign out and sign in again before changing roles.");
     const body = fieldsOf(input);
     if (malformedText(body.reason)) return fail(422, MALFORMED_TEXT);
     const reason = trimmed(body.reason);
-    if (!reason) return fail(400, "Note why, for the audit log.");
+    return reason ? { actor: session.account.id, body, reason } : fail(400, "Note why, for the audit log.");
+  }
+
+  /** The gamertag an authorized grant names, for the Hub to resolve before `contributor`; null when there's nothing to look up. */
+  gamertagToFind(caller: Caller, input: unknown, now: number): string | null {
+    const change = this.contributorChange(caller, input, now);
+    return "status" in change || change.body.action !== "grant" ? null : parseGamertag(change.body.gamertag);
+  }
+
+  /** Adds the Xbox account `player` that the Hub resolved, or removes the exact membership the admin reviewed. */
+  contributor(caller: Caller, input: unknown, now: number, player?: XboxPlayer | null): MarketResult {
+    const change = this.contributorChange(caller, input, now);
+    if ("status" in change) return change;
+    const { actor, body, reason } = change;
     if (body.action === "grant") {
-      const target = this.accountNamed(body);
-      if ("status" in target) return target;
-      const inserted = this.sql.exec("INSERT OR IGNORE INTO contributors (account_id) VALUES (?) RETURNING id", target.id);
-      if (!inserted.toArray().length) return fail(409, "This account is already a contributor.");
-      this.log(session.account.id, "added contributor", target.id, reason, now, true);
-      return ok({}, { cosmetics: this.xbox(target.id)?.xuid });
+      if (!parseGamertag(body.gamertag)) return fail(400, "Enter an Xbox gamertag.");
+      if (!player) return fail(404, "Couldn't find that gamertag. Check the spelling, or try again while they're playing Cinnabar.");
+      const inserted = this.sql.exec("INSERT OR IGNORE INTO contributors (xuid, gamertag) VALUES (?, ?) RETURNING id", player.xuid, player.gamertag);
+      if (!inserted.toArray().length) return fail(409, `${player.gamertag} is already a contributor.`);
+      this.log(actor, "added contributor", `${player.gamertag} (${player.xuid})`, reason, now, true);
+      return ok({ gamertag: player.gamertag }, { cosmetics: player.xuid });
     }
     if (body.action !== "revoke" || typeof body.id !== "number" || !Number.isSafeInteger(body.id)) return fail(400, "Choose a contributor.");
-    const row = this.sql.exec<{ account_id: string | null; pending_xuid: string | null }>(
-      "DELETE FROM contributors WHERE id = ? RETURNING account_id, pending_xuid", body.id).toArray()[0];
+    const row = this.sql.exec<{ xuid: string; gamertag: string | null }>(
+      "DELETE FROM contributors WHERE id = ? RETURNING xuid, gamertag", body.id).toArray()[0];
     if (!row) return fail(404, "Contributor no longer assigned.");
-    this.log(session.account.id, "removed contributor", row.account_id ?? row.pending_xuid!, reason, now, true);
-    return ok({}, { cosmetics: row.pending_xuid ?? this.xbox(row.account_id!)?.xuid });
+    this.log(actor, "removed contributor", row.gamertag ? `${row.gamertag} (${row.xuid})` : row.xuid, reason, now, true);
+    return ok({}, { cosmetics: row.xuid });
   }
 
   people(caller: Caller, now: number): MarketResult {
@@ -1098,7 +1152,7 @@ export class MarketplaceStore {
     if (!reason) return fail(400, "Note why, for the audit log.");
     this.sql.exec("UPDATE accounts SET role = ? WHERE id = ?", role, target.id);
     if (role === "player") this.sql.exec("DELETE FROM web_sessions WHERE account_id = ?", target.id);
-    this.log(session.account.id, "changed role", target.id, reason, now, target.role === "admin" || role === "admin");
+    this.log(session.account.id, `changed role to ${role}`, target.id, reason, now, target.role === "admin" || role === "admin");
     return ok(this.account(target.id), { cosmetics: this.xbox(target.id)?.xuid });
   }
 
@@ -1121,12 +1175,16 @@ export class MarketplaceStore {
     return ok(this.account(target.id));
   }
 
-  audit(caller: Caller, now: number): MarketResult {
+  /** The newest staff actions; `rolesOnly` keeps to role and contributor changes, for the admin dashboard. */
+  audit(caller: Caller, now: number, rolesOnly = false): MarketResult {
     const staff = this.staff(caller, now, false);
     if ("status" in staff) return staff;
+    const admin = managesStaff(staff);
+    if (rolesOnly && !admin) return fail(403, DASHBOARD_ONLY);
     return ok(this.sql.exec<{ at: number; actor: string; action: string; target: string; note: string }>(
-      "SELECT at, actor, action, target, note FROM staff_audit WHERE owner_only = 0 OR ? ORDER BY id DESC LIMIT 200", Number(staff.role === "owner")).toArray()
-      .map((e) => ({ ...e, actor_name: this.name(e.actor) })));
+      `SELECT at, actor, action, target, note FROM staff_audit WHERE (owner_only = 0 OR ?)
+        ${rolesOnly ? "AND (action LIKE 'changed role%' OR action LIKE '% contributor')" : ""} ORDER BY id DESC LIMIT 200`, Number(admin)).toArray()
+      .map((e) => ({ ...e, actor_name: e.actor === "system" ? "Cinnabar" : this.name(e.actor), target_name: this.targetName(e.target) })));
   }
 
   /** Recover interrupted publications using the same gate used by immediate publication. */
@@ -1146,7 +1204,7 @@ export type MarketCall = Caller & (
   | { op: "release"; slug: string; version: string; sha256: string }
   | { op: "update"; slug: string; query: MarketplaceUpdateQuery }
   | { op: "me" } | { op: "mods" } | { op: "mod"; slug: string } | { op: "mine" } | { op: "queue" } | { op: "reports" }
-  | { op: "roles" } | { op: "contributor"; body: unknown }
+  | { op: "roles" } | { op: "role-audit" } | { op: "contributor"; body: unknown; player?: XboxPlayer | null }
   | { op: "people" } | { op: "audit" } | { op: "signout" }
   | { op: "send"; slug: string } | { op: "remove"; slug: string; body: unknown } | { op: "report"; slug: string; body: unknown }
   | { op: "upload-auth" } | { op: "precheck"; body: unknown } | { op: "submit"; body: unknown; file: SubmittedFile }
@@ -1163,7 +1221,7 @@ export type MarketCall = Caller & (
  * the same answer from them. A test checks every one against the Hub's actual anonymous answer.
  */
 export const SESSION_OPS = ["me", "mine", "signout", "username", "link-code", "unlink", "send", "remove", "report", "upload-auth", "precheck", "submit", "version",
-  "decide", "pull", "hide", "resolve", "role", "suspend", "queue", "reports", "people", "roles", "contributor", "audit", "private-media",
+  "decide", "pull", "hide", "resolve", "role", "suspend", "queue", "reports", "people", "roles", "role-audit", "contributor", "audit", "private-media",
 ] as const satisfies readonly MarketCall["op"][];
 
 /**
@@ -1193,7 +1251,8 @@ export function handle(store: MarketplaceStore, call: MarketCall, now: number): 
     case "queue": return store.queue(call, now);
     case "reports": return store.reports(call, now);
     case "roles": return store.roles(call, now);
-    case "contributor": return store.contributor(call, call.body, now);
+    case "role-audit": return store.audit(call, now, true);
+    case "contributor": return store.contributor(call, call.body, now, call.player);
     case "people": return store.people(call, now);
     case "audit": return store.audit(call, now);
     case "send": return store.send(call, call.slug, now);
