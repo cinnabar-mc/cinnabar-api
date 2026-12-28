@@ -1534,66 +1534,136 @@ describe("listing addresses", () => {
   });
 });
 
-describe("owner role dashboard", () => {
+describe("admin role dashboard", () => {
   const path = "/staff/roles";
-  const grant = { username: "ArtistOne", action: "grant", reason: "Created a model" };
-  it("keeps contributor status independent, private and behind fresh owner authorization", async () => {
+  type Row = { account_id: string | null; username: string | null; xuid: string | null; gamertag: string | null; contributor_id: number | null; role: string | null };
+  const roster = async (browser: Browser) => await (await browser.get(path)).json() as Row[];
+  /** Answers public Xbox lookups from `names` (XUID to gamertag) and counts them; `stale` maps an old name to an XUID. */
+  function fakeProfiles(names: Record<string, string>, stale: Record<string, string> = {}): string[] {
+    const spy = vi.mocked(globalThis.fetch), previous = spy.getMockImplementation()!, asked: string[] = [];
+    spy.mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      const [, kind, key] = /^https:\/\/api\.geysermc\.org\/v2\/xbox\/(xuid|gamertag)\/(.+)$/.exec(url) ?? [];
+      if (!kind) return previous(input, init);
+      const wanted = decodeURIComponent(key!);
+      asked.push(`${kind}/${wanted}`);
+      const xuid = Object.keys(names).find(id => names[id]!.replaceAll(" ", "").toLowerCase() === wanted.replaceAll(" ", "").toLowerCase()) ?? stale[wanted];
+      if (kind === "xuid" && xuid) return Response.json({ xuid: Number(xuid) });
+      if (kind === "gamertag" && names[wanted]) return Response.json({ gamertag: names[wanted] });
+      return Response.json({ message: "Unable to find user in our cache." }, { status: 503 });
+    });
+    restore.push(() => spy.mockImplementation(previous));
+    return asked;
+  }
+  const restore: (() => void)[] = [];
+  afterEach(() => restore.splice(0).forEach(undo => undo()));
+
+  it("is for admins and owners, behind CSRF, a recent sign-in and a reason", async () => {
+    const asked = fakeProfiles({ "99101": "Artist One" });
+    const grant = { gamertag: "artistone", action: "grant", reason: "Created a model" };
     const owner = await signIn(OWNER, "OreKeeper");
-    const player = await signIn("99012", grant.username);
-    const admin = await signIn("99013", "StaffOne");
-    await promote(owner, "StaffOne", "admin");
-    for (const browser of [player, admin]) {
-      expect((await browser.get(path)).status).toBe(403);
+    const player = await signIn("99012", "DashPlayer"), moderator = await signIn("99015", "DashMod"), admin = await signIn("99013", "DashAdmin");
+    await promote(owner, "DashAdmin", "admin");
+    await promote(owner, "DashMod", "moderator");
+    for (const browser of [player, moderator]) {
+      for (const page of [path, path + "/audit"]) expect((await browser.get(page)).status).toBe(403);
       expect((await browser.post(path, grant)).status).toBe(403);
     }
     expect((await api(path)).status).toBe(401);
-    expect((await api(path, { method: "POST", headers: { Cookie: owner.cookie, Origin: SITE,
+    expect((await api(path + "/audit")).status).toBe(401);
+    expect((await api(path, { method: "POST", headers: { Cookie: admin.cookie, Origin: SITE,
       "Content-Type": "application/json" }, body: JSON.stringify(grant) })).status).toBe(403);
-    expect((await owner.post(path, { ...grant, reason: "" })).status).toBe(400);
-    expect((await owner.post(path, grant)).status).toBe(200);
+    expect((await admin.post(path, { ...grant, reason: "" })).status).toBe(400);
+    for (const gamertag of [undefined, "", "../gamertag/1", "x".repeat(17)]) expect((await admin.post(path, { ...grant, gamertag })).status).toBe(400);
+    // Nothing above may reach the lookup service.
+    expect(asked).toEqual([]);
+
+    const added = await admin.post(path, grant);
+    expect(added.status).toBe(200);
+    expect(await added.json()).toEqual({ gamertag: "Artist One" });
     expect((await owner.post(path, grant)).status).toBe(409);
-    expect((await player.get("/staff/queue")).status).toBe(403);
-    expect(await (await admin.get("/staff/audit")).text()).not.toContain(grant.reason);
-    expect(await (await owner.get("/staff/audit")).text()).toContain(grant.reason);
-    expect(await (await owner.get(path)).text()).not.toContain("@test.invalid");
+    expect(await (await moderator.get("/staff/audit")).text()).not.toContain(grant.reason);
+    for (const page of ["/staff/audit", path + "/audit"]) expect(await (await admin.get(page)).text()).toContain(grant.reason);
+    const history = await (await admin.get(path + "/audit")).json() as { action: string; target_name: string | null }[];
+    expect(history).toContainEqual(expect.objectContaining({ action: "changed role to admin", target_name: "DashAdmin" }));
+    expect(history.every(entry => /^changed role|contributor$/.test(entry.action))).toBe(true);
+    expect(await (await admin.get(path)).text()).not.toContain("@test.invalid");
+    // Contributors aside, an admin's authority over staff is unchanged.
+    expect((await admin.post("/staff/people/role", { username: "DashPlayer", role: "admin", reason: "No" })).status).toBe(403);
     await runInDurableObject(hub(), (_: Hub, state) => {
       state.storage.sql.exec("UPDATE web_sessions SET created_at = created_at - 3600000");
     });
-    expect((await owner.post(path, grant)).status).toBe(401);
+    expect((await owner.post(path, { ...grant, gamertag: "Someone" })).status).toBe(401);
+    expect(asked).not.toContain("xuid/Someone");
   });
 
-  it("converts only complete grants, claims once on linking and refreshes live collections independently", async () => {
+  it("refuses names it can't confirm and prefers a connected player's signed name", async () => {
+    const asked = fakeProfiles({ "99102": "Renamed" }, { OldName: "99102" });
+    const owner = await signIn(OWNER, "OreKeeper");
+    const add = (gamertag: string) => owner.post(path, { action: "grant", gamertag, reason: "Helped" });
+    expect((await add("Nobody")).status).toBe(404);
+    expect((await add("OldName")).status).toBe(404);
+    const { client } = await login({ xuid: "99103", xname: "Playing Now" });
+    open.push(client);
+    const before = asked.length;
+    expect(await (await add("playingnow")).json()).toEqual({ gamertag: "Playing Now" });
+    expect(asked).toHaveLength(before);
+  });
+
+  it("gives contributors their items with no website account, before and after linking, and shows gamertags", async () => {
     const xuid = "99014";
     const make = (tag: string) => ({ ...catalog.items[0]!, id: "fixture:" + tag, free: false, tags: [tag] });
     const contributor = make("contributor"), founder = make("founder"), other = make("gift");
     await env.COSMETIC_ASSETS.put(CATALOG_KEY, JSON.stringify({ ...catalog, version: catalog.version + 1,
       items: [...catalog.items, contributor, founder, other] }));
     try {
+      fakeProfiles({ [xuid]: "Artist Two" });
       const owner = await signIn(OWNER, "OreKeeper");
       await hub().setCosmeticEntitlements(OWNER, [contributor.id], true);
       expect(await hub().importContributor(OWNER)).toEqual({ linked: true, founder: true });
       expect(await hub().importContributor(xuid)).toBeNull();
       await hub().setCosmeticEntitlements(xuid, [contributor.id, other.id], true);
       expect(await hub().importContributor(xuid)).toEqual({ linked: false, founder: false });
-      expect(await hub().importContributor(xuid)).toBeNull();
-      expect(await (await owner.get(path)).json()).toContainEqual(expect.objectContaining({ pending_xuid: xuid }));
-      const player = await signIn(xuid, "ArtistTwo");
-      const { client, welcome } = await login({ xuid });
+      // The name comes from the lookup the first time and from storage after it.
+      const row = { account_id: null, username: null, role: null, xuid, gamertag: "Artist Two" };
+      expect(await roster(owner)).toContainEqual(expect.objectContaining(row));
+      fakeProfiles({});
+      expect(await roster(owner)).toContainEqual(expect.objectContaining(row));
+
+      const { client, welcome } = await login({ xuid, xname: "Artist Renamed" });
       open.push(client);
       expect(welcome.owned_cosmetics).toEqual([other.id, contributor.id]);
+      expect(await roster(owner)).toContainEqual(expect.objectContaining({ xuid, gamertag: "Artist Renamed" }));
+
+      const player = await signIn(xuid, "ArtistTwo");
       await promote(owner, "ArtistTwo", "admin");
       expect(await next(client, "promoted")).toMatchObject({ owned_cosmetics: [other.id, contributor.id, founder.id] });
-      const roster = await (await owner.get(path)).json() as { username: string; contributor_id: number }[];
-      const member = roster.find(r => r.username === "ArtistTwo")!;
-      expect(member).toMatchObject({ role: "admin", pending_xuid: null });
-      expect((await owner.post(path, { action: "revoke", id: member.contributor_id, reason: "Retired" })).status).toBe(200);
-      expect(await next(client, "removed")).toMatchObject({ owned_cosmetics: [other.id, founder.id] });
+      const members = (await roster(owner)).filter(r => r.xuid === xuid);
+      expect(members).toEqual([expect.objectContaining({ role: "admin", username: "ArtistTwo", gamertag: "Artist Renamed" })]);
       expect((await player.post("/me/xbox/unlink")).status).toBe(204);
-      expect(await next(client, "unlinked")).toMatchObject({ owned_cosmetics: [other.id] });
-      expect((await player.get("/staff/queue")).status).toBe(200);
+      expect(await next(client, "unlinked")).toMatchObject({ owned_cosmetics: [other.id, contributor.id] });
+      expect(await next(client, "library")).toMatchObject({ type: "mod_library" });
+      expect((await owner.post(path, { action: "revoke", id: members[0]!.contributor_id, reason: "Retired" })).status).toBe(200);
+      expect(await next(client, "removed")).toMatchObject({ owned_cosmetics: [other.id] });
     } finally {
       await env.COSMETIC_ASSETS.delete(CATALOG_KEY);
       await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
     }
+  });
+
+  it("moves linked and unlinked memberships to their Xbox account and records any without one", async () => {
+    await runInDurableObject(env.HUB.get(env.HUB.idFromName("contributor-migration")), (_, state) => {
+      const sql = state.storage.sql;
+      sql.exec("DROP TABLE contributors");
+      sql.exec(`CREATE TABLE contributors (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT UNIQUE, pending_xuid TEXT UNIQUE)`);
+      sql.exec("DELETE FROM market_schema WHERE version >= 14");
+      sql.exec("INSERT INTO xbox_links (xuid, account_id, gamertag, linked_at) VALUES ('501', 'linked', 'Linked One', 1)");
+      sql.exec("INSERT INTO contributors (id, account_id, pending_xuid) VALUES (4, 'linked', NULL), (7, NULL, '502'), (9, 'unlinked', NULL)");
+      const store = state.storage.transactionSync(() => new MarketplaceStore(sql, new Set()));
+      expect(sql.exec("SELECT * FROM contributors ORDER BY id").toArray())
+        .toEqual([{ id: 4, xuid: "501", gamertag: "Linked One" }, { id: 7, xuid: "502", gamertag: null }]);
+      expect(sql.exec("SELECT target, owner_only FROM staff_audit").toArray()).toEqual([{ target: "unlinked", owner_only: 1 }]);
+      expect(["501", "502"].map(xuid => store.collections(xuid))).toEqual([["contributor"], ["contributor"]]);
+    });
   });
 });

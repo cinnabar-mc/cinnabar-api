@@ -341,6 +341,7 @@ marketplaceRoutes.post("/submissions", async (c) => {
 
 for (const op of ["queue", "reports", "people", "roles", "audit"] as const) marketplaceRoutes.get(`/staff/${op}`, (c) => forward(c, { op }));
 
+marketplaceRoutes.get("/staff/roles/audit", (c) => forward(c, { op: "role-audit" }));
 marketplaceRoutes.post("/staff/roles", c => forwardJson(c, INVALID_REQUEST, body => ({ op: "contributor", body })));
 
 marketplaceRoutes.get("/staff/versions/:id", async (c) => {

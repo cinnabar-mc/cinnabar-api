@@ -120,9 +120,11 @@ mod pages, files and revocations are public.
 - Admins also approve Acts and Network mods, pull versions, suspend accounts and manage moderators.
 - Owners come only from verified account emails in `OWNER_EMAILS` and manage admins.
 - Only owners can review their own mods. Nobody changes their own staff role.
-- Contributor is an independent membership. Owners manage it in the Roles dashboard with the same
-  session, CSRF, recent sign-in and reason checks as staff changes. Membership and the corresponding
-  audit notes are visible only to owners. A contributor receives no staff permissions.
+- Contributor is an independent membership of an Xbox account; it needs no website account and gives no staff
+  permissions. Admins and owners manage it by gamertag on the dashboard, with the same session, CSRF, recent
+  sign-in and reason checks as staff changes. Only they see the roster and its audit notes.
+- A gamertag is matched to a connected player's signed name first, then through GeyserMC's public Xbox lookup, and
+  confirmed in both directions. The membership is stored against the XUID, so a renamed player keeps it.
 - Every staff action is written to `staff_audit`.
 
 **Reach.** Each upload's `cinnabar:grants` section is read without compiling the component and filed on the
@@ -192,7 +194,7 @@ A source link is optional for every listing.
 | `POST /v1/staff/versions/:id/decision` `{decision: approve, changes or reject, note}` | staff |
 | `POST /v1/staff/reports/:id/resolve`, `POST /v1/staff/mods/:slug/hide` `{hidden, reason}` | staff, never for their own mod; restoring (`hidden: false`) needs an admin |
 | `POST /v1/staff/versions/:id/pull`, `POST /v1/staff/people/suspend` | admin |
-| `GET /v1/staff/roles` and `POST /v1/staff/roles` with `{action: "grant", username, reason}` or `{action: "revoke", id, reason}` | owner |
+| `GET /v1/staff/roles`, `GET /v1/staff/roles/audit` and `POST /v1/staff/roles` with `{action: "grant", gamertag, reason}` or `{action: "revoke", id, reason}` | admin |
 | `POST /v1/staff/people/role` `{account_id, role, reason}` | admin (moderators) or owner (admins) |
 
 Before enabling it in production:
@@ -298,6 +300,7 @@ keep its matching credential in a release environment restricted to release refs
   - the reports they file, with their account ID and text
   - creators' listings and uploaded components
   - the staff audit log, which names the acting account ID
+  - each contributor's XUID and current gamertag; adding one sends the typed gamertag to GeyserMC
 
 ## Shared emotes
 
@@ -404,11 +407,10 @@ lease and no longer carry cosmetic state; `hat_id` and `cosmetic` are removed.
 
 Free catalog items are owned by everyone. The Hub SQL `cosmetic_entitlements`
 table holds direct `(xuid,item_id)` grants. On the currently linked Xbox identity, admins and owners
-also get restricted items tagged `founder`. Independent contributor membership adds restricted items
-tagged `contributor`. Unlinking or removing a role drops its access while retaining direct grants.
+also get restricted items tagged `founder`; unlinking or losing the role drops them. Contributor membership adds
+restricted items tagged `contributor` to its Xbox account, linked or not. Direct grants are never affected.
 The same authenticated workflow can convert an existing complete Contributor grant once with
-`{operation: "import-contributor", xuid}`. An unlinked grant remains usable until the first verified
-link claims it for a marketplace account. Import never changes staff permissions.
+`{operation: "import-contributor", xuid}`. Import never changes staff permissions.
 
 The authenticated welcome sends
 `owned_cosmetics`; grants and revocations send `cosmetic_ownership` to connected
