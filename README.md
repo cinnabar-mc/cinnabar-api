@@ -119,7 +119,10 @@ mod pages, files and revocations are public.
 - Moderators review and resolve reports.
 - Admins also approve Acts and Network mods, pull versions, suspend accounts and manage moderators.
 - Owners come only from verified account emails in `OWNER_EMAILS` and manage admins.
-- Nobody reviews their own mod or changes their own role.
+- Only owners can review their own mods. Nobody changes their own staff role.
+- Contributor is an independent membership. Owners manage it in the Roles dashboard with the same
+  session, CSRF, recent sign-in and reason checks as staff changes. Membership and the corresponding
+  audit notes are visible only to owners. A contributor receives no staff permissions.
 - Every staff action is written to `staff_audit`.
 
 **Reach.** Each upload's `cinnabar:grants` section is read without compiling the component and filed on the
@@ -189,6 +192,7 @@ A source link is optional for every listing.
 | `POST /v1/staff/versions/:id/decision` `{decision: approve, changes or reject, note}` | staff |
 | `POST /v1/staff/reports/:id/resolve`, `POST /v1/staff/mods/:slug/hide` `{hidden, reason}` | staff, never for their own mod; restoring (`hidden: false`) needs an admin |
 | `POST /v1/staff/versions/:id/pull`, `POST /v1/staff/people/suspend` | admin |
+| `GET /v1/staff/roles` and `POST /v1/staff/roles` with `{action: "grant", username, reason}` or `{action: "revoke", id, reason}` | owner |
 | `POST /v1/staff/people/role` `{account_id, role, reason}` | admin (moderators) or owner (admins) |
 
 Before enabling it in production:
@@ -399,7 +403,14 @@ A visibility or nearby change may repeat the same revision. Emotes keep their ow
 lease and no longer carry cosmetic state; `hat_id` and `cosmetic` are removed.
 
 Free catalog items are owned by everyone. The Hub SQL `cosmetic_entitlements`
-table owns `(xuid,item_id)` grants for paid items. The authenticated welcome sends
+table holds direct `(xuid,item_id)` grants. On the currently linked Xbox identity, admins and owners
+also get restricted items tagged `founder`. Independent contributor membership adds restricted items
+tagged `contributor`. Unlinking or removing a role drops its access while retaining direct grants.
+The same authenticated workflow can convert an existing complete Contributor grant once with
+`{operation: "import-contributor", xuid}`. An unlinked grant remains usable until the first verified
+link claims it for a marketplace account. Import never changes staff permissions.
+
+The authenticated welcome sends
 `owned_cosmetics`; grants and revocations send `cosmetic_ownership` to connected
 account sockets. Loadout admission and replay check the database again, including
 after hibernation. Display names never authorize ownership.

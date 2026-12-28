@@ -113,7 +113,7 @@ export class Hub extends DurableObject<Env> {
   private readonly market: MarketplaceStore;
   /** The last signed revocation list, see `reusableRevocations`. */
   private revocationMemo: SignedRevocations | null = null;
-  private readonly entitlements = new Map<string, Set<string>>();
+  private readonly entitlements = new Map<string, { catalog: Catalog; items: Set<string> }>();
   private readonly loginRewards: LoginRewards;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -627,12 +627,17 @@ export class Hub extends DurableObject<Env> {
    * whose library changed get it pushed to every live client.
    */
   async marketplace(call: MarketCall): Promise<MarketResult> {
+    // Load before mutating so no socket can replay a revoked grant between commit and cache invalidation.
+    if (this.byXuid.size && ["contributor", "role", "signin", "unlink"].includes(call.op)) {
+      this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS);
+    }
     const result = this.ctx.storage.transactionSync(() => handle(this.market, call, Date.now()));
     if ((call.op === "me" || call.op === "username") && result.status === 200) {
       const account = (result.body as { account: { xbox: { xuid: string } | null } | null }).account;
       (result.body as { game_online: boolean }).game_online = !!account?.xbox && [...(this.byXuid.get(account.xbox.xuid) ?? [])]
         .some((ws) => this.sessions.get(ws)?.stage === "ready");
     }
+    if (result.cosmetics && this.byXuid.has(result.cosmetics)) this.refreshOwnership(result.cosmetics);
     if (result.approved !== undefined) {
       const published = await this.publishMod(result.approved);
       if (!published) return { status: 503, body: { error: "Publication is pending. The release remains private; retry after configuration or storage recovers." } };
@@ -656,7 +661,10 @@ export class Hub extends DurableObject<Env> {
     const hash = await sha256Base64Url(normalizeLinkCode(code));
     const result = this.ctx.storage.transactionSync(() => this.market.linkXbox(hash, state.xuid, state.displayName, now));
     send(ws, { type: "account_link_result", ...result });
-    if (result.ok) this.notifyModLibrary(state.xuid);
+    if (result.ok) {
+      this.notifyModLibrary(state.xuid);
+      this.refreshOwnership(state.xuid);
+    }
   }
 
   /** Broadcasts one account's current selections to its own authenticated clients only. */
@@ -713,11 +721,15 @@ export class Hub extends DurableObject<Env> {
   /** Caches grants only while an account has connected sockets; administrative changes invalidate them. */
   private ownedCosmeticIds(xuid: string): Set<string> {
     const cached = this.entitlements.get(xuid);
-    if (cached) return cached;
+    if (cached?.catalog === this.cosmeticCatalog) return cached.items;
     const items = new Set(this.ctx.storage.sql.exec<{ item_id: string }>(
       "SELECT item_id FROM cosmetic_entitlements WHERE xuid = ? ORDER BY item_id", xuid,
     ).toArray().map((row) => row.item_id));
-    if (this.byXuid.has(xuid)) this.entitlements.set(xuid, items);
+    const tags = this.market.collections(xuid);
+    if (tags.length) for (const item of this.cosmeticCatalog.items) {
+      if (!item.free && item.tags.some(tag => tags.includes(tag))) items.add(item.id);
+    }
+    if (this.byXuid.has(xuid)) this.entitlements.set(xuid, { catalog: this.cosmeticCatalog, items });
     return items;
   }
 
@@ -775,9 +787,36 @@ export class Hub extends DurableObject<Env> {
         else this.ctx.storage.sql.exec("DELETE FROM cosmetic_entitlements WHERE xuid = ? AND item_id = ?", xuid, id);
       }
     });
+    return this.refreshOwnership(xuid, true);
+  }
+
+  /** Migrate a complete direct grant atomically. The publisher cannot assign marketplace staff. */
+  async importContributor(xuid: string): Promise<{ linked: boolean; founder: boolean } | null> {
+    if (!/^[0-9]{1,20}$/.test(xuid)) return null;
+    this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS, Date.now(), true);
+    const collection = this.cosmeticCatalog.items.filter(item => !item.free && item.tags.includes("contributor"));
+    if (!collection.length) return null;
+    const linked = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const direct = new Set(sql.exec<{ item_id: string }>("SELECT item_id FROM cosmetic_entitlements WHERE xuid = ?", xuid)
+        .toArray().map(row => row.item_id));
+      if (!collection.every(item => direct.has(item.id))) return null;
+      for (const item of collection) sql.exec("DELETE FROM cosmetic_entitlements WHERE xuid = ? AND item_id = ?", xuid, item.id);
+      return this.market.importContributor(xuid, Date.now());
+    });
+    if (linked === null) return null;
+    this.refreshOwnership(xuid);
+    return { linked, founder: this.market.collections(xuid).includes("founder") };
+  }
+
+  /** Refresh connected sockets after a grant, link or role change, including any visible loadout. */
+  private refreshOwnership(xuid: string, force = false): string[] {
+    const previous = this.entitlements.get(xuid)?.items;
     this.entitlements.delete(xuid);
     const items = this.ownedCosmetics(xuid);
+    if (!force && previous?.size === items.length && items.every(id => previous.has(id))) return items;
     for (const ws of this.byXuid.get(xuid) ?? []) {
+      if (this.sessions.get(ws)?.stage !== "ready") continue;
       send(ws, { type: "cosmetic_ownership", owned_cosmetics: items });
       const state = this.sessions.get(ws);
       if (state?.stage === "ready") this.broadcastLoadout(state);
