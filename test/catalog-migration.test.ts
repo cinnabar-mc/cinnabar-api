@@ -73,7 +73,8 @@ it.each(["close", "error"] as const)("replays paid selections after a hibernated
   await a.client.lookup([], 2);
   b.client.send({ type: "emote_state", emote_id: null, elapsed_ms: 0, xuids: [owner] });
   expect(await b.client.next()).toMatchObject({ type: "loadout", slots: { head: paid.id } });
-  await runInDurableObject(hub(), async (_instance, state) => {
+  await runInDurableObject(hub(), async (live: Hub, state) => {
+    live.saveWatches();
     const publisher = state.getWebSockets().find((ws) => ws.deserializeAttachment()?.xuid === owner)!;
     const closing = vi.spyOn(publisher, "readyState", "get").mockReturnValue(WebSocket.CLOSING);
     try {

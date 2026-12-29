@@ -63,7 +63,8 @@ type Session =
   | { stage: "ready"; xuid: string; displayName: string; uuid: string; channel: Channel; visible: boolean; lastSeen?: number;
       linkAttempts?: number;
       loadout?: LoadoutState;
-      watching?: string[]; emote?: { id: string; elapsed: number; updated: number }; lookupBudget?: LookupBudget };
+      /** Nearby players this client watches; saved outside the attachment, under `watchKey` once a row exists. */
+      watching?: string[]; watchKey?: string; emote?: { id: string; elapsed: number; updated: number }; lookupBudget?: LookupBudget };
 
 interface LookupBudget {
   tokens: number;
@@ -83,6 +84,9 @@ type Ready = Extract<Attachment, { stage: "ready" }>;
 /** Written over a forgotten socket's attachment so a wake before the close completes doesn't restore it. */
 const CLOSED = { stage: "closed" } as const;
 
+/** How long the Hub must go without a frame before it saves changed watch lists. */
+export const WATCH_SAVE_QUIET_MS = 5_000;
+
 const releaseKey = (channel: Channel) => `release:${channel}`;
 
 /**
@@ -98,6 +102,12 @@ export class Hub extends DurableObject<Env> {
   private readonly linger = new Map<string, number>();
   private readonly byChannel = new Map<Channel, Set<WebSocket>>();
   private readonly emoteWatchers = new Map<string, Set<WebSocket>>();
+  /** Sockets whose watch list differs from its saved row. */
+  private readonly unsavedWatches = new Set<WebSocket>();
+  /** Saved lists no open socket claimed on wake: their sockets are closing, or were lost without a close event. */
+  private readonly unclaimedWatches = new Map<string, string[]>();
+  private watchTimer: ReturnType<typeof setTimeout> | undefined;
+  private lastFrameAt = 0;
   private readonly sockets = new Set<WebSocket>();
   private readonly pendingByIp = new Map<string, number>();
   private readonly ipBySocket = new Map<WebSocket, string>();
@@ -133,6 +143,10 @@ export class Hub extends DurableObject<Env> {
     ctx.storage.sql.exec("INSERT OR IGNORE INTO hub_config (key, value) VALUES ('ip_salt', ?)", crypto.randomUUID());
     this.ipSalt = ctx.storage.sql.exec<{ value: string }>("SELECT value FROM hub_config WHERE key = 'ip_salt'").one().value;
     this.uniqueUsers = new UniqueUsers(ctx.storage.sql, this.ipSalt);
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS socket_watches (id TEXT PRIMARY KEY, ids TEXT NOT NULL) WITHOUT ROWID");
+    for (const row of ctx.storage.sql.exec<{ id: string; ids: string }>("SELECT id, ids FROM socket_watches")) {
+      this.unclaimedWatches.set(row.id, JSON.parse(row.ids) as string[]);
+    }
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     for (const ws of ctx.getWebSockets()) {
       this.sockets.add(ws);
@@ -143,9 +157,15 @@ export class Hub extends DurableObject<Env> {
           this.close(ws, 1012, "identity refresh required");
           continue;
         }
-        this.save(ws, attachment, false);
+        this.save(ws, this.withWatches(attachment), false);
+        if (attachment.stage === "ready") {
+          if (attachment.watchKey) this.unclaimedWatches.delete(attachment.watchKey);
+          // Attachments written before watch lists had their own table still hold one.
+          if (attachment.watching) this.unsavedWatches.add(ws);
+        }
       }
     }
+    if (this.unsavedWatches.size || this.unclaimedWatches.size) this.saveWatchesWhenQuiet();
   }
 
   /** Counts unique visible accounts with a fresh authenticated socket, excluding retained presence. */
@@ -393,7 +413,7 @@ export class Hub extends DurableObject<Env> {
       return;
     }
     if (exceedsFrameLimit(message)) return this.close(ws, Close.tooBig, "frame too large");
-    const now = Date.now();
+    const now = this.lastFrameAt = Date.now();
     const previous = attachment.traffic;
     const traffic: Traffic = now - previous.startedAt >= FLOOD_WINDOW_MS
       ? { startedAt: now, frames: 0, bytes: 0, rateLimited: previous.rateLimited }
@@ -526,6 +546,48 @@ export class Hub extends DurableObject<Env> {
 
     if (latest && compareReleases(latest.version, latest.build, pending.clientVersion, pending.clientBuild) > 0) {
       send(ws, { type: "release", ...latest });
+    }
+  }
+
+  /** Rejoins a restored session with the watch list saved outside its attachment. */
+  private withWatches(attachment: Attachment): Attachment {
+    if (attachment.stage !== "ready" || attachment.watching || !attachment.watchKey) return attachment;
+    return { ...attachment, watching: this.unclaimedWatches.get(attachment.watchKey) };
+  }
+
+  /**
+   * Saves changed watch lists once no frame has arrived for a while. The pending timer keeps the Hub from hibernating
+   * before then, and a busy Hub never needs the copy, so a moving crowd costs no database writes.
+   */
+  saveWatchesWhenQuiet(): void {
+    this.watchTimer ??= setTimeout(() => {
+      this.watchTimer = undefined;
+      if (Date.now() - this.lastFrameAt < WATCH_SAVE_QUIET_MS) return this.saveWatchesWhenQuiet();
+      // A failed write leaves the lists unsaved until the next change instead of keeping the Hub awake to retry.
+      try { this.saveWatches(); } catch { this.count("watch_save_failed"); }
+    }, WATCH_SAVE_QUIET_MS);
+  }
+
+  /** Writes every changed watch list, for the next wake, and deletes the rows of sockets that no longer exist. */
+  saveWatches(): void {
+    clearTimeout(this.watchTimer);
+    this.watchTimer = undefined;
+    const keys = new Map<WebSocket, string>();
+    this.ctx.storage.transactionSync(() => {
+      for (const ws of this.unsavedWatches) {
+        const session = this.sessions.get(ws);
+        if (session?.stage !== "ready" || (!session.watching?.length && !session.watchKey)) continue;
+        const key = session.watchKey ?? crypto.randomUUID();
+        this.ctx.storage.sql.exec("INSERT OR REPLACE INTO socket_watches (id, ids) VALUES (?, ?)", key, JSON.stringify(session.watching ?? []));
+        keys.set(ws, key);
+      }
+      for (const key of this.unclaimedWatches.keys()) this.ctx.storage.sql.exec("DELETE FROM socket_watches WHERE id = ?", key);
+    });
+    this.unsavedWatches.clear();
+    this.unclaimedWatches.clear();
+    for (const [ws, watchKey] of keys) {
+      const session = this.sessions.get(ws) as Ready;
+      if (session.watchKey !== watchKey) this.save(ws, { ...session, watchKey });
     }
   }
 
@@ -943,7 +1005,7 @@ export class Hub extends DurableObject<Env> {
   }
 
   /** Emits one point per counter per invocation; callers aggregate loops, and analytics failures are dropped. */
-  private count(event: "admission_refused" | "authentication_failed" | "overload_closed" | "lookup", value = 1): void {
+  private count(event: "admission_refused" | "authentication_failed" | "overload_closed" | "lookup" | "watch_save_failed", value = 1): void {
     count(this.env.METRICS, event, value);
   }
 
@@ -1011,7 +1073,10 @@ export class Hub extends DurableObject<Env> {
       // A socket joining a spent account carries its bucket too, so rotating sockets can't shed it.
       attachment.lookupBudget ??= this.lookupBudgets.get(attachment.xuid);
     } else attachment.ipHash ??= this.sessions.get(ws)?.ipHash;
-    if (persist) ws.serializeAttachment(attachment);
+    if (persist) {
+      const { watching: _, ...stored } = attachment as Ready;
+      ws.serializeAttachment(stored);
+    }
     if (attachment.stage === "ready") {
       this.releasePendingIp(ws);
     } else if (attachment.ipHash && !this.ipBySocket.has(ws)) {
@@ -1030,6 +1095,10 @@ export class Hub extends DurableObject<Env> {
         const watching = new Set(attachment.watching);
         for (const id of before ?? []) if (!watching.delete(id)) unindex(this.emoteWatchers, id, ws);
         for (const id of watching) index(this.emoteWatchers, id, ws);
+        if (persist) {
+          this.unsavedWatches.add(ws);
+          this.saveWatchesWhenQuiet();
+        }
       }
       const budget = attachment.lookupBudget;
       const current = this.lookupBudgets.get(attachment.xuid);
@@ -1053,9 +1122,11 @@ export class Hub extends DurableObject<Env> {
   /** Removes session indexes, recovering departure state from the socket after hibernation. */
   private forget(ws: WebSocket): void {
     this.releasePendingIp(ws);
-    const attachment = this.sessions.get(ws)
+    let attachment = this.sessions.get(ws)
       ?? (ws.deserializeAttachment() as Attachment | typeof CLOSED | null);
+    if (attachment && attachment.stage !== "closed") attachment = this.withWatches(attachment);
     this.sessions.delete(ws);
+    this.unsavedWatches.delete(ws);
     try {
       ws.serializeAttachment(CLOSED);
     } catch {
@@ -1082,6 +1153,10 @@ export class Hub extends DurableObject<Env> {
           "INSERT OR REPLACE INTO lookup_budgets (xuid, tokens, updated_at) VALUES (?, ?, ?)",
           attachment.xuid, budget.tokens, budget.updatedAt,
         );
+      }
+      if (attachment.watchKey) {
+        this.unclaimedWatches.delete(attachment.watchKey);
+        this.ctx.storage.sql.exec("DELETE FROM socket_watches WHERE id = ?", attachment.watchKey);
       }
     }
   }

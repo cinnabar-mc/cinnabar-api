@@ -278,6 +278,8 @@ keep its matching credential in a release environment restricted to release refs
   nonce, public key, client version and build. Verified display names stay with active
   connection attachments for administrative queries; tokens are never stored. Neither
   display names nor tokens are sent in welcome.
+- A connection's list of nearby players stays in Hub memory. When the Hub falls quiet, it is also saved to Durable
+  Object storage under a random key so hibernation doesn't lose it, and it is deleted when the connection closes.
 - Account lookup budgets survive reconnects and hibernation in Durable Object storage. Each
   record holds only an XUID, remaining token count and refill timestamp; an alarm removes records
   unused for five minutes. Requested rosters and lookup results are not retained.
@@ -288,7 +290,7 @@ keep its matching credential in a release environment restricted to release refs
 - Server addresses are not sent, but submitted roster XUIDs can reveal who shares a server.
   Player data is not logged. Analytics Engine receives only fixed event labels and counts for
   admission refusals, authentication failures, overload closes, lookups, history storage work,
-  publication failures and cache failures, with no identifiers
+  publication failures, watch-list save failures and cache failures, with no identifiers
   or payloads. Counts are aggregated per invocation; failed metric writes are dropped without
   affecting admission or cleanup. Workers observability remains off so invocation logs do not
   record request metadata.
@@ -315,7 +317,7 @@ clients cannot supply another account's identity. Clients ignore unknown clip id
 The existing visibility option controls publishing. Stops, visibility opt-out, disconnects and
 removed peers withdraw playback. Active updates carry a remaining lease of at most 15 seconds;
 clients renew at five-second intervals and expire silence locally. Newly subscribed clients
-receive only a still-live dance. Socket attachments retain watches and phases across hibernation;
+receive only a still-live dance. Socket attachments retain phases, and the Hub's storage retains watches, across hibernation;
 no emote history is written to durable storage or logs. No server addresses are sent.
 
 ## Development

@@ -103,7 +103,8 @@ it("announces an account only near its visible sockets", async () => {
 it("restores session loadouts through hibernation without an emote lease", async () => {
   const a = await player(A), b = await player(B);
   watch(a, [B]); equip(a, 3); await flush(a);
-  await runInDurableObject(hub(), async (_, state) => {
+  await runInDurableObject(hub(), async (live: Hub, state) => {
+    live.saveWatches();
     const rebuilt = new Hub(state, env);
     const receiver = state.getWebSockets().find((ws) => ws.deserializeAttachment()?.xuid === B)!;
     await rebuilt.webSocketMessage(receiver, JSON.stringify({ type: "emote_state", emote_id: null, elapsed_ms: 0, xuids: [A] }));
@@ -123,7 +124,8 @@ it.each([
   if (a2) { watch(a2, [B]); await flush(a2); }
   await flush(a); await flush(b);
   equip(a, 4); await b.next();
-  await runInDurableObject(hub(), async (_, state) => {
+  await runInDurableObject(hub(), async (live: Hub, state) => {
+    live.saveWatches();
     const sockets = state.getWebSockets();
     const publisher = sockets.find((ws) => ws.deserializeAttachment()?.xuid === A)!;
     const receiver = sockets.find((ws) => ws.deserializeAttachment()?.xuid === B)!;
