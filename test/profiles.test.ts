@@ -1,22 +1,23 @@
-import { Validator, type Schema } from "@cfworker/json-schema";
 import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import schema from "../schema/v1.json";
 import catalog from "../src/catalog.json";
 import { identityUuid } from "../src/identity";
+import { Hub } from "../src/hub";
 import { sha256Base64Url } from "../src/marketplace/auth";
 import { CATALOGUE_KEY, listingKey, MarketplaceSnapshots } from "../src/marketplace/snapshots";
 import { MarketplaceStore } from "../src/marketplace/store";
+import { BADGES, SECTIONS } from "../src/profiles/policy";
 import { ProfileStore } from "../src/profiles/store";
+import { validatorFor } from "../src/protocol";
 import { hub, installFakeIssuer, login, type Client } from "./helpers";
 
 const SITE = "https://site.test";
 const OWNER_EMAIL = "2535400000009001@test.invalid";
 const bunny = catalog.items.find(item => item.id === "cinnabar:bunny_ears")!;
 const wings = catalog.items.find(item => item.slot === "back")!;
-const publicProfile = new Validator({ $ref: `${schema.$id}#/$defs/PublicProfile` }, "2020-12");
-publicProfile.addSchema(schema as unknown as Schema);
+const publicProfile = validatorFor("PublicProfile");
 const sockets: Client[] = [];
 let serial = 0;
 
@@ -36,6 +37,8 @@ const publicRead = (handle: string) => exports.default.fetch(`https://api.test/v
 const EDIT = { published: true, bio: "Bridging since 2016", banner: "stars", color: "tide", showcase: [bunny.id],
   visible: ["character", "showcase", "badges", "member_since", "players_list"] };
 interface Mine { handle: string | null; saved: boolean; profile: typeof EDIT; public: Record<string, unknown> | null; hidden_reason: string | null; badges: string[]; handle_change_at: string | null }
+
+interface Report { id: number; account_id: string; reporter: string | null; reporter_name: string | null; status: string; reason: string; handle: string; bio: string; details: string }
 
 /** Signs a new account in at the store and drives the real HTTP routes with its cookie and CSRF token. */
 async function account(o: { email?: string; handle?: string; xuid?: string; role?: string } = {}) {
@@ -67,6 +70,19 @@ async function game(xuid: string, visible = true, xname = "Secret Gamertag") {
   sockets.push(client);
   return client;
 }
+/** Stores a signed, approved version of `slug`, creating its listing; nothing is projected until the next publication. */
+async function liveVersion(id: number, slug: string, version: string, creator: string, reviewer: string) {
+  await sql(`INSERT OR IGNORE INTO mod_listings (slug, creator, name, summary, description, source, created_at) VALUES (?, ?, '', '', '', '', 0)`, slug, creator);
+  await sql(`INSERT INTO mod_versions (id, slug, version, sha256, bytes, grants, reach, status, submitted_at, decided_at, signature, statement)
+    VALUES (?, ?, ?, ?, 1, '{}', 0, 'approved', 0, 0, 's', '{}')`, id, slug, version, id.toString(16).padStart(64, "0"));
+  await sql("INSERT INTO mod_pipeline (version_id, metadata, job_id, publish_mode) VALUES (?, '{}', ?, 'manual')", id, `${slug}-${version}`);
+  await sql("INSERT INTO mod_approvals (version_id, account_id, admin, at) VALUES (?, ?, 1, 0)", id, reviewer);
+}
+const publicMod = async (slug: string) => {
+  const catalogue = await (await exports.default.fetch("https://api.test/v1/mods")).json() as { slug: string }[];
+  const detail = await exports.default.fetch(`https://api.test/v1/mods/${slug}`);
+  return { summary: catalogue.find(mod => mod.slug === slug), detail: detail.status === 200 ? await detail.json() as object : null };
+};
 /** A round trip on the same socket, so everything sent before it has been handled. */
 const settled = (client: Client) => client.lookup([], 99);
 
@@ -77,7 +93,7 @@ describe("publishing", () => {
     await runInDurableObject(hub(), (_, state) => {
       const storage = state.storage.sql;
       const market = new MarketplaceStore(storage, new Set());
-      const wardrobe = { admit: vi.fn(() => ({})), wearable: vi.fn(() => []), wearing: vi.fn(() => ({})) };
+      const wardrobe = { owned: vi.fn(() => new Set<string>()), admit: vi.fn(() => ({})), wearable: vi.fn(() => []), wearing: vi.fn(() => ({})) };
       const profiles = new ProfileStore(storage, market, wardrobe, true);
       const now = Date.now();
       const before = profiles.read("DefaultPlayer");
@@ -141,32 +157,44 @@ describe("publishing", () => {
     expect(await player.mine()).toMatchObject({ handle: "Vanisher", saved: false });
   });
 
-  it("erases deleted profile content while keeping a redacted open case in the moderation queue", async () => {
+  it("keeps an open report's evidence through deletion and erases it once staff resolve the report", async () => {
     const player = await account({ handle: "ReportedDelete" }), reporter = await account(), moderator = await account({ role: "moderator" });
+    const reports = async () => (await (await moderator.get("/staff/profiles/reports")).json() as Report[]).filter(row => row.account_id === player.id);
+    const report = async (details: string) => expect((await reporter.post("/profiles/ReportedDelete/reports", { reason: "spam", details })).status).toBe(200);
+    const resolve = async (id: number) => expect((await moderator.post(`/staff/profiles/reports/${id}/resolve`, { note: "Reviewed" })).status).toBe(200);
     expect((await player.save({ bio: "Reported bio" })).status).toBe(200);
-    expect((await reporter.post("/profiles/ReportedDelete/reports", { reason: "spam", details: "Already reviewed" })).status).toBe(200);
-    const [resolved] = await sql<{ id: number }>("SELECT id FROM profile_reports WHERE account_id = ?", player.id);
-    expect((await moderator.post(`/staff/profiles/reports/${resolved!.id}/resolve`, { note: "Reviewed" })).status).toBe(200);
-    expect((await reporter.post("/profiles/ReportedDelete/reports", { reason: "spam", details: "Reporter text" })).status).toBe(200);
-    expect((await player.post("/me/profile/delete")).status).toBe(200);
-    expect((await player.post("/me/profile/delete")).status).toBe(200);
-    expect((await player.save({ bio: "Reported bio" })).status).toBe(200);
-    expect((await publicRead("ReportedDelete")).status).toBe(200);
-    expect((await reporter.get("/staff/profiles/reports")).status).toBe(403);
-    const reports = await (await moderator.get("/staff/profiles/reports")).json() as { account_id: string }[];
-    expect(reports.filter(row => row.account_id === player.id)).toEqual([
-      expect.objectContaining({ status: "open", reason: "spam", handle: "", bio: "", details: "", current_handle: "ReportedDelete" }),
-    ]);
+    await report("Already reviewed");
+    await resolve((await reports())[0]!.id);
+    await report("Reporter text");
+    for (let i = 0; i < 2; i++) expect((await player.post("/me/profile/delete")).status).toBe(200);
     expect((await player.save({ bio: "New profile text" })).status).toBe(200);
-    for (const details of ["New evidence", "Duplicate evidence"]) {
-      expect((await reporter.post("/profiles/ReportedDelete/reports", { reason: "spam", details })).status).toBe(200);
+    expect(await reports()).toEqual([expect.objectContaining({ status: "open", reason: "spam", handle: "ReportedDelete", bio: "Reported bio",
+      details: "Reporter text", current_handle: "ReportedDelete" })]);
+
+    await report("New evidence");
+    for (const { id } of await reports()) await resolve(id);
+    expect(await reports()).toEqual([
+      expect.objectContaining({ status: "resolved", handle: "ReportedDelete", bio: "New profile text", details: "New evidence" }),
+      expect.objectContaining({ status: "resolved", reason: "spam", resolution: "Reviewed", handle: "", bio: "", details: "" }),
+    ]);
+  });
+
+  it("lets a suspended account delete its profile but not the reports about it", async () => {
+    const player = await account({ handle: "BannedScrubber" }), reporter = await account(), moderator = await account({ role: "moderator" });
+    const reports = async () => (await (await moderator.get("/staff/profiles/reports")).json() as Report[]).filter(row => row.account_id === player.id);
+    const resolve = async (id: number) => expect((await moderator.post(`/staff/profiles/reports/${id}/resolve`, { note: "Reviewed" })).status).toBe(200);
+    expect((await player.save({ bio: "Evidence" })).status).toBe(200);
+    for (const details of ["First", "Second"]) {
+      expect((await reporter.post("/profiles/BannedScrubber/reports", { reason: "abusive", details })).status).toBe(200);
     }
-    const fresh = await (await moderator.get("/staff/profiles/reports")).json() as { account_id: string }[];
-    expect(fresh.filter(row => row.account_id === player.id)).toEqual(expect.arrayContaining([
-      expect.objectContaining({ status: "open", handle: "", bio: "", details: "" }),
-      expect.objectContaining({ status: "open", handle: "ReportedDelete", bio: "New profile text", details: "New evidence" }),
-    ]));
-    expect(fresh.filter(row => row.account_id === player.id)).toHaveLength(2);
+    await resolve((await reports())[0]!.id);
+    await sql("UPDATE accounts SET suspended = 1 WHERE id = ?", player.id);
+    const before = await reports();
+    expect((await player.post("/me/profile/delete")).status).toBe(200);
+    expect(await sql("SELECT * FROM profiles WHERE account_id = ?", player.id)).toEqual([]);
+    expect(await reports()).toEqual(before);
+    await resolve(before.find(row => row.status === "open")!.id);
+    expect((await reports()).map(row => [row.handle, row.bio, row.details])).toEqual([["BannedScrubber", "Evidence", "Second"], ["BannedScrubber", "Evidence", "First"]]);
   });
 
   it("requires a session, CSRF, the site's origin and a username", async () => {
@@ -199,6 +227,30 @@ describe("publishing", () => {
     expect((await publicRead("OriginPlayer")).status).toBe(200);
   });
 
+  it("refuses any cookie-authenticated method but a read from another origin", async () => {
+    const { get } = await account({ handle: "MethodPlayer" });
+    expect((await get("/me/profile")).status).toBe(200);
+    for (const [method, status] of [["PUT", 403], ["PATCH", 403], ["DELETE", 403], ["HEAD", 200]] as const) {
+      const response = await exports.default.fetch("https://api.test/v1/me/profile", { method, headers: {
+        Cookie: `__Host-cinnabar_session=session-${serial}`, Origin: "https://evil.test" } });
+      expect(response.status, method).toBe(status);
+    }
+  });
+
+  it("refuses requests without a session or a possible handle before reading the body or calling the Hub", async () => {
+    const calls = vi.spyOn(env.HUB, "get");
+    try {
+      const send = (path: string, headers = {}) => exports.default.fetch(`https://api.test/v1${path}`, { method: "POST", body: "not json", headers });
+      for (const path of ["/me/profile", "/me/profile/username", "/profiles/Somebody/reports", "/staff/profiles/hide", "/staff/profiles/reports/1/resolve"]) {
+        expect((await send(path)).status, path).toBe(401);
+      }
+      expect((await send("/profiles/not-a-handle/reports", { Cookie: "__Host-cinnabar_session=any", Origin: SITE })).status).toBe(404);
+      expect(calls).not.toHaveBeenCalled();
+    } finally {
+      calls.mockRestore();
+    }
+  });
+
   it("refuses unbounded, disguised or invented content", async () => {
     const player = await account({ handle: "Careful" });
     for (const edit of [{ bio: "x".repeat(161) }, { bio: "two\nlines" }, { bio: "abc\u202Edcb" }, { bio: "zero\u200Bwidth" }, { bio: "\ud800" }, { bio: "e" + "\u0301".repeat(6) },
@@ -211,12 +263,58 @@ describe("publishing", () => {
     expect((await player.save({ bio: "<b>hi</b> 👩‍🚀" })).status).toBe(200);
   });
 
+  it("refuses a bio that only looks empty", async () => {
+    const player = await account({ handle: "Blank" });
+    for (const bio of ["\u3164", "\u115f\u1160 \uffa0", "\u2800\u2800", "\u200d", "\u200c\ufe0f"]) {
+      expect((await player.save({ bio })).status, JSON.stringify(bio)).toBe(400);
+    }
+    for (const bio of ["❤️", "안녕", "\u2801", "a\u3164", ""]) expect((await player.save({ bio })).status, JSON.stringify(bio)).toBe(200);
+  });
+
   it("limits edits per account and forgets them after the window", async () => {
     const player = await account({ handle: "Busy" });
     for (let i = 0; i < 20; i++) expect((await player.save()).status).toBe(200);
     expect((await player.save()).status).toBe(429);
+    // Deleting shares the limit, and a refused delete erases nothing.
+    expect((await player.post("/me/profile/delete")).status).toBe(429);
+    expect((await player.mine()).saved).toBe(true);
     await sql("UPDATE profile_edits SET at = at - 600000 WHERE account_id = ?", player.id);
     expect((await player.save()).status).toBe(200);
+    for (let i = 0; i < 19; i++) expect((await player.post("/me/profile/delete")).status).toBe(200);
+    expect((await player.post("/me/profile/delete")).status).toBe(429);
+  });
+
+  it("treats only a true rollout variable as public by default", async () => {
+    await account({ handle: "RolloutPlayer" });
+    await runInDurableObject(hub(), async (_, state) => {
+      for (const [value, status] of [["false", 404], ["true", 404], [1, 404], [undefined, 404], [false, 404], [true, 200]] as const) {
+        const instance = new Hub(state, { ...env, PUBLIC_PROFILES_BY_DEFAULT: value } as unknown as Env);
+        expect((await instance.profile({ op: "read", handle: "RolloutPlayer" })).status, `${typeof value} ${value}`).toBe(status);
+      }
+    });
+  });
+
+  it("reports the owner's own choice while a suspension or staff hide overrides it", async () => {
+    const player = await account({ handle: "BenchedDefault" });
+    await runInDurableObject(hub(), (_, state) => {
+      const storage = state.storage.sql, now = Date.now();
+      const wardrobe = { owned: () => new Set<string>(), admit: () => ({}), wearable: () => [], wearing: () => null };
+      const profiles = new ProfileStore(storage, new MarketplaceStore(storage, new Set()), wardrobe, true);
+      const mine = () => profiles.mine(player.caller, now).body as Mine;
+      expect(mine()).toMatchObject({ saved: false, profile: { published: true, visible: [] }, public: { handle: "BenchedDefault" } });
+      for (const [apply, lift] of [
+        ["UPDATE accounts SET suspended = 1 WHERE id = ?", "UPDATE accounts SET suspended = 0 WHERE id = ?"],
+        ["INSERT INTO profile_blocks (account_id, reason, at) VALUES (?, 'Note', 0)", "DELETE FROM profile_blocks WHERE account_id = ?"],
+      ] as const) {
+        storage.exec(apply, player.id);
+        expect(mine()).toMatchObject({ saved: false, profile: { published: true, visible: [] }, public: null });
+        expect(profiles.read("BenchedDefault").status).toBe(404);
+        storage.exec(lift, player.id);
+        expect(mine().public).not.toBeNull();
+      }
+      expect(profiles.save(player.caller, { ...EDIT, showcase: [], published: false }, now).status).toBe(200);
+      expect(mine()).toMatchObject({ saved: true, profile: { published: false }, public: null });
+    });
   });
 
   it("hides a suspended player's profile but still lets them take it down", async () => {
@@ -230,7 +328,7 @@ describe("publishing", () => {
 });
 
 describe("handles", () => {
-  it.each(["C1nnabar", "cinnabar_team", "Adm1n", "_staff_", "Support", "m0jang", "setup", "Clips", "dashboard", "Dev"])("reserves %s", async username => {
+  it.each(["C1nnabar", "cinnabar_team", "Adm1n", "_staff_", "Support", "m0jang", "setup", "Clips", "dashboard", "Dev", "X8ox", "cinna8ar"])("reserves %s", async username => {
     const player = await account();
     expect((await player.post("/me/profile/username", { username })).status).toBe(400);
     expect((await player.post("/me/username", { username })).status).toBe(400);
@@ -254,7 +352,6 @@ describe("handles", () => {
       // The marketplace route still reports its publication failure.
       expect((await legacy.post("/me/username", { username: "LegacyPlayer" })).status).toBe(503);
       expect(publish).toHaveBeenCalledOnce();
-      publish.mockClear();
 
       const renamed = await player.post("/me/profile/username", { username: "NewSoloProfile" });
       expect(renamed.status).toBe(200);
@@ -263,7 +360,6 @@ describe("handles", () => {
       expect((await publicRead("NewSoloProfile")).status).toBe(200);
       expect((await player.post("/me/profile/username", { username: "NextSoloProfile" })).status).toBe(409);
       expect((await claimant.post("/me/profile/username", { username: "FirstSoloProfile" })).status).toBe(200);
-      expect(publish).not.toHaveBeenCalled();
     } finally {
       publish.mockRestore();
     }
@@ -314,58 +410,93 @@ describe("handles", () => {
     expect(await history()).toContainEqual(expect.objectContaining({ version: "0.9.0", pulled: true, reviewers: ["OldReviewer"] }));
     const publish = vi.spyOn(MarketplaceSnapshots.prototype, "publish").mockRejectedValueOnce(new Error("Catalogue unavailable"));
     try {
-      expect((await reviewer.post("/me/profile/username", { username: "NewReviewer" })).status).toBe(503);
-      expect((await reviewer.mine()).handle).toBe("NewReviewer");
+      // The rename itself is saved, so it succeeds and its attribution waits for the next publication.
+      const renamed = await reviewer.post("/me/profile/username", { username: "NewReviewer" });
+      expect([renamed.status, (await renamed.json() as Mine).handle]).toEqual([200, "NewReviewer"]);
       expect(await history()).toContainEqual(expect.objectContaining({ version: "0.9.0", pulled: true, reviewers: ["OldReviewer"] }));
-      expect((await reviewer.post("/me/profile/username", { username: "NewReviewer" })).status).toBe(200);
+      await hub().recoverModPublications();
       expect(await history()).toContainEqual(expect.objectContaining({ version: "0.9.0", pulled: true, reviewers: ["NewReviewer"] }));
     } finally {
       publish.mockRestore();
     }
   });
 
-  it("acknowledges a completed rename when another listing fails during publication", async () => {
-    const creator = await account({ handle: "PriorCredit" }), other = await account({ handle: "OtherCredit" }), legacy = await account();
-    for (const [id, slug, owner] of [[77011, "credited", creator.id], [77012, "unrelated", other.id]] as const) {
-      await sql("INSERT INTO mod_listings (slug, creator, name, summary, description, source, created_at) VALUES (?, ?, '', '', '', '', 0)", slug, owner);
-      await sql(`INSERT INTO mod_versions (id, slug, version, sha256, bytes, grants, reach, status, submitted_at, decided_at, signature, statement)
-        VALUES (?, ?, '1.0.0', ?, 1, '{}', 0, 'approved', 0, 0, 's', '{}')`, id, slug, id.toString(16).padStart(64, "0"));
-      await sql("INSERT INTO mod_pipeline (version_id, metadata, job_id, publish_mode) VALUES (?, '{}', ?, 'manual')", id, slug);
-    }
+  it("acknowledges a rename while storage fails and lets cron finish its attribution", async () => {
+    const creator = await account({ handle: "PriorCredit" }), reviewer = await account({ handle: "PriorReviewer" }), legacy = await account();
+    await liveVersion(77011, "credited", "1.0.0", creator.id, reviewer.id);
+    await liveVersion(77012, "credited", "2.0.0", creator.id, creator.id);
     await hub().recoverModPublications();
-
     const write = env.API_CACHE.put.bind(env.API_CACHE);
-    let queued = false, failCatalogue = true;
+    for (const failing of [CATALOGUE_KEY, listingKey("credited")]) {
+      const put = vi.spyOn(env.API_CACHE, "put").mockImplementation(async (key, value, options) => {
+        if (key === failing) throw new Error("Storage unavailable");
+        return write(key, value, options);
+      });
+      const [player, before, after] = failing === CATALOGUE_KEY ? [creator, "PriorCredit", "CurrentCredit"] as const : [reviewer, "PriorReviewer", "LatestReviewer"] as const;
+      try {
+        for (let i = 0; i < 2; i++) {
+          const renamed = await player.post("/me/profile/username", { username: after });
+          expect([renamed.status, (await renamed.json() as Mine).handle]).toEqual([200, after]);
+        }
+        expect(JSON.stringify(await publicMod("credited"))).toContain(before);
+        // The marketplace's own route still reports that its publication is pending.
+        if (failing === CATALOGUE_KEY) expect((await legacy.post("/me/username", { username: "LegacyCredit" })).status).toBe(503);
+      } finally {
+        put.mockRestore();
+      }
+      await hub().recoverModPublications();
+      expect(JSON.stringify(await publicMod("credited"))).not.toContain(before);
+    }
+    expect(await publicMod("credited")).toMatchObject({ summary: { creator_name: "CurrentCredit", reviewed_by: "CurrentCredit" },
+      detail: { creator_name: "CurrentCredit", history: [{ version: "2.0.0", reviewers: ["CurrentCredit"] }, { version: "1.0.0", reviewers: ["LatestReviewer"] }] } });
+  });
+
+  it("never wedges a rename when a newly approved mod is withdrawn before its first projection", async () => {
+    const creator = await account({ handle: "WedgedCreator" }), admin = await account({ role: "admin" });
+    await hub().recoverModPublications();
+    await liveVersion(77031, "never-projected", "1.0.0", creator.id, admin.id);
+    const rename = async () => (await creator.post("/me/profile/username", { username: "FreedCreator" })).status;
+    const put = vi.spyOn(env.API_CACHE, "put").mockRejectedValue(new Error("Storage unavailable"));
+    try { expect(await rename()).toBe(200); } finally { put.mockRestore(); }
+    const hide = async (hidden: boolean) => expect((await admin.post("/staff/mods/never-projected/hide", { hidden, reason: "Race" })).status).toBe(200);
+    await hide(true);
+    expect(await rename()).toBe(200);
+    expect(await publicMod("never-projected")).toEqual({ summary: undefined, detail: null });
+    expect(await sql("SELECT slug FROM mod_snapshots WHERE generation > 0")).toEqual([]);
+    await hide(false);
+    expect(await publicMod("never-projected")).toMatchObject({ summary: { creator_name: "FreedCreator" }, detail: { creator_name: "FreedCreator" } });
+  });
+
+  it.each(["listing", "catalogue"] as const)("replaces a staged credit when its reviewer renames and a newer version lands during the %s upload", async upload => {
+    const slug = `racing-${upload}`, base = upload === "listing" ? 77041 : 77051, [oldName, newName] = [`Racing_${upload}`, `Raced_${upload}`];
+    const creator = await account(), reviewer = await account({ handle: oldName });
+    await liveVersion(base, slug, "1.0.0", creator.id, creator.id);
+    await hub().recoverModPublications();
+    // Only version 2 credits the reviewer, and the catalogue still shows version 1.
+    await liveVersion(base + 1, slug, "2.0.0", creator.id, reviewer.id);
+    const write = env.API_CACHE.put.bind(env.API_CACHE);
+    let renaming: Promise<Response> | undefined;
     const put = vi.spyOn(env.API_CACHE, "put").mockImplementation(async (key, value, options) => {
-      if (key === listingKey("unrelated")) throw new Error("Unrelated listing unavailable");
-      if (key === CATALOGUE_KEY && failCatalogue) {
-        failCatalogue = false;
-        throw new Error("Catalogue unavailable during rename");
+      if (key === (upload === "listing" ? listingKey(slug) : CATALOGUE_KEY) && !renaming) {
+        expect(value).toContain(oldName);
+        await liveVersion(base + 2, slug, "3.0.0", creator.id, creator.id);
+        renaming = reviewer.post("/me/profile/username", { username: newName });
+        await vi.waitFor(async () => expect((await reviewer.mine()).handle).toBe(newName));
       }
-      const result = await write(key, value, options);
-      if (key === CATALOGUE_KEY && !queued) {
-        queued = true;
-        await sql("UPDATE mod_versions SET grants = grants WHERE id = 77012");
-      }
-      return result;
+      return write(key, value, options);
     });
     try {
-      expect((await creator.post("/me/profile/username", { username: "CurrentCredit" })).status).toBe(503);
-      const stale = await exports.default.fetch("https://api.test/v1/mods");
-      expect(await stale.json()).toContainEqual(expect.objectContaining({ slug: "credited", creator_name: "PriorCredit" }));
-      const retry = await creator.post("/me/profile/username", { username: "CurrentCredit" });
-      expect(queued).toBe(true);
-      const detail = await exports.default.fetch("https://api.test/v1/mods/credited");
-      const catalogue = await exports.default.fetch("https://api.test/v1/mods");
-      expect(await detail.json()).toMatchObject({ creator_name: "CurrentCredit" });
-      expect(await catalogue.json()).toContainEqual(expect.objectContaining({ slug: "credited", creator_name: "CurrentCredit" }));
-      expect((await creator.post("/me/profile/username", { username: "CurrentCredit" })).status).toBe(200);
-      expect(retry.status).toBe(200);
-      expect((await legacy.post("/me/username", { username: "LegacyCredit" })).status).toBe(503);
+      await hub().recoverModPublications();
+      expect((await renaming)!.status).toBe(200);
+      const published = await publicMod(slug);
+      expect(published).toMatchObject({ summary: { version: "3.0.0" }, detail: { version: "3.0.0" } });
+      expect((published.detail as { history: object[] }).history).toContainEqual(expect.objectContaining({ version: "2.0.0", reviewers: [newName] }));
+      expect(JSON.stringify(published)).not.toContain(oldName);
+      expect((await reviewer.post("/me/profile/username", { username: newName })).status).toBe(200);
     } finally {
       put.mockRestore();
-      await hub().recoverModPublications();
     }
+    expect(await sql("SELECT slug FROM mod_snapshots WHERE generation > 0")).toEqual([]);
   });
 
   it.each([false, true])("handles a historical reviewer rename when an older catalogue still credits them: %s", async oldCredit => {
@@ -399,18 +530,15 @@ describe("handles", () => {
         const detail = await (await exports.default.fetch(`https://api.test/v1/mods/${slug}`)).json();
         expect(detail).toMatchObject({ version: "2.0.0" });
       }
-      const renamed = await reviewer.post("/me/profile/username", { username: newName });
+      expect((await reviewer.post("/me/profile/username", { username: newName })).status).toBe(200);
       const detail = await (await exports.default.fetch(`https://api.test/v1/mods/${slug}`)).json<{ history: unknown[] }>();
       expect(detail.history).toContainEqual(expect.objectContaining({ version: "1.0.0", reviewers: [newName] }));
       const catalogue = await (await exports.default.fetch("https://api.test/v1/mods")).json();
       expect(catalogue).toContainEqual(expect.objectContaining({ slug, reviewed_by: oldCredit ? oldName : "", update_pending: false }));
-      const expected = oldCredit ? 503 : 200;
-      expect((await reviewer.post("/me/profile/username", { username: newName })).status).toBe(expected);
-      expect(renamed.status).toBe(expected);
     } finally {
       put.mockRestore();
     }
-    expect((await reviewer.post("/me/profile/username", { username: newName })).status).toBe(200);
+    await hub().recoverModPublications();
     const catalogue = await (await exports.default.fetch("https://api.test/v1/mods")).json();
     expect(catalogue).toContainEqual(expect.objectContaining({ slug, version: "2.0.0", reviewed_by: "" }));
   });
@@ -445,6 +573,17 @@ describe("handles", () => {
     await sql("UPDATE username_changes SET at = 0");
     expect((await other.post("/me/username", { username: "oldname" })).status).toBe(200);
     expect((await player.post("/me/profile/username", { username: "ThirdName" })).status).toBe(200);
+  });
+
+  it("doesn't hold a name against its own account when only its capitals change", async () => {
+    const player = await account({ handle: "Alice" });
+    expect((await player.post("/me/profile/username", { username: "ALICE" })).status).toBe(200);
+    expect((await player.mine()).handle).toBe("ALICE");
+    expect(await sql("SELECT * FROM username_holds WHERE username = 'alice'")).toEqual([]);
+    // A real change still holds the name it replaces.
+    await sql("UPDATE username_changes SET at = 0 WHERE account_id = ?", player.id);
+    expect((await player.post("/me/profile/username", { username: "Alicia" })).status).toBe(200);
+    expect(await sql("SELECT username FROM username_holds WHERE username = 'alice'")).toEqual([{ username: "ALICE" }]);
   });
 
   it("doesn't publish a name that was reserved after it was chosen", async () => {
@@ -642,10 +781,12 @@ describe("player list lookups", () => {
     const found = { type: "lookup_result", id: 1, cinnabar: [xuid], cinnabar_uuids: [uuid], contributors: [xuid, uuid] };
     const linked = { ...found, profiles: [{ id: xuid, handle: "Departed" }, { id: uuid, handle: "Departed" }] };
     expect(await lookup()).toEqual(linked);
-    await sql("UPDATE accounts SET suspended = 1 WHERE id = ?", player.id);
+    const suspend = async (suspended: boolean) =>
+      expect((await staff.post("/staff/people/suspend", { account_id: player.id, suspended, reason: "Retained lookup test" })).status).toBe(200);
+    await suspend(true);
     expect(await lookup()).toEqual(found);
     expect((await publicRead("Departed")).status).toBe(404);
-    await sql("UPDATE accounts SET suspended = 0 WHERE id = ?", player.id);
+    await suspend(false);
     expect(await lookup()).toEqual(linked);
     expect((await staff.post("/staff/profiles/hide", { id: player.id, hidden: true, reason: "Retained profile test" })).status).toBe(200);
     expect(await lookup()).toEqual(found);
@@ -682,7 +823,7 @@ describe("reports and moderation", () => {
     expect((await moderator.post("/staff/profiles/hide", { id: player.id, hidden: true, reason: "Rude bio" })).status).toBe(200);
     expect((await moderator.post(`/staff/profiles/reports/${open[0]!.id}/resolve`, { note: "Hidden" })).status).toBe(200);
     expect((await publicRead("Reported")).status).toBe(404);
-    expect(await player.mine()).toMatchObject({ public: null, hidden_reason: "Rude bio" });
+    expect(await player.mine()).toMatchObject({ public: null, hidden_reason: "Contact staff if you think this is a mistake." });
     expect((await player.post("/me/profile/delete")).status).toBe(200);
     expect((await player.save()).status).toBe(200);
     expect((await publicRead("Reported")).status).toBe(404);
@@ -701,4 +842,118 @@ describe("reports and moderation", () => {
     expect((await reporter.post("/profiles/TheBoss/reports", { reason: "spam" })).status).toBe(429);
     expect((await moderator.post("/staff/profiles/hide", { id: owner.id, hidden: true, reason: "coup" })).status).toBe(403);
   });
+
+  it("lets only owners hide or restore an admin's or owner's profile", async () => {
+    const owner = await account({ email: OWNER_EMAIL }), admin = await account({ role: "admin" }), peer = await account({ role: "admin" });
+    const hide = async (by: typeof admin, id: string, hidden: boolean) => (await by.post("/staff/profiles/hide", { id, hidden, reason: "Hierarchy" })).status;
+    for (const target of [owner, peer]) for (const hidden of [true, false]) expect(await hide(admin, target.id, hidden)).toBe(403);
+    expect(await sql("SELECT * FROM profile_blocks WHERE account_id IN (?, ?)", owner.id, peer.id)).toEqual([]);
+    expect(await hide(owner, peer.id, true)).toBe(200);
+    expect(await hide(admin, peer.id, false)).toBe(403);
+    expect(await hide(owner, peer.id, false)).toBe(200);
+  });
+
+  it("drops only a repeat of the same open report and keeps every new piece of evidence", async () => {
+    const player = await account({ handle: "Changing" }), reporter = await account(), moderator = await account({ role: "moderator" });
+    const reports = async () => (await (await moderator.get("/staff/profiles/reports")).json() as Report[]).filter(row => row.account_id === player.id);
+    const report = async (handle: string, body: object) => expect((await reporter.post(`/profiles/${handle}/reports`, body)).status).toBe(200);
+    await player.save({ bio: "First bio" });
+    const first = { reason: "abusive", details: "Rude" };
+    for (const body of [first, first, { ...first, details: "  Rude  " }]) await report("Changing", body);
+    expect(await reports()).toHaveLength(1);
+    await report("Changing", { ...first, reason: "impersonation" });
+    await report("Changing", { ...first, details: "Rude, and pretends to be me" });
+    await player.save({ bio: "Second bio" });
+    await report("Changing", first);
+    expect((await player.post("/me/profile/username", { username: "Changed" })).status).toBe(200);
+    for (let i = 0; i < 2; i++) await report("Changed", first);
+    expect((await reports()).map(row => [row.handle, row.bio, row.reason, row.details])).toEqual([
+      ["Changed", "Second bio", "abusive", "Rude"], ["Changing", "Second bio", "abusive", "Rude"],
+      ["Changing", "First bio", "abusive", "Rude, and pretends to be me"], ["Changing", "First bio", "impersonation", "Rude"],
+      ["Changing", "First bio", "abusive", "Rude"],
+    ]);
+  });
+
+  it("shows a hidden player what staff wrote for them, never the staff note", async () => {
+    const player = await account({ handle: "NotedPlayer" }), moderator = await account({ role: "moderator" }), admin = await account({ role: "admin" });
+    const hide = (body: object) => moderator.post("/staff/profiles/hide", { id: player.id, hidden: true, reason: "Reported by Watchful", ...body });
+    for (const [body, shown] of [[{}, "Contact staff if you think this is a mistake."], [{ player_reason: "Your bio breaks the rules." }, "Your bio breaks the rules."]] as const) {
+      expect((await hide(body)).status).toBe(200);
+      const text = await (await player.get("/me/profile")).text();
+      expect((JSON.parse(text) as Mine).hidden_reason).toBe(shown);
+      expect(text).not.toContain("Watchful");
+    }
+    expect(await (await admin.get("/staff/audit")).json()).toContainEqual(expect.objectContaining({ target: player.id, note: "Reported by Watchful" }));
+  });
+
+  it("answers 422 to malformed Unicode in staff text and 400 when a note is missing", async () => {
+    const player = await account({ handle: "MalformedNote" }), reporter = await account(), moderator = await account({ role: "moderator" });
+    await player.save();
+    expect((await reporter.post("/profiles/MalformedNote/reports", { reason: "other" })).status).toBe(200);
+    const [report] = await sql<{ id: number }>("SELECT id FROM profile_reports WHERE account_id = ?", player.id);
+    const resolve = async (note?: string) => (await moderator.post(`/staff/profiles/reports/${report!.id}/resolve`, { note })).status;
+    const hide = async (body: object) => (await moderator.post("/staff/profiles/hide", { id: player.id, hidden: true, ...body })).status;
+    expect([await resolve("\ud800"), await resolve(" "), await resolve()]).toEqual([422, 400, 400]);
+    expect([await hide({ reason: "\udfff" }), await hide({ reason: "Fine", player_reason: "\ud800" }), await hide({})]).toEqual([422, 422, 400]);
+    expect((await publicRead("MalformedNote")).status).toBe(200);
+  });
+
+  it("refuses to resolve a report twice", async () => {
+    const player = await account({ handle: "TwiceResolved" }), reporter = await account(), moderator = await account({ role: "moderator" });
+    await player.save();
+    await reporter.post("/profiles/TwiceResolved/reports", { reason: "spam" });
+    const [report] = await sql<{ id: number }>("SELECT id FROM profile_reports WHERE account_id = ?", player.id);
+    const resolve = async (note: string) => (await moderator.post(`/staff/profiles/reports/${report!.id}/resolve`, { note })).status;
+    expect([await resolve("First"), await resolve("Second")]).toEqual([200, 409]);
+    expect(await sql("SELECT resolution FROM profile_reports WHERE id = ?", report!.id)).toEqual([{ resolution: "First" }]);
+    expect(await sql("SELECT note FROM staff_audit WHERE target = ?", player.id)).toEqual([{ note: "First" }]);
+  });
+
+  it("pages through every open report before resolved ones without repeating or losing any", async () => {
+    const moderator = await account({ role: "moderator" }), reporter = await account({ handle: "PagingReporter" });
+    await sql(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 450)
+      INSERT INTO profile_reports (account_id, reporter, reason, details, handle, bio, at, status)
+      SELECT 'paged', ?, 'spam', '', '', '', i / 100, IIF(i % 45 = 0, 'resolved', 'open') FROM n`, reporter.id);
+    const seen: Report[] = [];
+    let path: string | undefined = "/staff/profiles/reports", pages = 0;
+    while (path) {
+      const response = await moderator.get(path);
+      expect(response.status).toBe(200);
+      const page = await response.json() as Report[];
+      expect(page.length).toBeLessThanOrEqual(200);
+      seen.push(...page);
+      // A report filed or resolved between pages must not shift the ones still to come.
+      if (!pages++) {
+        await sql("INSERT INTO profile_reports (account_id, reporter, reason, details, handle, bio, at) VALUES ('paged', ?, 'spam', 'late', '', '', ?)", reporter.id, Date.now());
+        await sql("UPDATE profile_reports SET status = 'resolved' WHERE id = ?", page[0]!.id);
+      }
+      path = /^<\/v1([^>]+)>; rel="next"$/.exec(response.headers.get("Link") ?? "")?.[1];
+      if (path) expect(response.headers.get("Access-Control-Expose-Headers")).toContain("Link");
+    }
+    const all = await sql<{ id: number }>("SELECT id FROM profile_reports WHERE account_id = 'paged' AND details = ''");
+    const paged = seen.filter(row => row.account_id === "paged");
+    expect(new Set(paged.map(row => row.id))).toEqual(new Set(all.map(row => row.id)));
+    const open = paged.filter(row => row.status === "open").map(row => row.id);
+    expect(open).toHaveLength(440);
+    expect(open).toEqual([...open].sort((a, b) => b - a));
+    expect(seen.findIndex(row => row.status === "resolved")).toBeGreaterThan(seen.findLastIndex(row => row.status === "open"));
+    for (const after of ["", "open", "closed.1.1", "open.1.1;", "open.-1.1"]) {
+      expect((await moderator.get(`/staff/profiles/reports?after=${encodeURIComponent(after)}`)).status, after).toBe(400);
+    }
+    await sql("DELETE FROM profile_reports WHERE account_id = 'paged'");
+  });
+
+  it("hides who reported a moderator from that moderator only", async () => {
+    const moderator = await account({ role: "moderator", handle: "ReportedStaff" }), other = await account({ role: "moderator" }), reporter = await account({ handle: "BraveReporter" });
+    await moderator.save();
+    expect((await reporter.post("/profiles/ReportedStaff/reports", { reason: "abusive", details: "Power trip" })).status).toBe(200);
+    const read = async (by: typeof other) => (await (await by.get("/staff/profiles/reports")).json() as Report[]).find(row => row.account_id === moderator.id);
+    expect(await read(moderator)).toMatchObject({ reporter: null, reporter_name: null, details: "Power trip" });
+    expect(await read(other)).toMatchObject({ reporter: reporter.id, reporter_name: "BraveReporter" });
+  });
+});
+
+it("implements exactly the badges and sections the schema lists", () => {
+  expect(BADGES).toEqual(schema.$defs.ProfileBadge.enum);
+  expect(SECTIONS).toEqual(schema.$defs.ProfileSection.enum);
 });

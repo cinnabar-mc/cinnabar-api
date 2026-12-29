@@ -11,7 +11,7 @@ import { LISTING_SLUG, clip, malformedText } from "./policy";
 import { USERNAME_RULES, linkCode, normalizeLinkCode, randomToken, sha256Base64Url } from "./auth";
 import { authorizeUrl, googleIdentity } from "./google";
 import { MAX_RETURN_TO, OAUTH_STATE_MS, openSignIn, sealSignIn } from "./oauth-state";
-import { SESSION_MS, anonymousResult, type Caller, type MarketCall, type MarketResult, type MediaFile } from "./store";
+import { SESSION_MS, SIGNED_OUT, anonymousResult, type Caller, type MarketCall, type MarketResult, type MediaFile } from "./store";
 import { BodyLimitError, MAX_IMAGES, MAX_UPLOAD_BYTES, imageType, readLimited, sha256, storeComponentIcon } from "./uploads";
 import { isMarketplaceUpdateQuery, selectUpdate } from "./updates";
 import { OFFICIAL_SLUG } from "./official";
@@ -60,11 +60,23 @@ async function forward(c: Ctx, request: MarketCall): Promise<Response> {
   return reply(c, await call(c, { ...request, ...(await caller(c)) }));
 }
 
-/** Like `forward`, adding the bounded JSON body; an oversized or malformed body is a 400 carrying `invalid`. */
-async function forwardJson(c: Ctx, invalid: string, request: (body: unknown) => MarketCall): Promise<Response> {
-  const body = await readJson(c);
-  if (body === null) return c.json({ error: invalid }, 400);
-  return forward(c, request(body));
+/** Answers with `send`'s result for the signed-in caller; anyone else is refused before their body or the Hub is touched. */
+export async function signedIn(c: Ctx, send: (who: Caller) => Promise<MarketResult>): Promise<Response> {
+  const who = await caller(c);
+  return reply(c, who.session ? await send(who) : SIGNED_OUT);
+}
+
+/** Like `signedIn`, adding the bounded JSON body; an oversized or malformed body is a 400 carrying `invalid`. */
+export function signedInJson(c: Ctx, invalid: string, send: (who: Caller, body: unknown) => Promise<MarketResult>): Promise<Response> {
+  return signedIn(c, async who => {
+    const body = await readJson(c);
+    return body === null ? { status: 400, body: { error: invalid } } : send(who, body);
+  });
+}
+
+/** Like `forward`, for session-only operations that take a JSON body. */
+function forwardJson(c: Ctx, invalid: string, request: (body: unknown) => MarketCall): Promise<Response> {
+  return signedInJson(c, invalid, (who, body) => call(c, { ...request(body), ...who }));
 }
 
 /** Whether the store lets anyone download the public file `request` names. */
@@ -109,7 +121,7 @@ export const cors = async (c: Ctx, next: () => Promise<void>) => {
     });
   }
   // Cookie-authenticated writes require the website Origin as well as the session's CSRF token.
-  if (c.req.method === "POST" && !trusted && (origin || getCookie(c, SESSION_COOKIE, "host"))) {
+  if (c.req.method !== "GET" && c.req.method !== "HEAD" && !trusted && (origin || getCookie(c, SESSION_COOKIE, "host"))) {
     return c.json({ error: "Unknown origin." }, 403, { "Cache-Control": "no-store" });
   }
   await next();

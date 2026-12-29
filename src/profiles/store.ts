@@ -1,65 +1,93 @@
 import { validUsername } from "../marketplace/auth";
-import { atLeast, clip, fieldsOf, malformedText, trimmed } from "../marketplace/policy";
-import { staleSignIn, type Caller, type MarketResult, type MarketplaceStore } from "../marketplace/store";
+import { atLeast, clip, fieldsOf, malformedText, trimmed, type Actor } from "../marketplace/policy";
+import { MALFORMED_TEXT, staleSignIn, type Caller, type MarketResult, type MarketplaceStore } from "../marketplace/store";
 import { BADGES, EARLY_ADOPTER_BEFORE, NEW_PROFILE, PROFILE_OPTIONS, PROFILE_REPORT_REASONS, parseEdit, type Badge, type ProfileEdit, type Section } from "./policy";
 
 const EDIT_WINDOW_MS = 600_000;
 const MAX_EDITS = 20;
 const DAY_MS = 86_400_000;
 const MAX_REPORTS_PER_DAY = 10;
+const REPORT_PAGE = 200;
 type Slots = Record<string, string | null>;
+type Owned = ReadonlySet<string>;
 
 /** What the Hub knows about an account's cosmetics. A null XUID is an account with no linked Xbox. */
 export interface Wardrobe {
-  /** Drops unknown items and items the account may no longer wear. */
-  admit(xuid: string | null, slots: Slots): Slots;
-  /** Every catalog item the account may wear. */
-  wearable(xuid: string | null): string[];
+  /** The restricted items an account owns, read once and passed to the checks below. */
+  owned(xuid: string | null): Owned;
+  /** Drops unknown items and restricted items outside `owned`. */
+  admit(owned: Owned, slots: Slots): Slots;
+  /** Every catalog item an account with `owned` may wear. */
+  wearable(owned: Owned): string[];
   /** What the account wears on a visible connection right now, or null. */
   wearing(xuid: string): Slots | null;
 }
 
 type ProfileRow = { account_id: string; published: number; bio: string; banner: string; color: string; showcase: string; visible: string; outfit: string;
   outfit_xuid: string | null };
-type ReportRow = { id: number; account_id: string; reporter: string; reason: string; details: string; handle: string; bio: string; at: number; status: string; resolution: string };
+/** An account with everything that decides its page; the profile columns are null until it saves one. */
+type Subject = { id: string; username: string | null; suspended: number; created_at: number; xuid: string | null; hidden: number;
+  player_reason: string | null; deleted: number } & { [column in keyof ProfileRow]: ProfileRow[column] | null };
+type ReportRow = { id: number; account_id: string; reporter: string; reason: string; details: string; handle: string; bio: string; at: number; status: string;
+  resolution: string; reporter_name: string; current_handle: string | null; hidden: number };
 
 const ok = (body: unknown): MarketResult => ({ status: 200, body });
 const fail = (status: number, error: string): MarketResult => ({ status, body: { error } });
 /** One answer for every handle without a public page, so nobody can tell a private or hidden profile from an unused name. */
-const NO_PROFILE = fail(404, "No public profile with that name.");
+export const NO_PROFILE = fail(404, "No public profile with that name.");
 const SUSPENDED = fail(403, "Your account is suspended.");
-type ProfileResult = MarketResult & { publishAttribution?: string };
+const TOO_MANY_EDITS = fail(429, "Too many changes. Try again in ten minutes.");
+/** Shown to a hidden player when staff wrote nothing for them. */
+const HIDDEN_BY_STAFF = "Contact staff if you think this is a mistake.";
+/** `renamed` asks the Hub to publish a changed handle; `next` is the cursor of the following page. */
+export type ProfileResult = MarketResult & { renamed?: boolean; next?: string };
 
 /**
  * Public profiles of eligible Cinnabar accounts, identified by account ID and reached by username.
  * Visibility follows the owner's saved choice, or the rollout default for an untouched profile.
  */
 export class ProfileStore {
+  /** Handles linked from in-game player lists by XUID, kept until a profile or identity changes so lookups read no storage. */
+  private listed?: { identities: number; handles: Map<string, string> };
+
   constructor(private readonly sql: SqlStorage, private readonly market: MarketplaceStore, private readonly wardrobe: Wardrobe,
-    private readonly publicByDefault: boolean) {
-    for (const statement of [
-      `CREATE TABLE IF NOT EXISTS profiles (account_id TEXT PRIMARY KEY, published INTEGER NOT NULL, bio TEXT NOT NULL,
-        banner TEXT NOT NULL, color TEXT NOT NULL, showcase TEXT NOT NULL, visible TEXT NOT NULL, outfit TEXT NOT NULL DEFAULT '{}',
-        outfit_xuid TEXT)`,
-      `CREATE TABLE IF NOT EXISTS profile_deletions (account_id TEXT PRIMARY KEY)`,
-      // Outlives the profile, so deleting and starting again can't undo a staff decision.
-      `CREATE TABLE IF NOT EXISTS profile_blocks (account_id TEXT PRIMARY KEY, reason TEXT NOT NULL, at INTEGER NOT NULL)`,
-      `CREATE TABLE IF NOT EXISTS profile_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, reporter TEXT NOT NULL,
-        reason TEXT NOT NULL, details TEXT NOT NULL, handle TEXT NOT NULL, bio TEXT NOT NULL, at INTEGER NOT NULL,
-        status TEXT NOT NULL DEFAULT 'open', resolution TEXT NOT NULL DEFAULT '')`,
-      `CREATE INDEX IF NOT EXISTS profile_reports_reporter ON profile_reports (reporter, at)`,
-      `CREATE INDEX IF NOT EXISTS profile_reports_account ON profile_reports (account_id)`,
-      `CREATE TABLE IF NOT EXISTS profile_edits (account_id TEXT NOT NULL, at INTEGER NOT NULL)`,
-      `CREATE INDEX IF NOT EXISTS profile_edits_account ON profile_edits (account_id, at)`,
-    ]) sql.exec(statement);
-  }
+    private readonly publicByDefault: boolean) {}
 
   private row(accountId: string): ProfileRow | undefined {
     return this.sql.exec<ProfileRow>("SELECT * FROM profiles WHERE account_id = ?", accountId).toArray()[0];
   }
 
-  private block(accountId: string): { reason: string } | undefined {
-    return this.sql.exec<{ reason: string }>("SELECT reason FROM profile_blocks WHERE account_id = ?", accountId).toArray()[0];
+  /** Accounts matching `where`, over accounts `a`, their Xbox link `x` and saved profile `p`. */
+  private subjects(where: string, ...args: SqlStorageValue[]) {
+    return this.sql.exec<Subject>(`SELECT a.id, a.username, a.suspended, a.created_at, x.xuid, b.account_id IS NOT NULL AS hidden, b.player_reason,
+      EXISTS (SELECT 1 FROM profile_deletions d WHERE d.account_id = a.id) AS deleted, p.*
+      FROM accounts a LEFT JOIN xbox_links x ON x.account_id = a.id LEFT JOIN profile_blocks b ON b.account_id = a.id
+      LEFT JOIN profiles p ON p.account_id = a.id WHERE ${where}`, ...args);
+  }
+
+  private subject(accountId: string): Subject | undefined {
+    return this.subjects("a.id = ?", accountId).toArray()[0];
+  }
+
+  private named(handle: string): Subject | undefined {
+    return this.subjects("a.username = ? COLLATE NOCASE", handle).toArray()[0];
+  }
+
+  /** The profile an account saved, or the minimal page the rollout default gives one that never chose; null when it has neither. */
+  private preference(subject: Subject): ProfileRow | null {
+    if (subject.account_id !== null) return subject as ProfileRow;
+    return this.publicByDefault && !subject.deleted && validUsername(subject.username) ? {
+      account_id: subject.id, published: 1, bio: NEW_PROFILE.bio, banner: NEW_PROFILE.banner, color: NEW_PROFILE.color,
+      showcase: "[]", visible: "[]", outfit: "{}", outfit_xuid: null,
+    } : null;
+  }
+
+  /** The handle and profile everyone can see now, or null. Suspension and staff hides override the owner's preference. */
+  private shown(subject: Subject): { handle: string; profile: ProfileRow } | null {
+    const profile = this.preference(subject);
+    // Names chosen before a word was reserved stay on the account but can't name a public page.
+    return profile?.published && !subject.suspended && !subject.hidden && validUsername(subject.username)
+      ? { handle: subject.username, profile } : null;
   }
 
   /**
@@ -67,58 +95,52 @@ export class ProfileStore {
    * must resolve the name through this, and show no owner when it is null.
    */
   published(accountId: string): { handle: string; profile: ProfileRow } | null {
-    const stored = this.row(accountId);
-    if (!(stored?.published ?? this.publicByDefault) || this.block(accountId)) return null;
-    const account = this.market.account(accountId);
-    // Names chosen before a word was reserved stay on the account but can't name a public page.
-    if (!account || account.suspended || !validUsername(account.username)) return null;
-    if (!stored && this.sql.exec("SELECT 1 FROM profile_deletions WHERE account_id = ?", accountId).toArray().length) return null;
-    return { handle: account.username, profile: stored ?? {
-      account_id: accountId, published: 1, bio: NEW_PROFILE.bio, banner: NEW_PROFILE.banner, color: NEW_PROFILE.color,
-      showcase: "[]", visible: "[]", outfit: "{}", outfit_xuid: null,
-    } };
-  }
-
-  private publishedBy(handle: string) {
-    const id = this.sql.exec<{ id: string }>("SELECT id FROM accounts WHERE username = ? COLLATE NOCASE", handle).toArray()[0]?.id;
-    return id ? this.published(id) : null;
+    const subject = this.subject(accountId);
+    return subject ? this.shown(subject) : null;
   }
 
   /** The handle to link from in-game player lists, for a player whose visible presence was already checked. */
   listedHandle(xuid: string): string | null {
-    const id = this.market.accountForXbox(xuid);
-    const shown = id && this.published(id);
-    return shown && sections(shown.profile).has("players_list") ? shown.handle : null;
+    const identities = this.market.identityChanges;
+    if (this.listed?.identities !== identities) {
+      const handles = new Map<string, string>();
+      // The rollout default never lists anyone, so only saved profiles matter.
+      for (const subject of this.subjects("p.published = 1 AND x.xuid IS NOT NULL")) {
+        const shown = this.shown(subject);
+        if (shown && sections(shown.profile).has("players_list")) handles.set(subject.xuid!, shown.handle);
+      }
+      this.listed = { identities, handles };
+    }
+    return this.listed.handles.get(xuid) ?? null;
   }
 
   /** Badges come only from roles and records the server keeps. */
-  private badges(accountId: string): Badge[] {
-    const account = this.market.account(accountId)!;
-    const xuid = this.market.xbox(accountId)?.xuid;
+  private badges(subject: Subject, account: Actor | null = this.market.account(subject.id)): Badge[] {
     const earned: Record<Badge, boolean> = {
       developer: atLeast(account, "admin"),
-      contributor: !!xuid && this.market.collections(xuid).includes("contributor"),
-      verified_creator: this.market.hasPublicMod(accountId),
-      early_adopter: this.createdAt(accountId) < EARLY_ADOPTER_BEFORE,
+      contributor: !!subject.xuid && this.market.isContributor(subject.xuid),
+      verified_creator: this.market.hasPublicMod(subject.id),
+      early_adopter: subject.created_at < EARLY_ADOPTER_BEFORE,
     };
     return BADGES.filter(badge => earned[badge]);
   }
 
-  private createdAt(accountId: string): number {
-    return this.sql.exec<{ created_at: number }>("SELECT created_at FROM accounts WHERE id = ?", accountId).one().created_at;
-  }
-
-  /** The public body, leaving out every section its owner hides and every cosmetic they may no longer wear. */
-  private view(handle: string, profile: ProfileRow) {
-    const id = profile.account_id, shown = sections(profile);
-    const xuid = (shown.has("character") || shown.has("showcase")) ? this.market.xbox(id)?.xuid ?? null : null;
-    const wearable = shown.has("showcase") ? new Set(this.wardrobe.wearable(xuid)) : null;
+  /**
+   * The public body, leaving out every section its owner hides and every cosmetic they may no longer wear, or null
+   * without a public page. `known` carries what the caller has already read.
+   */
+  private view(subject: Subject, known?: { owned: Owned; badges: Badge[] }) {
+    const page = this.shown(subject);
+    if (!page) return null;
+    const { handle, profile } = page, shown = sections(profile), { xuid } = subject;
+    const owned = known?.owned ?? (shown.has("character") || shown.has("showcase") ? this.wardrobe.owned(xuid) : new Set<string>());
+    const wearable = shown.has("showcase") ? new Set(this.wardrobe.wearable(owned)) : null;
     return {
-      id, handle, bio: profile.bio, banner: profile.banner, color: profile.color,
-      ...(shown.has("member_since") ? { member_since: new Date(this.createdAt(id)).toISOString().slice(0, 10) } : {}),
-      ...(shown.has("badges") ? { badges: this.badges(id) } : {}),
+      id: subject.id, handle, bio: profile.bio, banner: profile.banner, color: profile.color,
+      ...(shown.has("member_since") ? { member_since: new Date(subject.created_at).toISOString().slice(0, 10) } : {}),
+      ...(shown.has("badges") ? { badges: known?.badges ?? this.badges(subject) } : {}),
       ...(shown.has("character") ? {
-        character: xuid && xuid === profile.outfit_xuid ? this.wardrobe.admit(xuid, JSON.parse(profile.outfit) as Slots) : {},
+        character: xuid && xuid === profile.outfit_xuid ? this.wardrobe.admit(owned, JSON.parse(profile.outfit) as Slots) : {},
       } : {}),
       ...(wearable ? { showcase: (JSON.parse(profile.showcase) as string[]).filter(item => wearable.has(item)) } : {}),
     };
@@ -143,27 +165,27 @@ export class ProfileStore {
 
   /** The public page of a handle. */
   read(handle: string): MarketResult {
-    const found = this.publishedBy(handle);
-    return found ? ok(this.view(found.handle, found.profile)) : NO_PROFILE;
+    const subject = this.named(handle), page = subject && this.view(subject);
+    return page ? ok(page) : NO_PROFILE;
   }
 
-  /** Everything the editor needs, including the exact public view while there is one. */
+  /** Everything the editor needs: the owner's choice in `profile`, and in `public` the exact page others see now, if any. */
   mine(caller: Caller, now: number): MarketResult {
     const session = this.market.session(caller, now);
     if (!session) return fail(401, "Sign in to Cinnabar first.");
     const { id, username } = session.account;
-    const stored = this.row(id), shown = this.published(id), block = this.block(id);
-    const xuid = this.market.xbox(id)?.xuid ?? null;
-    const profile: ProfileEdit = stored ? { published: !!stored.published, bio: stored.bio, banner: stored.banner, color: stored.color,
-      showcase: JSON.parse(stored.showcase) as string[], visible: [...sections(stored)] }
-      : shown ? { ...NEW_PROFILE, published: true, visible: [] } : NEW_PROFILE;
+    const subject = this.subject(id)!, preference = this.preference(subject);
+    const profile: ProfileEdit = preference ? { published: !!preference.published, bio: preference.bio, banner: preference.banner, color: preference.color,
+      showcase: JSON.parse(preference.showcase) as string[], visible: [...sections(preference)] } : NEW_PROFILE;
+    const owned = this.wardrobe.owned(subject.xuid), badges = this.badges(subject, session.account);
     const changeAt = this.market.usernameChangeAt(id, now);
     return ok({ handle: username, handle_allowed: validUsername(username), handle_change_at: changeAt === null ? null : new Date(changeAt).toISOString(),
-      saved: !!stored, profile, public: shown ? this.view(shown.handle, shown.profile) : null, hidden_reason: block?.reason ?? null,
-      xbox_linked: !!xuid, badges: this.badges(id), wearable: this.wardrobe.wearable(xuid), options: PROFILE_OPTIONS });
+      saved: subject.account_id !== null, profile, public: this.view(subject, { owned, badges }),
+      hidden_reason: subject.hidden ? subject.player_reason || HIDDEN_BY_STAFF : null,
+      xbox_linked: !!subject.xuid, badges, wearable: this.wardrobe.wearable(owned), options: PROFILE_OPTIONS });
   }
 
-  /** Spends one of the account's edits, shared by every profile write. */
+  /** Spends one of the account's edits, shared by saving and deleting. */
   private admitEdit(accountId: string, now: number): boolean {
     this.sql.exec("DELETE FROM profile_edits WHERE at <= ?", now - EDIT_WINDOW_MS);
     if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM profile_edits WHERE account_id = ?", accountId).one().n >= MAX_EDITS) return false;
@@ -177,12 +199,12 @@ export class ProfileStore {
     if ("status" in session) return session;
     const { id, username, suspended } = session.account;
     if (suspended && fieldsOf(input).published !== false) return SUSPENDED;
-    if (!this.admitEdit(id, now)) return fail(429, "Too many changes. Try again in ten minutes.");
+    if (!this.admitEdit(id, now)) return TOO_MANY_EDITS;
     const edit = parseEdit(input);
     if (typeof edit === "string") return fail(400, edit);
     if (edit.published && !validUsername(username)) return fail(409, "Choose a username before publishing.");
     const xuid = this.market.xbox(id)?.xuid ?? null;
-    const wearable = new Set(this.wardrobe.wearable(xuid));
+    const wearable = new Set(this.wardrobe.wearable(this.wardrobe.owned(xuid)));
     const kept = new Set(JSON.parse(this.row(id)?.showcase ?? "[]") as string[]);
     // An item that was shown before may have been withdrawn since; it stays saved but is never displayed.
     if (edit.showcase.some(item => !wearable.has(item) && !kept.has(item))) return fail(400, "You can only show cosmetics you can wear.");
@@ -191,81 +213,101 @@ export class ProfileStore {
         showcase = excluded.showcase, visible = excluded.visible`,
       id, Number(edit.published), edit.bio, edit.banner, edit.color, JSON.stringify(edit.showcase), JSON.stringify(edit.visible));
     this.sql.exec("DELETE FROM profile_deletions WHERE account_id = ?", id);
+    this.listed = undefined;
     if (!edit.visible.includes("character")) this.clearOutfit(id);
     else if (xuid) this.recordOutfit(xuid);
     return this.mine(caller, now);
   }
 
-  /** Claims or changes a username, requesting snapshot publication when the account is publicly credited. */
+  /** Claims or changes a username. */
   rename(caller: Caller, input: unknown, now: number): ProfileResult {
     const session = this.market.writer(caller, now);
     if ("status" in session) return session;
     if (session.account.suspended) return SUSPENDED;
     const refused = this.market.changeUsername(session.account, input, now);
-    if (refused) return refused;
-    const { id, username } = session.account;
-    if (fieldsOf(input).username !== username) this.market.queueAttribution(id);
-    return { ...this.mine(caller, now), publishAttribution: this.market.hasPendingAttribution(id) ? id : undefined };
+    return refused ?? { ...this.mine(caller, now), renamed: fieldsOf(input).username !== session.account.username };
   }
 
-  /** Erases profile content and report text while preserving open cases and staff blocks. */
+  /**
+   * Erases the profile and resolved reports about it. Open reports keep their evidence until staff resolve them, and
+   * a suspended account can't touch any report.
+   */
   remove(caller: Caller, now: number): MarketResult {
     const session = this.market.writer(caller, now);
     if ("status" in session) return session;
-    const { id } = session.account;
+    const { id, suspended } = session.account;
+    if (!this.admitEdit(id, now)) return TOO_MANY_EDITS;
     this.sql.exec("DELETE FROM profiles WHERE account_id = ?", id);
-    this.sql.exec("DELETE FROM profile_reports WHERE account_id = ? AND status = 'resolved'", id);
-    this.sql.exec("UPDATE profile_reports SET handle = '', bio = '', details = '' WHERE account_id = ? AND status = 'open'", id);
     this.sql.exec("INSERT OR IGNORE INTO profile_deletions (account_id) VALUES (?)", id);
+    this.listed = undefined;
+    if (!suspended) {
+      this.sql.exec("DELETE FROM profile_reports WHERE account_id = ? AND status = 'resolved'", id);
+      this.sql.exec("UPDATE profile_reports SET erase = 1 WHERE account_id = ? AND status = 'open'", id);
+    }
     return this.mine(caller, now);
   }
 
-  /** Keeps the reported profile text and deduplicates open reports that still contain evidence. */
-  report(caller: Caller, handle: string, input: unknown, now: number): MarketResult {
+  /** Keeps what the page said when it was reported. Only a repeat of an open report with the same evidence is dropped. */
+  report(caller: Caller, name: string, input: unknown, now: number): MarketResult {
     const session = this.market.writer(caller, now);
     if ("status" in session) return session;
     if (session.account.suspended) return SUSPENDED;
-    const found = this.publishedBy(handle);
+    const subject = this.named(name), found = subject && this.shown(subject);
     if (!found) return NO_PROFILE;
-    const reporter = session.account.id, target = found.profile.account_id;
+    const reporter = session.account.id, target = subject.id;
     if (reporter === target) return fail(409, "This is your own profile.");
     const body = fieldsOf(input);
     if (typeof body.reason !== "string" || !PROFILE_REPORT_REASONS.includes(body.reason)) return fail(400, "Choose a reason.");
-    if (malformedText(body.details)) return fail(400, "Use valid Unicode text.");
-    if (this.sql.exec("SELECT 1 FROM profile_reports WHERE reporter = ? AND account_id = ? AND status = 'open' AND handle != ''", reporter, target).toArray().length) {
-      return ok({ received: true });
-    }
+    if (malformedText(body.details)) return fail(400, MALFORMED_TEXT);
+    const evidence = [body.reason, clip(trimmed(body.details), 1000), found.handle, found.profile.bio];
+    if (this.sql.exec(`SELECT 1 FROM profile_reports WHERE reporter = ? AND account_id = ? AND status = 'open'
+      AND reason = ? AND details = ? AND handle = ? AND bio = ?`, reporter, target, ...evidence).toArray().length) return ok({ received: true });
     if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM profile_reports WHERE reporter = ? AND at > ?", reporter, now - DAY_MS).one().n
       >= MAX_REPORTS_PER_DAY) return fail(429, "You've sent a lot of reports today. Try again tomorrow.");
     this.sql.exec("INSERT INTO profile_reports (account_id, reporter, reason, details, handle, bio, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      target, reporter, body.reason, clip(trimmed(body.details), 1000), found.handle, found.profile.bio, now);
+      target, reporter, ...evidence, now);
     return ok({ received: true });
   }
 
-  /** Reports for staff, open ones first, with whether each profile is hidden now. */
-  reports(caller: Caller, now: number): MarketResult {
+  /**
+   * A page of reports for staff, open ones first and newest first, with whether each profile is hidden now. `after` is
+   * the previous page's `next`. A moderator never learns who reported their own profile.
+   */
+  reports(caller: Caller, after: string | undefined, now: number): ProfileResult {
     const staff = this.market.staff(caller, now, false);
     if ("status" in staff) return staff;
-    return ok(this.sql.exec<ReportRow>("SELECT * FROM profile_reports ORDER BY status = 'open' DESC, at DESC LIMIT 200").toArray()
-      .map(report => ({ ...report, reporter_name: this.market.name(report.reporter), current_handle: this.market.account(report.account_id)?.username ?? null,
-        hidden: !!this.block(report.account_id) })));
+    // Every status sorts after "", so the first page starts at the newest open report.
+    const cursor = after === undefined ? ["", "", "0", "0"] : /^(open|resolved)\.(\d{1,15})\.(\d{1,12})$/.exec(after);
+    if (!cursor) return fail(400, "Start again from the first page.");
+    const rows = this.sql.exec<ReportRow>(`SELECT r.id, r.account_id, r.reporter, r.reason, r.details, r.handle, r.bio, r.at, r.status, r.resolution,
+        COALESCE(author.username, 'Cinnabar player') AS reporter_name, target.username AS current_handle, b.account_id IS NOT NULL AS hidden
+      FROM profile_reports r LEFT JOIN accounts author ON author.id = r.reporter LEFT JOIN accounts target ON target.id = r.account_id
+      LEFT JOIN profile_blocks b ON b.account_id = r.account_id
+      WHERE r.status >= ?1 AND (r.status > ?1 OR (r.at, r.id) < (?2, ?3))
+      ORDER BY r.status, r.at DESC, r.id DESC LIMIT ?4`, cursor[1]!, Number(cursor[2]), Number(cursor[3]), REPORT_PAGE + 1).toArray();
+    const page = rows.slice(0, REPORT_PAGE), last = page.at(-1);
+    return { ...ok(page.map(report => ({ ...report, hidden: !!report.hidden,
+      ...(report.account_id === staff.id ? { reporter: null, reporter_name: null } : {}) }))),
+      ...(rows.length > page.length ? { next: `${last!.status}.${last!.at}.${last!.id}` } : {}) };
   }
 
-  /** Closes a report about somebody else, with a note for the audit log. */
+  /** Closes an open report about somebody else, with a note for the audit log. */
   resolve(caller: Caller, id: number, input: unknown, now: number): MarketResult {
     const staff = this.market.staff(caller, now, true);
     if ("status" in staff) return staff;
-    const report = this.sql.exec<ReportRow>("SELECT * FROM profile_reports WHERE id = ?", id).toArray()[0];
+    const report = this.sql.exec<{ account_id: string; status: string }>("SELECT account_id, status FROM profile_reports WHERE id = ?", id).toArray()[0];
     if (!report) return fail(404, "No such report.");
     if (report.account_id === staff.id) return fail(403, "You can't resolve reports about yourself.");
-    const note = staffNote(fieldsOf(input).note);
-    if (!note) return fail(400, "Write what you found.");
-    this.sql.exec("UPDATE profile_reports SET status = 'resolved', resolution = ? WHERE id = ?", note, id);
+    if (report.status !== "open") return fail(409, "This report is already resolved.");
+    const note = staffNote(fieldsOf(input).note, "Write what you found.");
+    if (typeof note !== "string") return note;
+    this.sql.exec(`UPDATE profile_reports SET status = 'resolved', resolution = ?, handle = IIF(erase, '', handle), bio = IIF(erase, '', bio),
+      details = IIF(erase, '', details) WHERE id = ?`, note, id);
     this.market.log(staff.id, "resolved profile report", report.account_id, note, now);
     return ok({ id, status: "resolved" });
   }
 
-  /** Hides a player's profile, present or future, or lets it show again; lifting a block needs an admin. */
+  /** Hides a player's profile, present or future, or lets it show again; lifting a block needs an admin, and only owners touch admins. */
   hide(caller: Caller, input: unknown, now: number): MarketResult {
     const staff = this.market.staff(caller, now, true);
     if ("status" in staff) return staff;
@@ -275,28 +317,35 @@ export class ProfileStore {
     const target = typeof body.id === "string" ? this.market.account(body.id) : null;
     if (!target) return fail(404, "No such player.");
     if (target.id === staff.id) return fail(403, "You can't hide or restore your own profile.");
-    const reason = staffNote(body.reason);
-    if (!reason) return fail(400, "Note why, for the audit log.");
+    if (atLeast(target, "admin") && !atLeast(staff, "owner")) return fail(403, "Only owners can hide or restore this profile.");
+    const reason = staffNote(body.reason, "Note why, for the audit log.");
+    if (typeof reason !== "string") return reason;
+    if (malformedText(body.player_reason)) return fail(422, MALFORMED_TEXT);
     if (typeof body.hidden !== "boolean") return fail(422, "Supply hidden as true or false.");
     if (!body.hidden && !atLeast(staff, "admin")) return fail(403, "Only admins can restore a hidden profile.");
-    if (atLeast(target, "admin") && !atLeast(staff, "admin")) return fail(403, "Only admins can hide this profile.");
-    if (body.hidden) this.sql.exec("INSERT OR REPLACE INTO profile_blocks (account_id, reason, at) VALUES (?, ?, ?)", target.id, reason, now);
+    if (body.hidden) this.sql.exec("INSERT OR REPLACE INTO profile_blocks (account_id, reason, player_reason, at) VALUES (?, ?, ?, ?)",
+      target.id, reason, clip(trimmed(body.player_reason), 500), now);
     else this.sql.exec("DELETE FROM profile_blocks WHERE account_id = ?", target.id);
+    this.listed = undefined;
     this.market.log(staff.id, body.hidden ? "hid profile" : "restored profile", target.id, reason, now);
     return ok({ hidden: body.hidden });
   }
 }
 
 const sections = (profile: ProfileRow): Set<Section> => new Set(JSON.parse(profile.visible) as Section[]);
-const staffNote = (value: unknown): string => malformedText(value) ? "" : clip(trimmed(value), 500);
+
+/** A bounded staff note, or the refusal for one that is malformed or `missing`. */
+const staffNote = (value: unknown, missing: string): string | MarketResult =>
+  malformedText(value) ? fail(422, MALFORMED_TEXT) : clip(trimmed(value), 500) || fail(400, missing);
 
 /** One profile request from the Worker, carrying the caller's session hash and CSRF header. */
 export type ProfileCall = Caller & (
   | { op: "read"; handle: string } | { op: "mine" } | { op: "save"; body: unknown } | { op: "rename"; body: unknown } | { op: "remove" }
-  | { op: "report"; handle: string; body: unknown } | { op: "reports" } | { op: "resolve"; id: number; body: unknown } | { op: "hide"; body: unknown }
+  | { op: "report"; handle: string; body: unknown } | { op: "reports"; after?: string } | { op: "resolve"; id: number; body: unknown }
+  | { op: "hide"; body: unknown }
 );
 
-/** Routes one call to the store and signals when a handle write must refresh public marketplace attribution. */
+/** Routes one call to the store. */
 export function handleProfile(store: ProfileStore, call: ProfileCall, now: number): ProfileResult {
   switch (call.op) {
     case "read": return store.read(call.handle);
@@ -305,7 +354,7 @@ export function handleProfile(store: ProfileStore, call: ProfileCall, now: numbe
     case "rename": return store.rename(call, call.body, now);
     case "remove": return store.remove(call, now);
     case "report": return store.report(call, call.handle, call.body, now);
-    case "reports": return store.reports(call, now);
+    case "reports": return store.reports(call, call.after, now);
     case "resolve": return store.resolve(call, call.id, call.body, now);
     case "hide": return store.hide(call, call.body, now);
   }

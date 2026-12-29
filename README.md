@@ -370,8 +370,9 @@ keep its matching credential in a release environment restricted to release refs
 - A saved profile stores its bio, banner, colour, showcased items, visible sections and, while the character section
   is on, the last outfit worn on the linked Xbox account with presence visible. Unpublishing hides the page on the next
   read. Deleting erases the saved profile, removes resolved reports and keeps the page private. Staff blocks survive
-  deletion. Open reports remain in the staff queue with their text and the saved handle and bio erased.
-  A changed username stays held for its old account for 30 days.
+  deletion. Open reports keep the reported handle, bio and text until staff resolve them, and lose them then. Deleting
+  while suspended leaves every report in place.
+  A changed username is held from everyone for 30 days, without recording whose it was.
   Public profiles never contain an XUID, gamertag, email, server or online status.
 - The marketplace also keeps:
   - each player's sent mods

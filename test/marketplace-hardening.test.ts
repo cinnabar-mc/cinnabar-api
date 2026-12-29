@@ -8,6 +8,7 @@ import { OFFICIAL_CREATOR, OFFICIAL_SLUG } from "../src/marketplace/official";
 import { grantDiff, reachOf, requestedCapabilities } from "../src/marketplace/policy";
 import { MarketplaceStore, type MarketCall, type MarketResult } from "../src/marketplace/store";
 import { imageType, sha256 } from "../src/marketplace/uploads";
+import { ProfileStore } from "../src/profiles/store";
 import { component, pngChunk, pngIcon } from "./component-fixtures";
 import { hub } from "./helpers";
 
@@ -224,8 +225,34 @@ describe("query plans and publication recovery", () => {
       "SELECT account_id FROM mod_library WHERE version_id = 0",
       "SELECT v.*, l.creator FROM mod_versions v JOIN mod_listings l ON l.slug = v.slug WHERE l.creator = '' ORDER BY v.submitted_at DESC",
       "SELECT COUNT(*) AS n FROM mod_reports WHERE reporter = '' AND at > 0",
+      "DELETE FROM profile_edits WHERE at <= 0", "SELECT COUNT(*) AS n FROM profile_edits WHERE account_id = ''",
+      "DELETE FROM username_holds WHERE until <= 0",
     ].map(query => [query, storage.exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`).toArray().map(row => row.detail)] as const));
     for (const [query, details] of plans) for (const detail of details) expect(detail, query).not.toMatch(/^SCAN/);
+  });
+
+  it("answers profile requests from indexes, in order, without sorting", async () => {
+    const session = await sha256Base64Url("plan-session");
+    await market({ op: "signin", identity: { provider: "google", subject: OWNER, email: `${OWNER}@test.invalid`, email_verified: true }, newSession: session, newCsrf: "csrf" });
+    await sql(storage => {
+      const queries: [string, SqlStorageValue[]][] = [];
+      const recording = { exec: (query: string, ...bindings: SqlStorageValue[]) => {
+        queries.push([query, bindings]);
+        return storage.exec(query, ...bindings);
+      } } as unknown as SqlStorage;
+      const store = new MarketplaceStore(recording, OWNERS);
+      const profiles = new ProfileStore(recording, store, { owned: () => new Set(), admit: () => ({}), wearable: () => [], wearing: () => null }, true);
+      queries.length = 0;
+      expect(profiles.read("NobodyAtAll").status).toBe(404);
+      for (const after of [undefined, "open.5.5", "resolved.5.5"]) expect(profiles.reports({ session }, after, Date.now()).status).toBe(200);
+      expect(store.hasPublicMod("nobody")).toBe(false);
+      for (const [query, bindings] of queries) {
+        const plan = storage.exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, ...bindings).toArray().map(row => row.detail);
+        for (const detail of plan) expect(detail, query).not.toMatch(/^SCAN|TEMP B-TREE/);
+        if (query.includes("FROM profile_reports")) expect(plan.some(detail => detail.includes("profile_reports_queue"))).toBe(true);
+      }
+      expect(queries.length).toBeGreaterThan(4);
+    });
   });
 
   it("reads no historical versions when nothing is waiting to publish", async () => {
@@ -323,6 +350,93 @@ describe("query plans and publication recovery", () => {
       storage.exec("UPDATE mod_pipeline SET publish_mode = 'manual' WHERE version_id = ?", Number(id));
       expect(new MarketplaceStore(storage, OWNERS).pendingPublications(Date.now())).toEqual([Number(id)]);
       storage.exec("UPDATE mod_pipeline SET publish_mode = NULL, next_attempt_at = NULL WHERE version_id = ?", Number(id));
+    });
+  });
+});
+
+describe("migration 18", () => {
+  /** The profile tables exactly as the release before migration 18 created them, outside the numbered migrations. */
+  const PROFILE_TABLES = [
+    `CREATE TABLE IF NOT EXISTS profiles (account_id TEXT PRIMARY KEY, published INTEGER NOT NULL, bio TEXT NOT NULL,
+        banner TEXT NOT NULL, color TEXT NOT NULL, showcase TEXT NOT NULL, visible TEXT NOT NULL, outfit TEXT NOT NULL DEFAULT '{}',
+        outfit_xuid TEXT)`,
+    `CREATE TABLE IF NOT EXISTS profile_deletions (account_id TEXT PRIMARY KEY)`,
+    `CREATE TABLE IF NOT EXISTS profile_blocks (account_id TEXT PRIMARY KEY, reason TEXT NOT NULL, at INTEGER NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS profile_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, reporter TEXT NOT NULL,
+        reason TEXT NOT NULL, details TEXT NOT NULL, handle TEXT NOT NULL, bio TEXT NOT NULL, at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open', resolution TEXT NOT NULL DEFAULT '')`,
+    `CREATE INDEX IF NOT EXISTS profile_reports_reporter ON profile_reports (reporter, at)`,
+    `CREATE INDEX IF NOT EXISTS profile_reports_account ON profile_reports (account_id)`,
+    `CREATE TABLE IF NOT EXISTS profile_edits (account_id TEXT NOT NULL, at INTEGER NOT NULL)`,
+    `CREATE INDEX IF NOT EXISTS profile_edits_account ON profile_edits (account_id, at)`,
+  ];
+  /** Rebuilds an empty database at migration `last` by running the real migrations and stopping before the next one. */
+  async function databaseAt(state: DurableObjectState, last: number): Promise<SqlStorage> {
+    await state.storage.deleteAll();
+    const storage = state.storage.sql, stop = new Error("Stopped");
+    const partial = { exec: (query: string, ...bindings: SqlStorageValue[]) => {
+      if (query.includes("market_schema WHERE version = ?") && Number(bindings[0]) > last) throw stop;
+      return storage.exec(query, ...bindings);
+    } } as unknown as SqlStorage;
+    try { new MarketplaceStore(partial, OWNERS); } catch (error) { if (error !== stop) throw error; }
+    expect(storage.exec<{ v: number }>("SELECT MAX(version) AS v FROM market_schema").one().v).toBe(last);
+    return storage;
+  }
+  const schemaOf = (storage: SqlStorage) => storage.exec<{ type: string; name: string; sql: string }>(
+    "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE '\\_cf%' ESCAPE '\\' AND name NOT LIKE 'sqlite%' ORDER BY type, name").toArray()
+    .map(row => ({ ...row, sql: row.sql.replace(/\s+/g, " ") }));
+  const migrated = (state: DurableObjectState) => state.storage.transactionSync(() => new MarketplaceStore(state.storage.sql, OWNERS));
+  const isolated = <T>(name: string, run: (state: DurableObjectState) => Promise<T>) =>
+    runInDurableObject(env.HUB.get(env.HUB.idFromName(name)), (_: Hub, state) => run(state));
+
+  it("reaches one schema from an empty database, migration 16 and migration 17, and replays safely", async () => {
+    await isolated("migration-18-schema", async state => {
+      await state.storage.deleteAll();
+      migrated(state);
+      const fresh = schemaOf(state.storage.sql), names = fresh.map(row => row.name);
+      expect(names).toEqual(expect.arrayContaining(["profiles", "profile_reports_queue", "profile_edits_at", "username_holds_until"]));
+      expect(names.filter(name => name.startsWith("mod_attribution"))).toEqual(["mod_attribution_pending_slug", "mod_attribution_pending"]);
+      for (const last of [16, 17]) {
+        const storage = await databaseAt(state, last);
+        if (last === 17) for (const statement of PROFILE_TABLES) storage.exec(statement);
+        migrated(state);
+        expect(schemaOf(storage), `from ${last}`).toEqual(fresh);
+        for (const from of [19, 18, 17, 16]) {
+          storage.exec("DELETE FROM market_schema WHERE version >= ?", from);
+          migrated(state);
+          expect(schemaOf(storage), `from ${last}, replaying ${from}`).toEqual(fresh);
+        }
+      }
+    });
+  });
+
+  it("clears stuck attribution and keeps every production profile, report and hide", async () => {
+    await isolated("migration-18-data", async state => {
+      const storage = await databaseAt(state, 17);
+      for (const statement of PROFILE_TABLES) storage.exec(statement);
+      const now = Date.now();
+      storage.exec("INSERT INTO accounts (id, username, email, email_verified, created_at) VALUES ('p', 'Upgraded', '', 0, 1), ('o', 'Boss', ?, 1, 1)", `${OWNER}@test.invalid`);
+      storage.exec("INSERT INTO web_sessions (id_hash, account_id, csrf, created_at) VALUES ('p', 'p', 'c', ?), ('o', 'o', 'c', ?)", now, now);
+      storage.exec("INSERT INTO profiles (account_id, published, bio, banner, color, showcase, visible) VALUES ('p', 1, 'Bio', 'stars', 'tide', '[]', '[]')");
+      storage.exec("INSERT INTO profile_blocks VALUES ('p', 'Reported by Watchful', 5)");
+      storage.exec(`INSERT INTO profile_reports (account_id, reporter, reason, details, handle, bio, at) VALUES ('p', 'r', 'spam', 'Text', 'Upgraded', 'Bio', 7)`);
+      storage.exec("INSERT INTO mod_listings VALUES ('stuck', 'p', '', '', '', '', 0, 0)");
+      storage.exec("INSERT INTO mod_attribution_pending VALUES ('p', 'stuck', 1, 1)");
+      const queued = storage.exec("SELECT * FROM mod_snapshots").toArray();
+
+      const store = migrated(state);
+      const profiles = new ProfileStore(storage, store, { owned: () => new Set(), admit: () => ({}), wearable: () => [], wearing: () => null }, false);
+      const player = { session: "p", csrf: "c" }, owner = { session: "o", csrf: "c" };
+      expect(storage.exec("SELECT * FROM mod_attribution_pending").toArray()).toEqual([]);
+      expect(storage.exec("SELECT * FROM mod_snapshots").toArray()).toEqual(queued);
+      const mine = JSON.stringify(profiles.mine(player, now).body);
+      expect(JSON.parse(mine)).toMatchObject({ saved: true, profile: { bio: "Bio", published: true }, public: null, hidden_reason: expect.any(String) });
+      expect(mine).not.toContain("Watchful");
+      expect(profiles.reports(owner, undefined, now).body).toEqual([expect.objectContaining({ id: 1, status: "open", handle: "Upgraded", bio: "Bio", details: "Text", hidden: true })]);
+      expect(profiles.resolve(owner, 1, { note: "Done" }, now).status).toBe(200);
+      expect(profiles.reports(owner, undefined, now).body).toEqual([expect.objectContaining({ id: 1, status: "resolved", details: "Text" })]);
+      expect(profiles.hide(owner, { id: "p", hidden: false, reason: "Fine" }, now).status).toBe(200);
+      expect(profiles.read("upgraded").status).toBe(200);
     });
   });
 });

@@ -23,7 +23,7 @@ const MAX_PENDING_SUBMISSIONS = 5;
 const MAX_REPORTS_PER_DAY = 10;
 const MAX_LIBRARY = 100;
 const REPORT_REASONS = ["broken", "advantage", "malicious", "stolen", "other"];
-const MALFORMED_TEXT = "Use valid Unicode text.";
+export const MALFORMED_TEXT = "Use valid Unicode text.";
 const SIGN_IN_FIRST = "Sign in to Cinnabar first.";
 const NO_SUCH_IMAGE = "No such image.";
 const DASHBOARD_ONLY = "Admins and owners only.";
@@ -135,6 +135,8 @@ const PUBLISHED = `v.status = 'approved' AND v.signature IS NOT NULL AND v.state
 export class MarketplaceStore {
   /** Every contributor's XUID, read on first use after a change so roster lookups cost no storage reads. */
   private contributors?: Set<string>;
+  /** Grows with every changed username, suspension or Xbox link, so caches built from them know to reload. */
+  identityChanges = 0;
 
   constructor(private readonly sql: SqlStorage, private readonly owners: ReadonlySet<string>) {
     for (const statement of [
@@ -347,6 +349,35 @@ export class MarketplaceStore {
       `CREATE TRIGGER IF NOT EXISTS mod_attribution_catalogue AFTER UPDATE OF generation ON mod_snapshots WHEN NEW.slug = '' AND NEW.generation = 0 BEGIN
         DELETE FROM mod_attribution_pending WHERE catalogue_pending = 1;
       END`);
+    /** Whether `column` still has to be added to `table`, which may not exist yet. */
+    const lacks = (table: string, column: string) =>
+      !sql.exec("SELECT 1 FROM pragma_table_info(?) WHERE name = ?", table, column).toArray().length;
+    // The snapshot queue alone publishes renames. The previous release reads mod_attribution_pending on every
+    // publication, so the emptied table stays for a rollback.
+    migrate(18,
+      "DROP TRIGGER IF EXISTS mod_attribution_detail",
+      "DROP TRIGGER IF EXISTS mod_attribution_catalogue",
+      "DELETE FROM mod_attribution_pending",
+      "CREATE INDEX IF NOT EXISTS username_holds_until ON username_holds (until)",
+      `CREATE TABLE IF NOT EXISTS profiles (account_id TEXT PRIMARY KEY, published INTEGER NOT NULL, bio TEXT NOT NULL,
+        banner TEXT NOT NULL, color TEXT NOT NULL, showcase TEXT NOT NULL, visible TEXT NOT NULL, outfit TEXT NOT NULL DEFAULT '{}',
+        outfit_xuid TEXT)`,
+      "CREATE TABLE IF NOT EXISTS profile_deletions (account_id TEXT PRIMARY KEY)",
+      // Outlives the profile, so deleting and starting again can't undo a staff decision.
+      "CREATE TABLE IF NOT EXISTS profile_blocks (account_id TEXT PRIMARY KEY, reason TEXT NOT NULL, at INTEGER NOT NULL)",
+      `CREATE TABLE IF NOT EXISTS profile_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, reporter TEXT NOT NULL,
+        reason TEXT NOT NULL, details TEXT NOT NULL, handle TEXT NOT NULL, bio TEXT NOT NULL, at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open', resolution TEXT NOT NULL DEFAULT '')`,
+      "CREATE INDEX IF NOT EXISTS profile_reports_reporter ON profile_reports (reporter, at)",
+      "CREATE INDEX IF NOT EXISTS profile_reports_account ON profile_reports (account_id)",
+      "CREATE INDEX IF NOT EXISTS profile_reports_queue ON profile_reports (status, at DESC, id DESC)",
+      "CREATE TABLE IF NOT EXISTS profile_edits (account_id TEXT NOT NULL, at INTEGER NOT NULL)",
+      "CREATE INDEX IF NOT EXISTS profile_edits_account ON profile_edits (account_id, at)",
+      "CREATE INDEX IF NOT EXISTS profile_edits_at ON profile_edits (at)",
+      // `reason` is the staff note; only `player_reason` is ever shown to the hidden player.
+      ...(lacks("profile_blocks", "player_reason") ? ["ALTER TABLE profile_blocks ADD COLUMN player_reason TEXT NOT NULL DEFAULT ''"] : []),
+      // Set when the owner deletes their profile, so the evidence goes once staff have resolved the report.
+      ...(lacks("profile_reports", "erase") ? ["ALTER TABLE profile_reports ADD COLUMN erase INTEGER NOT NULL DEFAULT 0"] : []));
   }
 
   /** The version already committed from exactly this official release, or null. */
@@ -537,7 +568,10 @@ export class MarketplaceStore {
     const refused = this.claimUsername(account, input, now);
     if (refused || account.username === null) return refused;
     this.sql.exec("INSERT OR REPLACE INTO username_changes (account_id, at) VALUES (?, ?)", account.id, now);
-    this.sql.exec("INSERT OR REPLACE INTO username_holds (username, until) VALUES (?, ?)", account.username, now + USERNAME_CHANGE_MS);
+    // New capitals keep the same name, which must not be held against its own account.
+    if (this.name(account.id).toLowerCase() !== account.username.toLowerCase()) {
+      this.sql.exec("INSERT OR REPLACE INTO username_holds (username, until) VALUES (?, ?)", account.username, now + USERNAME_CHANGE_MS);
+    }
     return null;
   }
 
@@ -562,6 +596,7 @@ export class MarketplaceStore {
       return fail(409, "That username is taken.");
     }
     this.sql.exec("UPDATE accounts SET username = ? WHERE id = ?", username, account.id);
+    this.identityChanges++;
     return null;
   }
 
@@ -616,6 +651,7 @@ export class MarketplaceStore {
     if ("status" in session) return session;
     const previous = this.xbox(session.account.id);
     this.sql.exec("DELETE FROM xbox_links WHERE account_id = ?", session.account.id);
+    this.identityChanges++;
     this.sql.exec("DELETE FROM account_link_codes WHERE account_id = ?", session.account.id);
     return { status: 204, body: null, cosmetics: previous?.xuid, notify: previous ? [previous.xuid] : [] };
   }
@@ -636,6 +672,7 @@ export class MarketplaceStore {
     if (!account || account.suspended) return { ok: false, error: "invalid" };
     if (this.accountForXbox(xuid) || this.xbox(account.id)) return { ok: false, error: "already_linked" };
     this.sql.exec("INSERT INTO xbox_links (xuid, account_id, gamertag, linked_at) VALUES (?, ?, ?, ?)", xuid, account.id, gamertag, now);
+    this.identityChanges++;
     this.sql.exec("DELETE FROM account_link_codes WHERE account_id = ?", account.id);
     return { ok: true, account: { username: account.username } };
   }
@@ -812,38 +849,8 @@ export class MarketplaceStore {
 
   /** Whether an account has a reviewed mod of its own in the public catalogue. */
   hasPublicMod(accountId: string): boolean {
-    return this.sql.exec<ListingRow>("SELECT * FROM mod_listings WHERE creator = ?", accountId).toArray()
-      .some(listing => !!this.publicVersion(listing));
-  }
-
-  /** Tracks a changed username on each credited listing with a live release or a public summary awaiting replacement. */
-  queueAttribution(accountId: string): void {
-    const listings = this.sql.exec<{ slug: string }>(`SELECT slug FROM mod_listings WHERE creator = ?
-      UNION SELECT v.slug
-      FROM mod_approvals a JOIN mod_versions v ON v.id = a.version_id JOIN mod_pipeline p ON p.version_id = v.id
-      WHERE a.account_id = ? AND v.status = 'approved'`, accountId, accountId).toArray();
-    const catalogueDirty = this.sql.exec("SELECT 1 FROM mod_snapshots WHERE slug = '' AND generation > 0").toArray().length > 0;
-    for (const { slug } of listings) {
-      const listing = this.listing(slug);
-      const live = this.publicVersion(listing);
-      const snapshot = this.sql.exec<{ catalogue_version: number | null; has_summary: number }>(
-        "SELECT catalogue_version, summary IS NOT NULL AS has_summary FROM mod_snapshots WHERE slug = ?", slug).toArray()[0];
-      const unknownCredit = snapshot?.catalogue_version === null && catalogueDirty && (!!live || snapshot.has_summary > 0
-        || this.sql.exec(`SELECT 1 FROM mod_versions v JOIN mod_pipeline p ON p.version_id = v.id
-          WHERE v.slug = ? AND v.status = 'approved' AND v.signature IS NOT NULL AND v.statement IS NOT NULL LIMIT 1`,
-        slug).toArray().length > 0);
-      if (!live && !snapshot?.has_summary && !snapshot?.catalogue_version && !unknownCredit) continue;
-      const catalogueCredit = unknownCredit || listing?.creator === accountId || this.sql.exec(
-        "SELECT 1 FROM mod_approvals WHERE account_id = ? AND version_id IN (?, ?) LIMIT 1",
-        accountId, live?.id ?? null, snapshot?.catalogue_version ?? null).toArray().length > 0;
-      this.sql.exec("INSERT OR REPLACE INTO mod_attribution_pending (account_id, slug, catalogue_credit) VALUES (?, ?, ?)",
-        accountId, slug, Number(catalogueCredit));
-    }
-  }
-
-  /** Whether public detail or catalogue snapshots still owe publication for this username change. */
-  hasPendingAttribution(accountId: string): boolean {
-    return this.sql.exec("SELECT 1 FROM mod_attribution_pending WHERE account_id = ? LIMIT 1", accountId).toArray().length > 0;
+    return this.sql.exec(`SELECT 1 FROM mod_listings l JOIN accounts a ON a.id = l.creator JOIN mod_versions v ON v.slug = l.slug
+      WHERE l.creator = ? AND l.hidden = 0 AND a.suspended = 0 AND ${PUBLISHED} LIMIT 1`, accountId).toArray().length > 0;
   }
 
   /** Files a report against a visible listing's live version; suspended accounts can't report. */
@@ -1324,6 +1331,7 @@ export class MarketplaceStore {
     if (typeof body.suspended !== "boolean") return fail(422, "Supply suspended as true or false.");
     const suspended = body.suspended;
     this.sql.exec("UPDATE accounts SET suspended = ? WHERE id = ?", suspended ? 1 : 0, target.id);
+    this.identityChanges++;
     this.log(staff.id, suspended ? "suspended" : "restored", target.id, reason, now);
     return ok(this.account(target.id));
   }
@@ -1378,6 +1386,9 @@ export const SESSION_OPS = ["me", "mine", "signout", "username", "link-code", "u
   "decide", "pull", "hide", "resolve", "role", "suspend", "queue", "reports", "people", "roles", "role-audit", "contributor", "audit", "private-media",
 ] as const satisfies readonly MarketCall["op"][];
 
+/** What a request that needs a session answers without one. */
+export const SIGNED_OUT = fail(401, SIGN_IN_FIRST);
+
 /**
  * The fixed answer a session-only operation gives a caller without a session, including the Hub's `game_online` for
  * `me`, or null for any other operation. The Worker uses it to answer anonymous requests without calling the Hub.
@@ -1387,7 +1398,7 @@ export function anonymousResult(op: MarketCall["op"]): MarketResult | null {
   if (op === "me") return ok({ account: null, library: [], csrf: null, game_online: false });
   if (op === "signout") return ok({});
   if (op === "private-media") return fail(404, NO_SUCH_IMAGE);
-  return fail(401, SIGN_IN_FIRST);
+  return SIGNED_OUT;
 }
 
 /** Routes one call to the store. */
