@@ -49,7 +49,7 @@ export class IssuerKeys {
   constructor(
     issuer: string,
     private readonly fetcher: typeof fetch = (input, init) => fetch(input, init),
-    private readonly refreshDeadline: () => AbortSignal = () => AbortSignal.timeout(REFRESH_TIMEOUT_MS),
+    private readonly refreshDeadline?: () => AbortSignal,
   ) {
     this.issuer = canonicalIssuer(issuer);
   }
@@ -107,7 +107,22 @@ export class IssuerKeys {
 
   /** Fetches fresh keys, rejecting with IssuerUnavailable once the deadline passes even if the peer never answers. */
   private boundedRefresh(now: number): Promise<KeySet> {
-    const signal = this.refreshDeadline();
+    if (this.refreshDeadline) return this.fetchBeforeDeadline(now, this.refreshDeadline());
+
+    // A pending timeout keeps the Durable Object busy even after both requests finish.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REFRESH_TIMEOUT_MS);
+    return this.fetchBeforeDeadline(now, controller.signal)
+      .catch((error) => {
+        // An HTTP error can leave a response body unread. Stop it without masking the status.
+        controller.abort();
+        throw error;
+      })
+      .finally(() => clearTimeout(timer));
+  }
+
+  /** Bound both requests even when a stalled peer ignores the abort signal. */
+  private fetchBeforeDeadline(now: number, signal: AbortSignal): Promise<KeySet> {
     const expired = new Promise<never>((_, reject) => {
       const fail = () => reject(new IssuerUnavailable("refresh timed out"));
       if (signal.aborted) fail();
