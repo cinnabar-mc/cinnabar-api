@@ -1658,6 +1658,22 @@ describe("admin role dashboard", () => {
       expect(await plain.client.next()).toEqual({ type: "lookup_result", id: 1, cinnabar: [xuid, "99015"],
         cinnabar_uuids: [uuid], contributors: [xuid, uuid] });
 
+      // A contributor who just left is still reported for a while, and still marked, until the role ends.
+      const left = await login({ xuid: "99317" });
+      const leftUuid = await identityUuid("99317");
+      await hub().setCosmeticEntitlements("99317", [contributor.id], true);
+      expect(await hub().importContributor("99317")).toEqual({ linked: false, founder: false });
+      left.client.close();
+      await left.client.closed;
+      const lookup = { type: "lookup", xuids: ["99317"], uuids: [leftUuid] };
+      const answer = { type: "lookup_result", cinnabar: ["99317"], cinnabar_uuids: [leftUuid] };
+      plain.client.send({ ...lookup, id: 3 });
+      expect(await plain.client.next()).toEqual({ ...answer, id: 3, contributors: ["99317", leftUuid] });
+      const departed = (await roster(owner)).find(r => r.xuid === "99317")!;
+      expect((await owner.post(path, { action: "revoke", id: departed.contributor_id, reason: "Retired" })).status).toBe(200);
+      plain.client.send({ ...lookup, id: 4 });
+      expect(await plain.client.next()).toEqual({ ...answer, id: 4 });
+
       const player = await signIn(xuid, "ArtistTwo");
       await promote(owner, "ArtistTwo", "admin");
       expect(await next(client, "promoted")).toMatchObject({ owned_cosmetics: [other.id, contributor.id, founder.id] });

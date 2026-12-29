@@ -95,7 +95,8 @@ export class Hub extends DurableObject<Env> {
   private readonly sessions = new Map<WebSocket, Attachment>();
   private readonly byXuid = new Map<string, Set<WebSocket>>();
   private readonly byUuid = new Map<string, Set<WebSocket>>();
-  private readonly linger = new Map<string, number>();
+  /** Retained presence of accounts that left while visible, under both their XUID and their UUID. */
+  private readonly linger = new Map<string, { until: number; xuid: string }>();
   private readonly byChannel = new Map<Channel, Set<WebSocket>>();
   private readonly emoteWatchers = new Map<string, Set<WebSocket>>();
   private readonly sockets = new Set<WebSocket>();
@@ -323,9 +324,9 @@ export class Hub extends DurableObject<Env> {
     ).one().oldest;
     if (stored !== null) oldest = oldest === null ? stored : Math.min(oldest, stored);
     const expiry = oldest === null ? null : oldest + LOOKUP_BUDGET_TTL_MS;
-    for (const [xuid, deadline] of this.linger) {
-      if (deadline <= now) this.linger.delete(xuid);
-      else next = next === null ? deadline : Math.min(next, deadline);
+    for (const [identifier, { until }] of this.linger) {
+      if (until <= now) this.linger.delete(identifier);
+      else next = next === null ? until : Math.min(next, until);
     }
     if (expiry !== null) next = next === null ? expiry : Math.min(next, expiry);
     if (next !== null) await this.scheduleAlarm(next);
@@ -961,13 +962,14 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
-  /** Whether a connected player's UUID belongs to a contributor; an account that just left is unknown by UUID. */
+  /** Whether a reported player's UUID belongs to a contributor, connected or recently departed. */
   private isContributorUuid(uuid: string): boolean {
     for (const ws of this.byUuid.get(uuid) ?? []) {
       const state = this.sessions.get(ws);
       if (state?.stage === "ready" && this.market.isContributor(state.xuid)) return true;
     }
-    return false;
+    const retained = this.linger.get(uuid);
+    return retained !== undefined && this.market.isContributor(retained.xuid);
   }
 
   /** Checks active and retained visibility for either kind of identifier. */
@@ -976,8 +978,8 @@ export class Hub extends DurableObject<Env> {
       const state = this.sessions.get(ws);
       if (state?.stage === "ready" && state.visible) return true;
     }
-    const until = this.linger.get(identifier);
-    if (until !== undefined && until > Date.now()) return true;
+    const retained = this.linger.get(identifier);
+    if (retained && retained.until > Date.now()) return true;
     this.linger.delete(identifier);
     return false;
   }
@@ -1078,8 +1080,9 @@ export class Hub extends DurableObject<Env> {
       if (!this.byXuid.has(attachment.xuid)) this.entitlements.delete(attachment.xuid);
       if (attachment.visible || (!this.byXuid.has(attachment.xuid) && this.linger.has(attachment.xuid))) {
         const deadline = Date.now() + PRESENCE_LINGER_MS;
-        this.linger.set(attachment.xuid, deadline);
-        this.linger.set(attachment.uuid, deadline);
+        const retained = { until: deadline, xuid: attachment.xuid };
+        this.linger.set(attachment.xuid, retained);
+        this.linger.set(attachment.uuid, retained);
         this.ctx.waitUntil(this.scheduleAlarm(deadline));
       }
       if (attachment.emote) this.broadcastEmote({ ...attachment, emote: undefined }, Date.now());
