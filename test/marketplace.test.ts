@@ -1022,7 +1022,7 @@ describe("marketplace revision-checked updates", () => {
     }
     for (const extra of [{ host_revision: "a".repeat(39) }, { host_revision: "A".repeat(40) },
       { api_revisions: "b".repeat(39) }, { api_revisions: `${"b".repeat(40)},` },
-      { api_revisions: Array(33).fill("b".repeat(40)).join(",") }, { api_revisions: "B".repeat(40) },
+      { api_revisions: Array(257).fill("b".repeat(40)).join(",") }, { api_revisions: "B".repeat(40) },
       { current_version: "1.0.0-beta" }, { current_version: "01.0.0" }, { current_version: "1.0" },
       { current_sha256: "a".repeat(63) }, { current_sha256: "A".repeat(64) }]) bad.push({ ...valid, ...extra });
     for (const query of bad) {
@@ -1030,7 +1030,7 @@ describe("marketplace revision-checked updates", () => {
       expect(response.status, JSON.stringify(query)).toBe(400);
       expect(response.headers.get("Cache-Control")).toBe("no-store");
     }
-    const response = await api(updateUrl("update-missing", { api_revisions: Array(32).fill("b".repeat(40)).join(",") }));
+    const response = await api(updateUrl("update-missing", { api_revisions: Array(256).fill("b".repeat(40)).join(",") }));
     expect(response.status).toBe(404);
     expect(response.headers.get("Cache-Control")).toBe("no-store");
   });

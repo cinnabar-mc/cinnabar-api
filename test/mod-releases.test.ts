@@ -12,6 +12,7 @@ import { component, pngIcon } from "./component-fixtures";
 import { ICON_SECTION } from "../src/marketplace/icon";
 import { sha256 } from "../src/marketplace/uploads";
 
+const revisions = Array.from({ length: 256 }, (_, index) => index.toString(16).padStart(40, "0"));
 const HOST_A = "a".repeat(40);
 const HOST_B = "b".repeat(40);
 const REPOSITORY = "https://github.com/example/host.git";
@@ -256,6 +257,8 @@ describe("revision-aware mod releases", () => {
     expect((await publish(next)).status).toBe(204);
     await evictDurableObject(hub());
     expect(await (await update()).json()).toEqual(legacy);
+    const supported = [...revisions.slice(1), HOST_B].join(",");
+    expect(await (await update({ api_revisions: supported })).json()).toEqual(served(next));
     expect(await (await update({ api_revisions: HOST_B })).json()).toEqual(served(next));
     expect((await update({ api_revisions: "f".repeat(40) })).status).toBe(204);
     expect((await update({ api_revisions: HOST_B, current_revision: next.manifest.revision })).status).toBe(204);
@@ -511,8 +514,8 @@ describe("revision-aware mod releases", () => {
         headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json" },
         body: JSON.stringify({ channel, mod_api_revisions }),
       });
-    expect((await report("nightly", Array(32).fill(HOST_A))).status).toBe(204);
-    expect((await report("nightly", Array(33).fill(HOST_A))).status).toBe(400);
+    expect((await report("nightly", revisions)).status).toBe(204);
+    expect((await report("nightly", [...revisions, HOST_A])).status).toBe(400);
     expect((await report("nightly", ["not-a-revision"])).status).toBe(400);
     expect((await report("nightly", undefined)).status).toBe(400);
     expect((await report("unknown", [HOST_A])).status).toBe(400);
@@ -637,9 +640,9 @@ describe("revision-aware mod releases", () => {
     expect((await exports.default.fetch(`https://api.test/v1/mod/update`)).status).toBe(400);
   });
 
-  it("accepts thirty-two complete API revisions and rejects longer or malformed lists", async () => {
-    expect((await update({ api_revisions: Array(32).fill(HOST_A).join(",") })).status).toBe(204);
-    for (const api_revisions of [Array(33).fill(HOST_A).join(","), `${HOST_A},`, `${HOST_A},abc`]) {
+  it("accepts a full list of distinct API revisions and rejects longer or malformed lists", async () => {
+    expect((await update({ api_revisions: revisions.join(",") })).status).toBe(204);
+    for (const api_revisions of [[...revisions, HOST_A].join(","), `${HOST_A},`, `${HOST_A},abc`]) {
       expect((await update({ api_revisions })).status).toBe(400);
     }
   });

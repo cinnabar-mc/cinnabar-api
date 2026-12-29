@@ -220,7 +220,7 @@ A source link is optional for every listing.
   Restart on 409 if the catalogue changed. Fetch `/v1/mods/:slug` for full details.
 - `GET /v1/mods/:slug/update?api_revisions=<comma-separated revisions>&host_revision=<40-hex>&current_version=<version>&current_sha256=<64-hex>`
   anonymously returns `{release: {statement, signature}}` for the highest published version strictly newer than
-  the installed stable version, with a different digest and a stored `api_revision` in the supplied list (1–32
+  the installed stable version, with a different digest and a stored `api_revision` in the supplied list (1–256
   full lowercase 40-hex revisions). The host revision is required identity, not an equality constraint on the API's
   client pin. No match returns 204, malformed queries 400, unknown/hidden listings or suspended creators 404.
   A missing listing and catalogue together return 503 with `Retry-After`.

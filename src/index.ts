@@ -18,8 +18,8 @@ import { DEFAULT_HISTORY_RANGE, HISTORY_RANGES, loadHistory, snapshotHistory, ty
 export { Hub } from "./hub";
 
 const MAX_HOOK_BODY_BYTES = 1024;
-// Fits the schema's 32 revisions of 40 characters, quoted and comma-separated, with some spacing.
-const MAX_HOST_REVISIONS_BODY_BYTES = 2048;
+// Fits the schema's 256 revisions of 40 characters, quoted and comma-separated, with some spacing.
+const MAX_HOST_REVISIONS_BODY_BYTES = 12 * 1024;
 
 const app = new Hono<{ Bindings: Env }>();
 
