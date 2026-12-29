@@ -29,15 +29,16 @@ const NO_PROFILE = fail(404, "No public profile with that name.");
 const SUSPENDED = fail(403, "Your account is suspended.");
 
 /**
- * Opt-in public profiles of Cinnabar accounts. The account ID is the profile's stable ID and the account's username
- * is its handle. A row exists only once its owner saves one, and is public only while published, not hidden by staff,
- * and its owner isn't suspended.
+ * Public profiles of eligible Cinnabar accounts, identified by account ID and reached by username.
+ * Visibility follows the owner's saved choice, or the rollout default for an untouched profile.
  */
 export class ProfileStore {
-  constructor(private readonly sql: SqlStorage, private readonly market: MarketplaceStore, private readonly wardrobe: Wardrobe) {
+  constructor(private readonly sql: SqlStorage, private readonly market: MarketplaceStore, private readonly wardrobe: Wardrobe,
+    private readonly publicByDefault: boolean) {
     for (const statement of [
       `CREATE TABLE IF NOT EXISTS profiles (account_id TEXT PRIMARY KEY, published INTEGER NOT NULL, bio TEXT NOT NULL,
         banner TEXT NOT NULL, color TEXT NOT NULL, showcase TEXT NOT NULL, visible TEXT NOT NULL, outfit TEXT NOT NULL DEFAULT '{}')`,
+      `CREATE TABLE IF NOT EXISTS profile_deletions (account_id TEXT PRIMARY KEY)`,
       // Outlives the profile, so deleting and starting again can't undo a staff decision.
       `CREATE TABLE IF NOT EXISTS profile_blocks (account_id TEXT PRIMARY KEY, reason TEXT NOT NULL, at INTEGER NOT NULL)`,
       `CREATE TABLE IF NOT EXISTS profile_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, reporter TEXT NOT NULL,
@@ -63,10 +64,16 @@ export class ProfileStore {
    * must resolve the name through this, and show no owner when it is null.
    */
   published(accountId: string): { handle: string; profile: ProfileRow } | null {
-    const profile = this.row(accountId);
-    const account = profile?.published && !this.block(accountId) ? this.market.account(accountId) : null;
+    const stored = this.row(accountId);
+    if (!(stored?.published ?? this.publicByDefault) || this.block(accountId)) return null;
+    const account = this.market.account(accountId);
     // Names chosen before a word was reserved stay on the account but can't name a public page.
-    return profile && account && !account.suspended && validUsername(account.username) ? { handle: account.username, profile } : null;
+    if (!account || account.suspended || !validUsername(account.username)) return null;
+    if (!stored && this.sql.exec("SELECT 1 FROM profile_deletions WHERE account_id = ?", accountId).toArray().length) return null;
+    return { handle: account.username, profile: stored ?? {
+      account_id: accountId, published: 1, bio: NEW_PROFILE.bio, banner: NEW_PROFILE.banner, color: NEW_PROFILE.color,
+      showcase: "[]", visible: "[]", outfit: "{}",
+    } };
   }
 
   private publishedBy(handle: string) {
@@ -101,14 +108,14 @@ export class ProfileStore {
   /** The public body, leaving out every section its owner hides and every cosmetic they may no longer wear. */
   private view(handle: string, profile: ProfileRow) {
     const id = profile.account_id, shown = sections(profile);
-    const xuid = this.market.xbox(id)?.xuid ?? null;
-    const wearable = new Set(this.wardrobe.wearable(xuid));
+    const xuid = (shown.has("character") || shown.has("showcase")) ? this.market.xbox(id)?.xuid ?? null : null;
+    const wearable = shown.has("showcase") ? new Set(this.wardrobe.wearable(xuid)) : null;
     return {
       id, handle, bio: profile.bio, banner: profile.banner, color: profile.color,
       ...(shown.has("member_since") ? { member_since: new Date(this.createdAt(id)).toISOString().slice(0, 10) } : {}),
       ...(shown.has("badges") ? { badges: this.badges(id) } : {}),
       ...(shown.has("character") ? { character: this.wardrobe.admit(xuid, JSON.parse(profile.outfit) as Slots) } : {}),
-      ...(shown.has("showcase") ? { showcase: (JSON.parse(profile.showcase) as string[]).filter(item => wearable.has(item)) } : {}),
+      ...(wearable ? { showcase: (JSON.parse(profile.showcase) as string[]).filter(item => wearable.has(item)) } : {}),
     };
   }
 
@@ -136,7 +143,8 @@ export class ProfileStore {
     const stored = this.row(id), shown = this.published(id), block = this.block(id);
     const xuid = this.market.xbox(id)?.xuid ?? null;
     const profile: ProfileEdit = stored ? { published: !!stored.published, bio: stored.bio, banner: stored.banner, color: stored.color,
-      showcase: JSON.parse(stored.showcase) as string[], visible: [...sections(stored)] } : NEW_PROFILE;
+      showcase: JSON.parse(stored.showcase) as string[], visible: [...sections(stored)] }
+      : shown ? { ...NEW_PROFILE, published: true, visible: [] } : NEW_PROFILE;
     const changeAt = this.market.usernameChangeAt(id, now);
     return ok({ handle: username, handle_allowed: validUsername(username), handle_change_at: changeAt === null ? null : new Date(changeAt).toISOString(),
       saved: !!stored, profile, public: shown ? this.view(shown.handle, shown.profile) : null, hidden_reason: block?.reason ?? null,
@@ -170,6 +178,7 @@ export class ProfileStore {
       ON CONFLICT (account_id) DO UPDATE SET published = excluded.published, bio = excluded.bio, banner = excluded.banner, color = excluded.color,
         showcase = excluded.showcase, visible = excluded.visible`,
       id, Number(edit.published), edit.bio, edit.banner, edit.color, JSON.stringify(edit.showcase), JSON.stringify(edit.visible));
+    this.sql.exec("DELETE FROM profile_deletions WHERE account_id = ?", id);
     if (!edit.visible.includes("character")) this.sql.exec("UPDATE profiles SET outfit = '{}' WHERE account_id = ?", id);
     else if (xuid) this.recordOutfit(xuid);
     return this.mine(caller, now);
@@ -183,11 +192,12 @@ export class ProfileStore {
     return this.market.changeUsername(session.account, input, now) ?? this.mine(caller, now);
   }
 
-  /** Erases the profile and the reports quoting it. The username stays with the account, and a staff block stays in force. */
+  /** Erases the profile and its reports, leaving a private choice and any staff block in force. */
   remove(caller: Caller, now: number): MarketResult {
     const session = this.market.writer(caller, now);
     if ("status" in session) return session;
     for (const table of ["profiles", "profile_reports"]) this.sql.exec(`DELETE FROM ${table} WHERE account_id = ?`, session.account.id);
+    this.sql.exec("INSERT OR IGNORE INTO profile_deletions (account_id) VALUES (?)", session.account.id);
     return this.mine(caller, now);
   }
 

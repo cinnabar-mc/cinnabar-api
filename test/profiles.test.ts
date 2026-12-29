@@ -6,6 +6,8 @@ import schema from "../schema/v1.json";
 import catalog from "../src/catalog.json";
 import { identityUuid } from "../src/identity";
 import { sha256Base64Url } from "../src/marketplace/auth";
+import { MarketplaceStore } from "../src/marketplace/store";
+import { ProfileStore } from "../src/profiles/store";
 import { hub, installFakeIssuer, login, type Client } from "./helpers";
 
 const SITE = "https://site.test";
@@ -37,8 +39,9 @@ interface Mine { handle: string | null; saved: boolean; profile: typeof EDIT; pu
 /** Signs a new account in at the store and drives the real HTTP routes with its cookie and CSRF token. */
 async function account(o: { email?: string; handle?: string; xuid?: string; role?: string } = {}) {
   const token = `session-${++serial}`, csrf = `csrf-${serial}`;
+  const session = await sha256Base64Url(token);
   await hub().marketplace({ op: "signin", identity: { provider: "google", subject: `profile-${serial}`, email: o.email ?? `profile-${serial}@test.invalid`,
-    email_verified: true }, newSession: await sha256Base64Url(token), newCsrf: csrf });
+    email_verified: true }, newSession: session, newCsrf: csrf });
   const headers = { Cookie: `__Host-cinnabar_session=${token}`, Origin: SITE, "X-Cinnabar-CSRF": csrf, "Content-Type": "application/json" };
   const get = (path: string) => exports.default.fetch(`https://api.test/v1${path}`, { headers });
   const post = (path: string, body?: unknown, extra = {}) =>
@@ -48,10 +51,11 @@ async function account(o: { email?: string; handle?: string; xuid?: string; role
   if (o.role) await sql("UPDATE accounts SET role = ? WHERE id = ?", o.role, id);
   if (o.handle) expect((await post("/me/profile/username", { username: o.handle })).status).toBe(200);
   const mine = async () => await (await get("/me/profile")).json() as Mine;
-  return { id, get, post, mine, save: (edit: object = {}) => post("/me/profile", { ...EDIT, ...edit }) };
+  return { id, get, post, mine, caller: { session, csrf },
+    save: (edit: object = {}) => post("/me/profile", { ...EDIT, ...edit }) };
 }
-async function game(xuid: string, visible = true) {
-  const { client } = await login({ xuid, xname: "Secret Gamertag", visible });
+async function game(xuid: string, visible = true, xname = "Secret Gamertag") {
+  const { client } = await login({ xuid, xname, visible });
   sockets.push(client);
   return client;
 }
@@ -59,6 +63,36 @@ async function game(xuid: string, visible = true) {
 const settled = (client: Client) => client.lookup([], 99);
 
 describe("publishing", () => {
+  it("can default to a minimal profile while preserving explicit privacy and deletion", async () => {
+    const xuid = "2535400000071002";
+    const player = await account({ handle: "DefaultPlayer", xuid });
+    await runInDurableObject(hub(), (_, state) => {
+      const storage = state.storage.sql;
+      const market = new MarketplaceStore(storage, new Set());
+      const wardrobe = { admit: vi.fn(() => ({})), wearable: vi.fn(() => []), wearing: vi.fn(() => ({})) };
+      const profiles = new ProfileStore(storage, market, wardrobe, true);
+      const now = Date.now();
+      const before = profiles.read("DefaultPlayer");
+      expect(before).toEqual({ status: 200, body: { id: player.id, handle: "DefaultPlayer", bio: "",
+        banner: expect.any(String), color: expect.any(String) } });
+      expect(profiles.mine(player.caller, now).body).toMatchObject({ saved: false, public: before.body,
+        profile: { published: true, visible: [] } });
+      expect(profiles.listedHandle(xuid)).toBeNull();
+      expect(wardrobe.admit).not.toHaveBeenCalled();
+      expect(wardrobe.wearing).not.toHaveBeenCalled();
+
+      expect(profiles.save(player.caller, { ...EDIT, showcase: [], published: false }, now).status).toBe(200);
+      expect(profiles.read("DefaultPlayer").status).toBe(404);
+      expect(profiles.save(player.caller, { ...EDIT, showcase: [] }, now).status).toBe(200);
+      expect(profiles.listedHandle(xuid)).toBe("DefaultPlayer");
+
+      expect(profiles.remove(player.caller, now).body).toMatchObject({ saved: false, public: null, profile: { published: false } });
+      expect(profiles.read("DefaultPlayer").status).toBe(404);
+      expect(profiles.listedHandle(xuid)).toBeNull();
+      expect(storage.exec("SELECT * FROM profiles WHERE account_id = ?", player.id).toArray()).toEqual([]);
+    });
+  });
+
   it("stays private until published, shows only public facts, and leaves public reads at once", async () => {
     const xuid = "2535400000071001";
     const player = await account({ handle: "Bridger", xuid });
@@ -181,7 +215,9 @@ describe("badges", () => {
     const badges = async () => (await (await publicRead("Badged")).json() as { badges: string[] }).badges;
     expect(await badges()).toEqual([]);
     await sql("UPDATE accounts SET created_at = ? WHERE id = ?", Date.UTC(2027, 0, 1) - 1, player.id);
-    await sql("INSERT INTO contributors (xuid) VALUES (?)", xuid);
+    const staff = await account({ role: "admin" });
+    await game(xuid);
+    expect((await staff.post("/staff/roles", { action: "grant", gamertag: "Secret Gamertag", reason: "Badge test" })).status).toBe(200);
     await sql("UPDATE accounts SET role = 'admin' WHERE id = ?", player.id);
     // An unpublished listing earns nothing.
     await sql("INSERT INTO mod_listings (slug, creator, name, summary, description, source, created_at) VALUES ('badge-mod', ?, '', '', '', '', 0)", player.id);
@@ -191,7 +227,8 @@ describe("badges", () => {
     await sql("INSERT INTO mod_pipeline (version_id, metadata, job_id, publish_mode) VALUES (77001, '{}', 'badge', 'manual')");
     expect(await badges()).toEqual(["developer", "contributor", "verified_creator", "early_adopter"]);
     await sql("UPDATE mod_versions SET pulled = 1 WHERE id = 77001");
-    await sql("DELETE FROM contributors WHERE xuid = ?", xuid);
+    const [membership] = await sql<{ id: number }>("SELECT id FROM contributors WHERE xuid = ?", xuid);
+    expect((await staff.post("/staff/roles", { action: "revoke", id: membership!.id, reason: "Badge test" })).status).toBe(200);
     await sql("UPDATE accounts SET role = 'player' WHERE id = ?", player.id);
     expect(await badges()).toEqual(["early_adopter"]);
   });
@@ -241,9 +278,11 @@ describe("player list lookups", () => {
     await player.save();
     // Published but not playing: the answer must not differ from a stranger's.
     expect(await lookup()).toEqual({ type: "lookup_result", id: 1, cinnabar: [], cinnabar_uuids: [] });
-    const client = await game(xuid);
+    const client = await game(xuid, true, "Findable Signed");
+    const staff = await account({ role: "admin" });
+    expect((await staff.post("/staff/roles", { action: "grant", gamertag: "Findable Signed", reason: "Lookup test" })).status).toBe(200);
     await game(quiet);
-    const found = { type: "lookup_result", id: 1, cinnabar: [xuid, quiet], cinnabar_uuids: [uuid] };
+    const found = { type: "lookup_result", id: 1, cinnabar: [xuid, quiet], cinnabar_uuids: [uuid], contributors: [xuid, uuid] };
     expect(await lookup()).toEqual({ ...found, profiles: [{ id: xuid, handle: "Findable" }, { id: uuid, handle: "Findable" }] });
     await player.save({ visible: ["badges"] });
     expect(await lookup()).toEqual(found);
@@ -252,7 +291,7 @@ describe("player list lookups", () => {
     await player.save();
     client.send({ type: "visibility", visible: false });
     await settled(client);
-    expect(await lookup()).toEqual({ ...found, cinnabar: [quiet], cinnabar_uuids: [] });
+    expect(await lookup()).toEqual({ type: "lookup_result", id: 1, cinnabar: [quiet], cinnabar_uuids: [] });
   });
 });
 

@@ -1,7 +1,13 @@
 # Public player profiles
 
-Profiles are opt-in. A row exists only after its owner saves one, and it is public only while the owner has published
-it, staff haven't hidden it, the account isn't suspended and its username is allowed.
+A saved profile follows its owner's visibility choice. When `PUBLIC_PROFILES_BY_DEFAULT` is enabled, an eligible
+account with an allowed username and no saved choice has a minimal public page. It shows the handle, account ID,
+and default styling. The player can turn visibility off in Privacy Settings. The default page does not expose
+outfits, badges, account dates or links from in-game player lists. Staff hides and account suspensions take precedence.
+
+Enable the default only after the signed-in Privacy Settings control is live and verified. Turning the default
+off hides implicit pages and respects all saved choices. Deleting a profile erases its content and keeps it hidden
+until the player publishes again.
 
 ## Identity
 

@@ -138,7 +138,7 @@ export class Hub extends DurableObject<Env> {
         return this.cosmeticCatalog.items.filter(item => item.free || owned.has(item.id)).map(item => item.id);
       },
       wearing: xuid => this.visibleOutfit(xuid),
-    });
+    }, env.PUBLIC_PROFILES_BY_DEFAULT);
     this.marketSnapshots = new MarketplaceSnapshots(this.market, ctx.storage.sql, env.API_CACHE, env.MARKETPLACE_SIGNING_KEY);
     this.editorial = new Editorial(ctx.storage, env.API_CACHE, this.market, revision => {
       for (const sockets of this.byXuid.values()) {

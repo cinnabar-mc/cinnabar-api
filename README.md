@@ -277,8 +277,8 @@ Then set the `MARKETPLACE_ORIGIN`, `GOOGLE_CLIENT_ID` and `OWNER_EMAILS` variabl
 
 ## Public profiles
 
-A profile is opt-in and belongs to a Cinnabar account. The account ID is its stable public ID and the username is its
-handle. [docs/profiles.md](docs/profiles.md) describes the routes, visibility rules, badges and moderation.
+A profile belongs to a Cinnabar account. The account ID is its stable public ID and the username is its handle.
+[docs/profiles.md](docs/profiles.md) describes visibility choices, the rollout default, badges and moderation.
 
 ## Privacy
 
