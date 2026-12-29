@@ -22,6 +22,8 @@ messages against it.
 | `GET /v1/mod/assets/:sha256` | Anonymous WASM download, available only after metadata publication and withdrawn on a marketplace pull. Responses are not cached. Never exposes the private source repository or an upload credential. |
 | `GET /v1/mod/download` | Anonymous first-install download of the newest published mod compatible with the selected host channel for the configured package and host repository. Optional `channel=stable\|beta\|nightly`, default `beta`; invalid values return 400. No hash or installed version required. Streams the verified WASM with its download filename; returns 404 if unavailable. Responses are not cached. Older hosts should use the compatibility-aware update route. |
 | `GET /v1/mod/update` | Requires full `host_revision` and comma-separated supported `api_revisions`, installed `current_version` and full `current_revision`; the official package and host repository are fixed server-side. Returns 200 with the newest newer compatible stable release or 204 with no body. Invalid or missing identities return 400. Responses are not cached. |
+| `GET /v1/setups/:id` | Public published setup with its creator's gamertag. Allows cross-origin reads. See [creator setups](#creator-setups). |
+| `GET /v1/setups?owner=<owner>` | Public summaries of one publisher's setups, newest first. Allows cross-origin reads. |
 | `GET /v1/connect` | WebSocket. The client authenticates with a Minecraft multiplayer token plus an ES384 proof of its key, then can toggle visibility, look up which XUIDs or UUIDs recently used Cinnabar, and receives release pushes. |
 
 Public GET responses use the Cloudflare Cache API with lifetimes declared beside each route:
@@ -37,6 +39,7 @@ Public GET responses use the Cloudflare Cache API with lifetimes declared beside
 | `/v1/cosmetics/assets/:hash` | One year, immutable; static files when mirrored |
 | `/v1/mods`, `/v1/mods/:slug` | 30 seconds; 10 seconds for a missing listing. Official detail pages and catalogue responses after official publication use `no-store`. |
 | `/v1/mods/revocations` | 60 seconds |
+| `/v1/setups`, `/v1/setups/:id` | 30 seconds; 10 seconds for a missing setup |
 
 The cache is local to each Cloudflare location. Public routes ignore unrelated query parameters and
 reuse the same anonymous response when an Authorization header is present. Private routes, writes
@@ -217,8 +220,24 @@ Then set the `MARKETPLACE_ORIGIN`, `GOOGLE_CLIENT_ID` and `OWNER_EMAILS` variabl
   are separate from merging the API code.
   See [deployment and recovery](docs/marketplace.md#deployment-and-recovery).
 
+## Creator setups
+
+A player publishes a named setup from the game, and anyone with its id can read it. The document holds
+only what the player chose to share: worn cosmetics, active resource packs, enabled mods, and HUD, video and
+control options. `SetupDocument` in the schema defines every field and bound.
+
+- Writes travel over the authenticated game connection: `setup_save` (with `setup_id` to replace),
+  `setup_delete` and `setup_list` each get one `setup_result` with the request's `id`. The API takes the
+  publisher only from the connection's signed Xbox identity.
+- Fields the schema does not declare are dropped before storage. Documents are at most 12 KiB. Cosmetics must be ones
+  the publisher may wear, and items missing from the catalog are dropped.
+- An account keeps at most 20 setups and makes at most 20 saves per 10 minutes.
+- Packs, mods and cosmetics are names and ids. The API stores no pack or mod files for them, and a setup grants nothing.
+
 ## Privacy
 
+- A published setup is public until its creator deletes it, together with the creator's gamertag. Responses identify
+  the publisher only by a random `owner` id; the XUID it belongs to stays in the Hub. Cached copies expire within 30 seconds.
 - Unique-user tracking retains one salted account digest per successfully authenticated and admitted
   account, indefinitely, separately from online presence. It stores no display names, raw XUIDs,
   activity timestamps or IP addresses. Visibility controls presence; it does not opt out of this

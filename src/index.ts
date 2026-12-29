@@ -9,6 +9,7 @@ import { uploadModAsset, downloadModAsset } from "./mod-assets";
 import { isChannel, isModHostRevisionsRequest, isReleaseHookRequest } from "./protocol";
 import { hubFor } from "./routing";
 import { marketplaceRoutes } from "./marketplace/routes";
+import { setupRoutes } from "./setups";
 import { DEFAULT_HISTORY_RANGE, HISTORY_RANGES, loadHistory, snapshotHistory, type HistoryRange } from "./history-snapshot";
 
 export { Hub } from "./hub";
@@ -189,6 +190,8 @@ async function publishOfficial(body: ModRelease, env: Env): Promise<204 | 403 | 
   body.download_url = `${env.MOD_DOWNLOAD_BASE_URL}/v1/mod/assets/${body.manifest.artifact.sha256}`;
   return await hubFor(env).publishOfficialModRelease(body) ? 204 : 409;
 }
+
+app.route("/v1/setups", setupRoutes);
 
 app.route("/v1", marketplaceRoutes);
 
