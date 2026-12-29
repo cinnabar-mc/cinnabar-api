@@ -10,6 +10,9 @@ messages against it.
 | Route | Purpose |
 | --- | --- |
 | `GET /v1/downloads/count` | Public `{"downloads":0}` total of installer and update-package downloads from GitHub client releases. Allows cross-origin reads. |
+| `GET /v1/servers` | Reviewed destinations, up to three active placements, Popular IDs and a revision. |
+| `GET /v1/servers/assets/:sha256` | Server icon or banner by lowercase SHA-256. |
+| `GET /v1/news` | Launcher news as `{items}`, newest first, at most 20 stories. |
 | `GET /v1/health` | `{"ok":true,"api":"v1"}` |
 | `GET /v1/presence/count` | Public `{"online":0}` count of unique connected, authenticated accounts with visibility on. Allows cross-origin reads and caching for 30 seconds. No identifiers or retained offline presence. |
 | `GET /v1/users/count` | Public `{"unique":0}` total of verified accounts since tracking was deployed. Deduplicates reconnects and devices, includes visibility-off accounts, and persists after disconnects and restarts. Allows cross-origin reads and caching for 60 seconds; no historical backfill. |
@@ -28,6 +31,8 @@ Public GET responses use the Cloudflare Cache API with lifetimes declared beside
 
 | Route | Cache lifetime |
 | --- | --- |
+| `/v1/servers`, `/v1/news` | 60 seconds with ETag revalidation |
+| `/v1/servers/assets/:sha256` | One year, immutable |
 | `/v1/health` | 60 seconds |
 | `/v1/downloads/count` | 300 seconds |
 | `/v1/presence/count` | 30 seconds |
@@ -77,6 +82,41 @@ so reconnecting clients supply their signed identity again.
   Release messages are hints; clients still verify the signed update manifest.
 - Issuer keys: cached for an hour, with at most one refresh attempt per 60 s, including unknown `kid`s
   and failures. Sessions remain authenticated after the original token expires.
+
+## Server directory and launcher news
+
+Public reads use the edge cache and `API_CACHE` R2, without calling the Hub.
+Both feeds start empty. Staff edits commit to Hub SQLite with a `staff_audit` entry
+and publish immediately. A 503 reporting a saved edit means the minute job will retry.
+It also publishes schedule changes. No Worker deployment is needed.
+
+The following routes use the marketplace website session, origin and CSRF checks.
+GET lists the records. POST replaces the record with the supplied ID.
+
+| Staff route | Permission and body |
+| --- | --- |
+| `/v1/staff/news` | Admin. Send a `NewsItem` with `id`, `title`, `summary`, HTTPS `url`, UTC `publishedAt` to the second, optional HTTPS `imageUrl` and `tag`. |
+| `/v1/staff/servers` | Admin. Send a `ServerEntry` plus boolean `enabled`. Disable a listing to withdraw it. `created_at` and `updated_at` are read-only. |
+| `/v1/staff/placements` | Owner. Send a `PlacementEdit` with `server_id`, `relationship` (paid, partner or pick), `position`, `starts_at`, `ends_at` and `enabled`. One slot per server. |
+| `/v1/staff/popular` | Owner. GET includes a private preview and `shadow_until`. POST takes `{popular_public_enabled: boolean}`. |
+
+POST to `/v1/staff/news/:id/delete` or `/v1/staff/placements/:server_id/delete` to
+remove a record. Admins upload raw PNG, JPEG or WebP bytes (up to 1 MiB) to
+`POST /v1/staff/servers/assets`. Use the returned `sha256` for `icon` or `banner`.
+Uploaded art is public by digest. Never upload confidential material.
+
+Times other than `publishedAt` are Unix milliseconds. Placements include their start,
+exclude their end and sort by ascending position then server ID. Only active
+relationships reach the public snapshot. Clients receive `{type:"servers_changed",revision}`
+after publication. If a cached response has an older revision, retry after 60 seconds.
+Allow about two minutes for the schedule job and edge caches.
+
+Popular stays private for at least 14 days and until an owner opts in. The last
+seven complete UTC days count, including zero days. A server needs ten distinct
+accounts on at least four days. Each day's contribution is capped at three times
+the seven-day median and weighted by 0.8 for each day back from yesterday.
+With fewer than five qualifying enabled servers, `popular` is empty. Otherwise
+it contains up to eight IDs in score order. Counts and scores stay private.
 
 ## Mod marketplace
 
@@ -283,7 +323,16 @@ keep its matching credential in a release environment restricted to release refs
   admission-hash salt. Pending handshake attachments contain a salted hash of their IPv4 address
   or IPv6 /64, removed on authentication or close. In-memory counters rebuild from these hashes
   on wake. Raw IP addresses are used only to compute the hash during admission.
-- Server addresses are not sent, but submitted roster XUIDs can reveal who shares a server.
+- Clients match destinations locally and may send `{type:"server_play",server:"directory-id",placed:false}`
+  after authentication. Send `server:null` when leaving or playing elsewhere. Only a reviewed
+  ID and dwell timing live on the open socket. Hiding, leaving or disconnecting clears the
+  signal. Hidden, stale and placement-driven sessions (`placed:true`) earn no credit.
+- After ten continuous minutes on a visible socket within the UTC day, the Hub counts
+  at most one credit per account and server, across up to three servers per day.
+  It stores the directory ID with a daily salted account digest for deduplication.
+  Day rollover deletes the salt and digests. Only daily server totals survive for
+  35 completed days. No raw player addresses or account IDs enter this ledger.
+- Clients never report server addresses, but submitted roster XUIDs can reveal who shares a server.
   Player data is not logged. Analytics Engine receives only fixed event labels and counts for
   admission refusals, authentication failures, overload closes, lookups, history storage work,
   publication failures and cache failures, with no identifiers

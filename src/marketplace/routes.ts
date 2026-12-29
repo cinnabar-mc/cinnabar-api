@@ -39,7 +39,7 @@ function siteOrigin(env: Env): string | null {
 }
 
 /** The caller's session hash and CSRF header, read from the request. */
-async function caller(c: Ctx): Promise<Caller> {
+export async function caller(c: Ctx): Promise<Caller> {
   const token = getCookie(c, SESSION_COOKIE, "host");
   return { session: token ? await sha256Base64Url(token) : undefined, csrf: c.req.header(CSRF_HEADER) };
 }
@@ -49,7 +49,8 @@ async function call(c: Ctx, request: MarketCall): Promise<MarketResult> {
   return (!request.session && anonymousResult(request.op)) || hubFor(c.env).marketplace(request);
 }
 
-function reply(c: Ctx, result: MarketResult, cache = "no-store"): Response {
+/** Keeps staff and account responses out of shared caches. */
+export function reply(c: Ctx, result: MarketResult, cache = "no-store"): Response {
   c.header("Cache-Control", cache);
   return result.status === 204 ? c.body(null, 204) : c.json(result.body as object, result.status as 200);
 }
@@ -78,7 +79,7 @@ async function stream(c: Ctx, key: string, headers: Record<string, string>): Pro
 }
 
 /** Parses a small JSON body, or returns null when it's oversized or not JSON. */
-async function readJson(c: Ctx): Promise<unknown | null> {
+export async function readJson(c: Ctx): Promise<unknown | null> {
   try {
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(await readLimited(c.req.raw, MAX_JSON_BYTES));
     if (!text) return {};

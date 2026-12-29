@@ -11,6 +11,9 @@ import { MarketplaceStore, handle, type MarketCall, type MarketResult, type Role
 import { findPlayer, gamertagOf, sameGamertag, type XboxPlayer } from "./xbox-profiles";
 import { signText } from "./marketplace/signing";
 import { reusableRevocations, type SignedRevocations } from "./marketplace/revocations";
+import { Editorial, type EditorialCall } from "./editorial";
+import { DAY_MS } from "./history-snapshot";
+import type { Dwell } from "./servers/popular";
 import { PresenceHistory } from "./presence-history";
 import { LoginRewards, type LoginReward } from "./login-rewards";
 import { count } from "./metrics";
@@ -62,6 +65,7 @@ type Session =
     }
   | { stage: "ready"; xuid: string; displayName: string; uuid: string; channel: Channel; visible: boolean; lastSeen?: number;
       linkAttempts?: number;
+      play?: Dwell;
       loadout?: LoadoutState;
       watching?: string[]; emote?: { id: string; elapsed: number; updated: number }; lookupBudget?: LookupBudget };
 
@@ -112,6 +116,7 @@ export class Hub extends DurableObject<Env> {
   private readonly lookupBudgets = new Map<string, LookupBudget>();
   private cosmeticCatalog: Catalog = catalog;
   private readonly market: MarketplaceStore;
+  private readonly editorial: Editorial;
   /** The last signed revocation list, see `reusableRevocations`. */
   private revocationMemo: SignedRevocations | null = null;
   private readonly entitlements = new Map<string, { catalog: Catalog; items: Set<string> }>();
@@ -122,6 +127,11 @@ export class Hub extends DurableObject<Env> {
     this.history = new PresenceHistory(ctx.storage.sql, env.API_CACHE, env.METRICS);
     this.market = ctx.storage.transactionSync(() => new MarketplaceStore(ctx.storage.sql,
       new Set((env.OWNER_EMAILS ?? "").split(",").map(email => email.trim().toLowerCase()).filter(Boolean))));
+    this.editorial = new Editorial(ctx.storage, env.API_CACHE, this.market, revision => {
+      for (const sockets of this.byXuid.values()) {
+        for (const ws of sockets) send(ws, { type: "servers_changed", revision });
+      }
+    });
     this.mods = new ModReleases(ctx.storage.sql);
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS lookup_budgets (
       xuid TEXT PRIMARY KEY, tokens REAL NOT NULL, updated_at INTEGER NOT NULL
@@ -185,6 +195,45 @@ export class Hub extends DurableObject<Env> {
     const now = Date.now();
     this.history.record(now, this.onlineCount());
     await this.history.publish(now);
+  }
+
+  /** Applies website edits through the same account and session store as the marketplace. */
+  editorialRequest(call: EditorialCall): Promise<MarketResult> {
+    return this.editorial.handle(call);
+  }
+
+  /** Samples live sockets and publishes scheduled changes independently of anonymous requests. */
+  async maintainEditorial(): Promise<void> {
+    const now = Date.now();
+    this.editorial.directory.popular.rollover(now);
+    const work = [this.editorial.publish("servers"), this.editorial.publish("news")];
+    for (const [ws, state] of this.sessions) {
+      if (state.stage !== "ready" || !state.play || ws.readyState !== WebSocket.OPEN) continue;
+      if (this.idleDeadline(ws, state) <= now || !state.visible) {
+        this.save(ws, { ...state, play: undefined });
+        continue;
+      }
+      const pending = this.creditPlay(ws, state, now);
+      if (pending) work.push(pending);
+    }
+    const results = await Promise.allSettled(work);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+  }
+
+  /** Stops sampling a credited socket until tomorrow, even across hibernation. */
+  private creditPlay(ws: WebSocket, state: Ready, now: number): Promise<void> | undefined {
+    const { popular } = this.editorial.directory, play = state.play;
+    if (!play || !popular.due(play, now)) return;
+    if (!this.editorial.directory.enabled(play.id)) {
+      this.save(ws, { ...state, play: undefined });
+      return;
+    }
+    return popular.credit(state.xuid, play.id, now).then(() => {
+      const current = this.sessions.get(ws);
+      if (ws.readyState === WebSocket.OPEN && current?.stage === "ready" && current.play === play) {
+        this.save(ws, { ...current, play: { ...play, creditedDay: Math.floor(now / DAY_MS) } });
+      }
+    });
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -404,6 +453,9 @@ export class Hub extends DurableObject<Env> {
       this.count("overload_closed");
       return this.close(ws, Close.policyViolation, "message budget exceeded");
     }
+    if (attachment.stage === "ready" && attachment.play && this.idleDeadline(ws, attachment) <= now) {
+      attachment = { ...attachment, play: undefined };
+    }
     attachment = attachment.stage === "ready" ? { ...attachment, traffic, lastSeen: now } : { ...attachment, traffic };
     this.save(ws, attachment);
     const decoded = decodeClientMessage(message);
@@ -428,6 +480,16 @@ export class Hub extends DurableObject<Env> {
         if (msg.type === "mod_library_remove") {
           if (this.market.removeXboxLibrary(attachment.xuid, msg.slug, msg.sha256, msg.sent_at)) this.notifyModLibrary(attachment.xuid);
           else send(ws, { type: "mod_library", mods: this.market.libraryForXbox(attachment.xuid) });
+          return;
+        }
+        if (msg.type === "server_play") {
+          const id = attachment.visible && !msg.placed && msg.server && this.editorial.directory.enabled(msg.server) ? msg.server : null;
+          if ((attachment.play?.id ?? null) === id) return;
+          if (!msg.placed && attachment.visible && ws.readyState === WebSocket.OPEN) {
+            const credit = this.creditPlay(ws, attachment, now);
+            if (credit) this.ctx.waitUntil(credit);
+          }
+          this.save(ws, { ...attachment, play: id ? { id, since: now } : undefined });
           return;
         }
         if (msg.type === "visibility") return this.onVisibility(ws, attachment, msg.visible);
@@ -536,7 +598,7 @@ export class Hub extends DurableObject<Env> {
       this.linger.delete(state.uuid);
     }
     if (state.visible !== visible) {
-      const next = { ...state, visible, emote: visible ? state.emote : undefined };
+      const next = { ...state, visible, play: undefined, emote: visible ? state.emote : undefined };
       this.save(ws, next);
       if (!visible && state.emote) this.broadcastEmote(next, Date.now());
       if (state.loadout) this.broadcastLoadout(next);

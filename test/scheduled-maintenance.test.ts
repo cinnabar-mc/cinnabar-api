@@ -2,9 +2,10 @@ import { createScheduledController, env } from "cloudflare:test";
 import { beforeEach, expect, it, vi } from "vitest";
 import worker from "../src/index";
 
-const maintenance = vi.hoisted(() => ({ recordOnlineCount: vi.fn(), recoverModPublications: vi.fn() }));
+const maintenance = vi.hoisted(() => ({ maintainEditorial: vi.fn(), recordOnlineCount: vi.fn(), recoverModPublications: vi.fn() }));
 vi.mock("../src/routing", () => ({ hubFor: () => maintenance }));
 beforeEach(() => {
+  maintenance.maintainEditorial.mockReset().mockResolvedValue(undefined);
   maintenance.recordOnlineCount.mockReset().mockResolvedValue(undefined);
   maintenance.recoverModPublications.mockReset().mockResolvedValue(undefined);
 });
@@ -14,6 +15,7 @@ it("still recovers marketplace publications when the history cache fails", async
   maintenance.recordOnlineCount.mockRejectedValue(failure);
   await expect(worker.scheduled(createScheduledController(), env)).rejects.toBe(failure);
   expect(maintenance.recoverModPublications).toHaveBeenCalledOnce();
+  expect(maintenance.maintainEditorial).toHaveBeenCalledOnce();
 });
 
 it("still publishes presence history when marketplace recovery fails", async () => {
