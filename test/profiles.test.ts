@@ -180,6 +180,37 @@ describe("handles", () => {
     expect((await player.post("/me/username", { username })).status).toBe(400);
   });
 
+  it("rejects a null first username and lets the player claim a handle and publish", async () => {
+    const player = await account();
+    expect((await player.post("/me/profile/username", { username: null })).status).toBe(400);
+    expect((await player.mine()).handle).toBeNull();
+    expect((await player.post("/me/profile/username", { username: "FirstHandle" })).status).toBe(200);
+    expect((await player.save()).status).toBe(200);
+    expect((await publicRead("FirstHandle")).status).toBe(200);
+  });
+
+  it("refreshes public marketplace attribution before returning a successful rename", async () => {
+    const player = await account({ handle: "OldCreator" });
+    await sql("INSERT INTO mod_listings (slug, creator, name, summary, description, source, created_at) VALUES ('rename-mod', ?, '', '', '', '', 0)", player.id);
+    await sql(`INSERT INTO mod_versions (id, slug, version, sha256, bytes, grants, reach, status, submitted_at, decided_at, signature, statement)
+      VALUES (77002, 'rename-mod', '1.0.0', ?, 1, '{}', 0, 'approved', 0, 0, 's', '{}')`, "c".repeat(64));
+    await sql("INSERT INTO mod_pipeline (version_id, metadata, job_id, publish_mode) VALUES (77002, '{}', 'rename', 'manual')");
+    await sql("INSERT INTO mod_approvals (version_id, account_id, admin, at) VALUES (77002, ?, 1, 0)", player.id);
+    await hub().recoverModPublications();
+    const attribution = async (handle: string) => {
+      const detail = await exports.default.fetch("https://api.test/v1/mods/rename-mod");
+      const catalogue = await exports.default.fetch("https://api.test/v1/mods");
+      expect(detail.status).toBe(200);
+      expect(catalogue.status).toBe(200);
+      const summary = { slug: "rename-mod", creator: player.id, creator_name: handle, reviewed_by: handle };
+      expect(await detail.json()).toMatchObject({ ...summary, history: [{ reviewers: [handle] }] });
+      expect(await catalogue.json()).toContainEqual(expect.objectContaining(summary));
+    };
+    await attribution("OldCreator");
+    expect((await player.post("/me/profile/username", { username: "NewCreator" })).status).toBe(200);
+    await attribution("NewCreator");
+  });
+
   it("renames once a month and holds the old name for everyone", async () => {
     const player = await account({ handle: "OldName" }), other = await account();
     await player.save();
@@ -255,6 +286,36 @@ describe("outfits", () => {
     expect(await sql("SELECT outfit FROM profiles WHERE account_id = ?", player.id)).toEqual([{ outfit: "{}" }]);
   });
 
+  it("keeps a hidden socket's outfit off the profile even with visible sibling sockets", async () => {
+    const xuid = "2535400000071203";
+    const player = await account({ handle: "SplitWardrobe", xuid });
+    const character = async () => (await (await publicRead("SplitWardrobe")).json() as { character?: object }).character;
+    const visible = await game(xuid), hidden = await game(xuid, false);
+    visible.send({ type: "loadout", revision: 1, slots: { head: bunny.id } });
+    await settled(visible);
+    expect((await player.save()).status).toBe(200);
+    expect(await character()).toEqual({ head: bunny.id });
+
+    hidden.send({ type: "loadout", revision: 2, slots: { back: wings.id } });
+    await settled(hidden);
+    expect(await character()).toEqual({ head: bunny.id });
+    visible.close();
+    await visible.closed;
+    const joined = await game(xuid);
+    expect((await player.save()).status).toBe(200);
+    expect(await character()).toEqual({ head: bunny.id });
+
+    // The originating socket can share its outfit by making itself visible.
+    hidden.send({ type: "visibility", visible: true });
+    await settled(hidden);
+    expect(await character()).toEqual({ back: wings.id });
+    hidden.send({ type: "visibility", visible: false });
+    hidden.send({ type: "loadout", revision: 3, slots: {} });
+    await settled(hidden);
+    for (const client of [hidden, joined]) { client.close(); await client.closed; }
+    expect(await character()).toEqual({ back: wings.id });
+  });
+
   it("drops showcased and worn items the player no longer owns", async () => {
     const xuid = "2535400000071202", item = "cinnabar:gone";
     const player = await account({ handle: "Lapsed", xuid });
@@ -292,6 +353,28 @@ describe("player list lookups", () => {
     client.send({ type: "visibility", visible: false });
     await settled(client);
     expect(await lookup()).toEqual({ type: "lookup_result", id: 1, cinnabar: [quiet], cinnabar_uuids: [] });
+  });
+
+  it("keeps contributor marks and profile links together for retained presence until profile deletion", async () => {
+    const xuid = "2535400000071304";
+    const player = await account({ handle: "Departed", xuid });
+    const client = await game(xuid, true, "Departed Signed");
+    const watcher = await game("2535400000071305");
+    const staff = await account({ role: "admin" });
+    expect((await staff.post("/staff/roles", { action: "grant", gamertag: "Departed Signed", reason: "Retained lookup test" })).status).toBe(200);
+    expect((await player.save()).status).toBe(200);
+    const uuid = await identityUuid(xuid);
+    const lookup = async () => {
+      watcher.send({ type: "lookup", id: 1, xuids: [xuid], uuids: [uuid] });
+      return watcher.next();
+    };
+    client.close();
+    await client.closed;
+    const found = { type: "lookup_result", id: 1, cinnabar: [xuid], cinnabar_uuids: [uuid], contributors: [xuid, uuid] };
+    expect(await lookup()).toEqual({ ...found, profiles: [{ id: xuid, handle: "Departed" }, { id: uuid, handle: "Departed" }] });
+    expect((await player.post("/me/profile/delete")).status).toBe(200);
+    expect(await lookup()).toEqual(found);
+    expect((await publicRead("Departed")).status).toBe(404);
   });
 });
 

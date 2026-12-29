@@ -511,7 +511,7 @@ export class MarketplaceStore {
 
   /** Replaces a handle at most once per `USERNAME_CHANGE_MS`, holding the old one that long; null on success. */
   changeUsername(account: Account, input: unknown, now: number): MarketResult | null {
-    if (fieldsOf(input).username === account.username) return null;
+    if (account.username !== null && fieldsOf(input).username === account.username) return null;
     const changed = this.usernameChangeAt(account.id, now);
     if (changed !== null) return fail(409, `You can change your username again on ${new Date(changed).toISOString().slice(0, 10)}.`);
     const refused = this.claimUsername(account, input, now);
