@@ -209,7 +209,7 @@ marketplaceRoutes.post("/me/xbox/unlink", c => forward(c, { op: "unlink" }));
 marketplaceRoutes.get("/me/mods", (c) => forward(c, { op: "mine" }));
 
 /** An R2 metadata check retires stale edge entries globally, including writes still in flight at withdrawal. */
-async function snapshot(c: Ctx, key: string, head: R2Object) {
+export async function snapshot(c: Ctx, key: string, head: R2Object) {
   const url = new URL(`/__snapshots/${key}`, c.req.url);
   url.searchParams.set("version", head.version);
   let edge: Cache | undefined;

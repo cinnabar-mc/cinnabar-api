@@ -620,14 +620,20 @@
       "type": "string",
       "maxLength": 48,
       "pattern": "^([a-z0-9_.-]+:)?[a-z0-9_.-]+$",
-      "description": "Known slots are head, back, face, body, pet and aura. Receivers ignore unknown slots.",
+      "description": "Receivers ignore unknown slots. Cloth capes can use their own equipment slot.",
+      "x-cloth-cape": {
+        "tag": "cloth_cape",
+        "legacy_slot": "back",
+        "equipment_slot": "cape"
+      },
       "x-known-slots": [
         "head",
         "back",
         "face",
         "body",
         "pet",
-        "aura"
+        "aura",
+        "cape"
       ]
     },
     "CosmeticItemId": {

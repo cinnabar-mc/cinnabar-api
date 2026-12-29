@@ -1,6 +1,8 @@
 import { catalogResponse, assetResponse, revalidateCatalog } from "./cosmetics";
 import { authorizePublisher, entitlementCommand, loginRewardCommand } from "./cosmetics-admin";
 import { Hono } from "hono";
+import { bearerMatches } from "./bearer";
+import { benchmarkRoutes } from "./benchmarks/routes";
 import { publicCache } from "./public-cache";
 import { downloadCount, DownloadSourceError } from "./download-count";
 import { count } from "./metrics";
@@ -197,6 +199,7 @@ async function publishOfficial(body: ModRelease, env: Env): Promise<204 | 403 | 
 app.route("/v1", profileRoutes);
 app.route("/v1", marketplaceRoutes);
 app.route("/v1", editorialRoutes);
+app.route("/v1", benchmarkRoutes);
 
 app.get("/v1/connect", (c) => {
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket") return c.body(null, 426, { Upgrade: "websocket" });
@@ -238,22 +241,6 @@ async function readBounded(stream: ReadableStream<Uint8Array> | null, max: numbe
     offset += chunk.byteLength;
   }
   return new TextDecoder().decode(bytes);
-}
-
-/** Compares the bearer token with the secret in constant time via fixed-length digests; false when the secret is unset. */
-async function bearerMatches(header: string | undefined, secret: string | undefined): Promise<boolean> {
-  if (!secret) return false;
-  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : "";
-  const encoder = new TextEncoder();
-  const [a, b] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(presented)),
-    crypto.subtle.digest("SHA-256", encoder.encode(secret)),
-  ]);
-  const x = new Uint8Array(a);
-  const y = new Uint8Array(b);
-  let diff = 0;
-  for (let i = 0; i < x.length; i++) diff |= x[i]! ^ y[i]!;
-  return diff === 0;
 }
 
 /** Keep the last signed withdrawals current during Hub outages and still report the failed maintenance. */
