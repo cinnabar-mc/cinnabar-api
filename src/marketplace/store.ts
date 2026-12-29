@@ -24,6 +24,8 @@ const MAX_REPORTS_PER_DAY = 10;
 const MAX_LIBRARY = 100;
 const REPORT_REASONS = ["broken", "advantage", "malicious", "stolen", "other"];
 export const MALFORMED_TEXT = "Use valid Unicode text.";
+/** What a hidden player reads when staff wrote nothing for them. */
+export const HIDDEN_BY_STAFF = "Contact staff if you think this is a mistake.";
 const SIGN_IN_FIRST = "Sign in to Cinnabar first.";
 const NO_SUCH_IMAGE = "No such image.";
 const DASHBOARD_ONLY = "Admins and owners only.";
@@ -352,11 +354,10 @@ export class MarketplaceStore {
     /** Whether `column` still has to be added to `table`, which may not exist yet. */
     const lacks = (table: string, column: string) =>
       !sql.exec("SELECT 1 FROM pragma_table_info(?) WHERE name = ?", table, column).toArray().length;
-    // The snapshot queue alone publishes renames. The previous release reads mod_attribution_pending on every
-    // publication, so the emptied table stays for a rollback.
+    const erased = "handle = '', bio = '', details = '', erase = 0";
+    // The snapshot queue alone publishes renames now. The emptied attribution table and its triggers stay, idle, because
+    // the previous release needs them after a rollback.
     migrate(18,
-      "DROP TRIGGER IF EXISTS mod_attribution_detail",
-      "DROP TRIGGER IF EXISTS mod_attribution_catalogue",
       "DELETE FROM mod_attribution_pending",
       "CREATE INDEX IF NOT EXISTS username_holds_until ON username_holds (until)",
       `CREATE TABLE IF NOT EXISTS profiles (account_id TEXT PRIMARY KEY, published INTEGER NOT NULL, bio TEXT NOT NULL,
@@ -374,10 +375,16 @@ export class MarketplaceStore {
       "CREATE TABLE IF NOT EXISTS profile_edits (account_id TEXT NOT NULL, at INTEGER NOT NULL)",
       "CREATE INDEX IF NOT EXISTS profile_edits_account ON profile_edits (account_id, at)",
       "CREATE INDEX IF NOT EXISTS profile_edits_at ON profile_edits (at)",
-      // `reason` is the staff note; only `player_reason` is ever shown to the hidden player.
-      ...(lacks("profile_blocks", "player_reason") ? ["ALTER TABLE profile_blocks ADD COLUMN player_reason TEXT NOT NULL DEFAULT ''"] : []),
-      // Set when the owner deletes their profile, so the evidence goes once staff have resolved the report.
-      ...(lacks("profile_reports", "erase") ? ["ALTER TABLE profile_reports ADD COLUMN erase INTEGER NOT NULL DEFAULT 0"] : []));
+      // Every release shows the hidden player `reason`, so the staff note moves out of it. A row without a `staff_note` was
+      // written by the previous release and still holds the note in `reason`.
+      ...(lacks("profile_blocks", "staff_note") ? ["ALTER TABLE profile_blocks ADD COLUMN staff_note TEXT",
+        `UPDATE profile_blocks SET staff_note = reason, reason = '${HIDDEN_BY_STAFF}'`] : []),
+      ...(lacks("profile_reports", "erase") ? ["ALTER TABLE profile_reports ADD COLUMN erase INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE profile_reports ADD COLUMN resolved_at INTEGER NOT NULL DEFAULT 0"] : []),
+      // `erase` marks a report whose subject deleted their profile. A trigger, so either release erases it on resolution.
+      `CREATE TRIGGER IF NOT EXISTS profile_reports_erase AFTER UPDATE ON profile_reports WHEN NEW.status != 'open' AND NEW.erase = 1 BEGIN
+        UPDATE profile_reports SET ${erased} WHERE id = NEW.id; END`,
+      `UPDATE profile_reports SET ${erased} WHERE status != 'open' AND erase = 1`);
   }
 
   /** The version already committed from exactly this official release, or null. */
@@ -651,7 +658,7 @@ export class MarketplaceStore {
     if ("status" in session) return session;
     const previous = this.xbox(session.account.id);
     this.sql.exec("DELETE FROM xbox_links WHERE account_id = ?", session.account.id);
-    this.identityChanges++;
+    if (previous) this.identityChanges++;
     this.sql.exec("DELETE FROM account_link_codes WHERE account_id = ?", session.account.id);
     return { status: 204, body: null, cosmetics: previous?.xuid, notify: previous ? [previous.xuid] : [] };
   }
@@ -851,6 +858,12 @@ export class MarketplaceStore {
   hasPublicMod(accountId: string): boolean {
     return this.sql.exec(`SELECT 1 FROM mod_listings l JOIN accounts a ON a.id = l.creator JOIN mod_versions v ON v.slug = l.slug
       WHERE l.creator = ? AND l.hidden = 0 AND a.suspended = 0 AND ${PUBLISHED} LIMIT 1`, accountId).toArray().length > 0;
+  }
+
+  /** Whether marketplace pages may name this account, as a creator or a reviewer. */
+  credited(accountId: string): boolean {
+    return this.sql.exec(`SELECT 1 FROM mod_listings WHERE creator = ?1 UNION ALL SELECT 1 FROM mod_approvals WHERE account_id = ?1 LIMIT 1`,
+      accountId).toArray().length > 0;
   }
 
   /** Files a report against a visible listing's live version; suspended accounts can't report. */
@@ -1345,7 +1358,9 @@ export class MarketplaceStore {
     return ok(this.sql.exec<{ at: number; actor: string; action: string; target: string; note: string }>(
       `SELECT at, actor, action, target, note FROM staff_audit WHERE (owner_only = 0 OR ?)
         ${rolesOnly ? "AND (action LIKE 'changed role%' OR action LIKE '% contributor')" : ""} ORDER BY id DESC LIMIT 200`, Number(admin)).toArray()
-      .map((e) => ({ ...e, actor_name: e.actor === "system" ? "Cinnabar" : this.name(e.actor), target_name: this.targetName(e.target) })));
+      .map((e) => ({ ...e, actor_name: e.actor === "system" ? "Cinnabar" : this.name(e.actor), target_name: this.targetName(e.target),
+        // A note about the reader's own profile can name who reported it.
+        note: e.target === staff.id && e.action.includes("profile") ? "" : e.note })));
   }
 
   /** Decided versions due to publish at `now`, longest overdue first, for the same gate immediate publication uses. */

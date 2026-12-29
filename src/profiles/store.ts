@@ -1,6 +1,6 @@
 import { validUsername } from "../marketplace/auth";
 import { atLeast, clip, fieldsOf, malformedText, trimmed, type Actor } from "../marketplace/policy";
-import { MALFORMED_TEXT, staleSignIn, type Caller, type MarketResult, type MarketplaceStore } from "../marketplace/store";
+import { HIDDEN_BY_STAFF, MALFORMED_TEXT, staleSignIn, type Caller, type MarketResult, type MarketplaceStore } from "../marketplace/store";
 import { BADGES, EARLY_ADOPTER_BEFORE, NEW_PROFILE, PROFILE_OPTIONS, PROFILE_REPORT_REASONS, parseEdit, type Badge, type ProfileEdit, type Section } from "./policy";
 
 const EDIT_WINDOW_MS = 600_000;
@@ -37,9 +37,7 @@ const fail = (status: number, error: string): MarketResult => ({ status, body: {
 export const NO_PROFILE = fail(404, "No public profile with that name.");
 const SUSPENDED = fail(403, "Your account is suspended.");
 const TOO_MANY_EDITS = fail(429, "Too many changes. Try again in ten minutes.");
-/** Shown to a hidden player when staff wrote nothing for them. */
-const HIDDEN_BY_STAFF = "Contact staff if you think this is a mistake.";
-/** `renamed` asks the Hub to publish a changed handle; `next` is the cursor of the following page. */
+/** `renamed` asks the Hub to publish a changed handle that marketplace pages credit; `next` is the cursor of the following page. */
 export type ProfileResult = MarketResult & { renamed?: boolean; next?: string };
 
 /**
@@ -59,7 +57,8 @@ export class ProfileStore {
 
   /** Accounts matching `where`, over accounts `a`, their Xbox link `x` and saved profile `p`. */
   private subjects(where: string, ...args: SqlStorageValue[]) {
-    return this.sql.exec<Subject>(`SELECT a.id, a.username, a.suspended, a.created_at, x.xuid, b.account_id IS NOT NULL AS hidden, b.player_reason,
+    return this.sql.exec<Subject>(`SELECT a.id, a.username, a.suspended, a.created_at, x.xuid, b.account_id IS NOT NULL AS hidden,
+      IIF(b.staff_note IS NULL, NULL, b.reason) AS player_reason,
       EXISTS (SELECT 1 FROM profile_deletions d WHERE d.account_id = a.id) AS deleted, p.*
       FROM accounts a LEFT JOIN xbox_links x ON x.account_id = a.id LEFT JOIN profile_blocks b ON b.account_id = a.id
       LEFT JOIN profiles p ON p.account_id = a.id WHERE ${where}`, ...args);
@@ -181,7 +180,7 @@ export class ProfileStore {
     const changeAt = this.market.usernameChangeAt(id, now);
     return ok({ handle: username, handle_allowed: validUsername(username), handle_change_at: changeAt === null ? null : new Date(changeAt).toISOString(),
       saved: subject.account_id !== null, profile, public: this.view(subject, { owned, badges }),
-      hidden_reason: subject.hidden ? subject.player_reason || HIDDEN_BY_STAFF : null,
+      hidden_reason: subject.hidden ? subject.player_reason ?? HIDDEN_BY_STAFF : null,
       xbox_linked: !!subject.xuid, badges, wearable: this.wardrobe.wearable(owned), options: PROFILE_OPTIONS });
   }
 
@@ -224,8 +223,8 @@ export class ProfileStore {
     const session = this.market.writer(caller, now);
     if ("status" in session) return session;
     if (session.account.suspended) return SUSPENDED;
-    const refused = this.market.changeUsername(session.account, input, now);
-    return refused ?? { ...this.mine(caller, now), renamed: fieldsOf(input).username !== session.account.username };
+    const { id, username } = session.account, refused = this.market.changeUsername(session.account, input, now);
+    return refused ?? { ...this.mine(caller, now), renamed: fieldsOf(input).username !== username && this.market.credited(id) };
   }
 
   /**
@@ -260,7 +259,7 @@ export class ProfileStore {
     if (typeof body.reason !== "string" || !PROFILE_REPORT_REASONS.includes(body.reason)) return fail(400, "Choose a reason.");
     if (malformedText(body.details)) return fail(400, MALFORMED_TEXT);
     const evidence = [body.reason, clip(trimmed(body.details), 1000), found.handle, found.profile.bio];
-    if (this.sql.exec(`SELECT 1 FROM profile_reports WHERE reporter = ? AND account_id = ? AND status = 'open'
+    if (this.sql.exec(`SELECT 1 FROM profile_reports WHERE reporter = ? AND account_id = ? AND status = 'open' AND erase = 0
       AND reason = ? AND details = ? AND handle = ? AND bio = ?`, reporter, target, ...evidence).toArray().length) return ok({ received: true });
     if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM profile_reports WHERE reporter = ? AND at > ?", reporter, now - DAY_MS).one().n
       >= MAX_REPORTS_PER_DAY) return fail(429, "You've sent a lot of reports today. Try again tomorrow.");
@@ -271,24 +270,27 @@ export class ProfileStore {
 
   /**
    * A page of reports for staff, open ones first and newest first, with whether each profile is hidden now. `after` is
-   * the previous page's `next`. A moderator never learns who reported their own profile.
+   * the previous page's `next`. A moderator never learns who reported their own profile, or what staff noted about it.
    */
   reports(caller: Caller, after: string | undefined, now: number): ProfileResult {
     const staff = this.market.staff(caller, now, false);
     if ("status" in staff) return staff;
-    // Every status sorts after "", so the first page starts at the newest open report.
-    const cursor = after === undefined ? ["", "", "0", "0"] : /^(open|resolved)\.(\d{1,15})\.(\d{1,12})$/.exec(after);
+    // Every status sorts after "", so the first page starts at the newest open report. The last part is when paging began:
+    // a report resolved since then may already have been listed as open, so it isn't listed again.
+    const cursor = after === undefined ? ["", "", "0", "0"] : /^(open|resolved)\.(\d{1,15})\.(\d{1,12})\.(\d{1,15})$/.exec(after);
     if (!cursor) return fail(400, "Start again from the first page.");
+    const since = Number(cursor[4] ?? now);
     const rows = this.sql.exec<ReportRow>(`SELECT r.id, r.account_id, r.reporter, r.reason, r.details, r.handle, r.bio, r.at, r.status, r.resolution,
         COALESCE(author.username, 'Cinnabar player') AS reporter_name, target.username AS current_handle, b.account_id IS NOT NULL AS hidden
       FROM profile_reports r LEFT JOIN accounts author ON author.id = r.reporter LEFT JOIN accounts target ON target.id = r.account_id
       LEFT JOIN profile_blocks b ON b.account_id = r.account_id
       WHERE r.status >= ?1 AND (r.status > ?1 OR (r.at, r.id) < (?2, ?3))
-      ORDER BY r.status, r.at DESC, r.id DESC LIMIT ?4`, cursor[1]!, Number(cursor[2]), Number(cursor[3]), REPORT_PAGE + 1).toArray();
+        AND (r.status = 'open' OR ?1 = '' OR r.resolved_at < ?4)
+      ORDER BY r.status, r.at DESC, r.id DESC LIMIT ?5`, cursor[1]!, Number(cursor[2]), Number(cursor[3]), since, REPORT_PAGE + 1).toArray();
     const page = rows.slice(0, REPORT_PAGE), last = page.at(-1);
     return { ...ok(page.map(report => ({ ...report, hidden: !!report.hidden,
-      ...(report.account_id === staff.id ? { reporter: null, reporter_name: null } : {}) }))),
-      ...(rows.length > page.length ? { next: `${last!.status}.${last!.at}.${last!.id}` } : {}) };
+      ...(report.account_id === staff.id ? { reporter: null, reporter_name: null, resolution: "" } : {}) }))),
+      ...(rows.length > page.length ? { next: `${last!.status}.${last!.at}.${last!.id}.${since}` } : {}) };
   }
 
   /** Closes an open report about somebody else, with a note for the audit log. */
@@ -301,8 +303,7 @@ export class ProfileStore {
     if (report.status !== "open") return fail(409, "This report is already resolved.");
     const note = staffNote(fieldsOf(input).note, "Write what you found.");
     if (typeof note !== "string") return note;
-    this.sql.exec(`UPDATE profile_reports SET status = 'resolved', resolution = ?, handle = IIF(erase, '', handle), bio = IIF(erase, '', bio),
-      details = IIF(erase, '', details) WHERE id = ?`, note, id);
+    this.sql.exec("UPDATE profile_reports SET status = 'resolved', resolution = ?, resolved_at = ? WHERE id = ?", note, now, id);
     this.market.log(staff.id, "resolved profile report", report.account_id, note, now);
     return ok({ id, status: "resolved" });
   }
@@ -323,8 +324,8 @@ export class ProfileStore {
     if (malformedText(body.player_reason)) return fail(422, MALFORMED_TEXT);
     if (typeof body.hidden !== "boolean") return fail(422, "Supply hidden as true or false.");
     if (!body.hidden && !atLeast(staff, "admin")) return fail(403, "Only admins can restore a hidden profile.");
-    if (body.hidden) this.sql.exec("INSERT OR REPLACE INTO profile_blocks (account_id, reason, player_reason, at) VALUES (?, ?, ?, ?)",
-      target.id, reason, clip(trimmed(body.player_reason), 500), now);
+    if (body.hidden) this.sql.exec("INSERT OR REPLACE INTO profile_blocks (account_id, reason, staff_note, at) VALUES (?, ?, ?, ?)",
+      target.id, clip(trimmed(body.player_reason), 500) || HIDDEN_BY_STAFF, reason, now);
     else this.sql.exec("DELETE FROM profile_blocks WHERE account_id = ?", target.id);
     this.listed = undefined;
     this.market.log(staff.id, body.hidden ? "hid profile" : "restored profile", target.id, reason, now);

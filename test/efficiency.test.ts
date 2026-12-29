@@ -147,6 +147,9 @@ it("links profiles in player lists without storage reads until a profile or iden
       expect(first.reads, step).toBeLessThanOrEqual(1);
       expect(await lookup(), step).toEqual({ handles: expected, reads: 0 });
     }
+    // Unlinking an account that has no Xbox changes nothing.
+    expect((await market({ op: "unlink", ...owner.caller })).status).toBe(204);
+    expect((await lookup()).reads).toBe(0);
   } finally {
     exec.mockRestore();
     await Promise.all([client, beside, watcher].map(socket => (socket.close(), socket.closed)));
@@ -156,39 +159,42 @@ it("links profiles in player lists without storage reads until a profile or iden
 it("reads a public page with the same few queries however much its owner made, wears and shows", async () => {
   const slots = ["head", "back", "face", "body", "pet", "aura"];
   const paid = slots.map(slot => ({ ...catalog.items.find(item => item.slot === slot)!, id: `fixture:paid-${slot}`, free: false }));
-  await env.COSMETIC_ASSETS.put(CATALOG_KEY, JSON.stringify({ ...catalog, version: catalog.version + 1, items: [...catalog.items, ...paid] }));
-  await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
-  const xuid = "999900021", player = await person("prolific-player");
-  await runInDurableObject(hub(), async (instance, state) => {
-    const sql = state.storage.sql;
-    await player.profile({ op: "rename", body: { username: "Prolific" } });
-    sql.exec("INSERT INTO xbox_links (xuid, account_id, gamertag, linked_at) VALUES (?, ?, 'Tag', 0)", xuid, player.id);
-    await player.profile({ op: "save", body: { published: true, bio: "", banner: "stars", color: "tide", showcase: [], visible: ["character", "showcase", "badges", "member_since"] } });
-    await instance.setCosmeticEntitlements(xuid, paid.map(item => item.id), true);
-    const exec = vi.spyOn(sql, "exec"), transaction = vi.spyOn(state.storage, "transactionSync");
-    const read = async () => {
-      exec.mockClear();
-      const { body } = await instance.profile({ op: "read", handle: "Prolific" });
-      return { body: body as { character: object; showcase: string[] }, queries: exec.mock.calls.length };
-    };
-    try {
-      const small = await read();
-      sql.exec("UPDATE profiles SET outfit = ?, outfit_xuid = ?, showcase = ? WHERE account_id = ?",
-        JSON.stringify(Object.fromEntries(paid.map(item => [item.slot, item.id]))), xuid, JSON.stringify(paid.map(item => item.id)), player.id);
-      for (let i = 0; i < 40; i++) sql.exec("INSERT INTO mod_listings VALUES (?, ?, '', '', '', '', 0, 0)", `prolific-${i}`, player.id);
-      const large = await read();
-      expect(large.body.showcase).toHaveLength(slots.length);
-      expect(Object.keys(large.body.character)).toHaveLength(slots.length);
-      expect(large.queries).toBe(small.queries);
-      expect(large.queries).toBeLessThanOrEqual(8);
-      expect(transaction).not.toHaveBeenCalled();
-    } finally {
-      exec.mockRestore();
-      transaction.mockRestore();
-    }
-  });
-  await env.COSMETIC_ASSETS.delete(CATALOG_KEY);
-  await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
+  try {
+    await env.COSMETIC_ASSETS.put(CATALOG_KEY, JSON.stringify({ ...catalog, version: catalog.version + 1, items: [...catalog.items, ...paid] }));
+    await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
+    const xuid = "999900021", player = await person("prolific-player");
+    await runInDurableObject(hub(), async (instance, state) => {
+      const sql = state.storage.sql;
+      await player.profile({ op: "rename", body: { username: "Prolific" } });
+      sql.exec("INSERT INTO xbox_links (xuid, account_id, gamertag, linked_at) VALUES (?, ?, 'Tag', 0)", xuid, player.id);
+      await player.profile({ op: "save", body: { published: true, bio: "", banner: "stars", color: "tide", showcase: [], visible: ["character", "showcase", "badges", "member_since"] } });
+      await instance.setCosmeticEntitlements(xuid, paid.map(item => item.id), true);
+      const exec = vi.spyOn(sql, "exec"), transaction = vi.spyOn(state.storage, "transactionSync");
+      const read = async () => {
+        exec.mockClear();
+        const { body } = await instance.profile({ op: "read", handle: "Prolific" });
+        return { body: body as { character: object; showcase: string[] }, queries: exec.mock.calls.length };
+      };
+      try {
+        const small = await read();
+        sql.exec("UPDATE profiles SET outfit = ?, outfit_xuid = ?, showcase = ? WHERE account_id = ?",
+          JSON.stringify(Object.fromEntries(paid.map(item => [item.slot, item.id]))), xuid, JSON.stringify(paid.map(item => item.id)), player.id);
+        for (let i = 0; i < 40; i++) sql.exec("INSERT INTO mod_listings VALUES (?, ?, '', '', '', '', 0, 0)", `prolific-${i}`, player.id);
+        const large = await read();
+        expect(large.body.showcase).toHaveLength(slots.length);
+        expect(Object.keys(large.body.character)).toHaveLength(slots.length);
+        expect(large.queries).toBe(small.queries);
+        expect(large.queries).toBeLessThanOrEqual(8);
+        expect(transaction).not.toHaveBeenCalled();
+      } finally {
+        exec.mockRestore();
+        transaction.mockRestore();
+      }
+    });
+  } finally {
+    await env.COSMETIC_ASSETS.delete(CATALOG_KEY);
+    await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
+  }
 });
 
 it("reads a full page of profile reports in one query", async () => {

@@ -6,8 +6,9 @@ import type { Hub } from "../src/hub";
 import { sha256Base64Url } from "../src/marketplace/auth";
 import { OFFICIAL_CREATOR, OFFICIAL_SLUG } from "../src/marketplace/official";
 import { grantDiff, reachOf, requestedCapabilities } from "../src/marketplace/policy";
-import { MarketplaceStore, type MarketCall, type MarketResult } from "../src/marketplace/store";
+import { HIDDEN_BY_STAFF, MarketplaceStore, type MarketCall, type MarketResult } from "../src/marketplace/store";
 import { imageType, sha256 } from "../src/marketplace/uploads";
+import { MarketplaceSnapshots } from "../src/marketplace/snapshots";
 import { ProfileStore } from "../src/profiles/store";
 import { component, pngChunk, pngIcon } from "./component-fixtures";
 import { hub } from "./helpers";
@@ -244,8 +245,9 @@ describe("query plans and publication recovery", () => {
       const profiles = new ProfileStore(recording, store, { owned: () => new Set(), admit: () => ({}), wearable: () => [], wearing: () => null }, true);
       queries.length = 0;
       expect(profiles.read("NobodyAtAll").status).toBe(404);
-      for (const after of [undefined, "open.5.5", "resolved.5.5"]) expect(profiles.reports({ session }, after, Date.now()).status).toBe(200);
+      for (const after of [undefined, "open.5.5.5", "resolved.5.5.5"]) expect(profiles.reports({ session }, after, Date.now()).status).toBe(200);
       expect(store.hasPublicMod("nobody")).toBe(false);
+      expect(store.credited("nobody")).toBe(false);
       for (const [query, bindings] of queries) {
         const plan = storage.exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, ...bindings).toArray().map(row => row.detail);
         for (const detail of plan) expect(detail, query).not.toMatch(/^SCAN|TEMP B-TREE/);
@@ -395,7 +397,8 @@ describe("migration 18", () => {
       migrated(state);
       const fresh = schemaOf(state.storage.sql), names = fresh.map(row => row.name);
       expect(names).toEqual(expect.arrayContaining(["profiles", "profile_reports_queue", "profile_edits_at", "username_holds_until"]));
-      expect(names.filter(name => name.startsWith("mod_attribution"))).toEqual(["mod_attribution_pending_slug", "mod_attribution_pending"]);
+      expect(names.filter(name => name.startsWith("mod_attribution")))
+        .toEqual(["mod_attribution_pending_slug", "mod_attribution_pending", "mod_attribution_catalogue", "mod_attribution_detail"]);
       for (const last of [16, 17]) {
         const storage = await databaseAt(state, last);
         if (last === 17) for (const statement of PROFILE_TABLES) storage.exec(statement);
@@ -430,13 +433,78 @@ describe("migration 18", () => {
       expect(storage.exec("SELECT * FROM mod_attribution_pending").toArray()).toEqual([]);
       expect(storage.exec("SELECT * FROM mod_snapshots").toArray()).toEqual(queued);
       const mine = JSON.stringify(profiles.mine(player, now).body);
-      expect(JSON.parse(mine)).toMatchObject({ saved: true, profile: { bio: "Bio", published: true }, public: null, hidden_reason: expect.any(String) });
+      expect(JSON.parse(mine)).toMatchObject({ saved: true, profile: { bio: "Bio", published: true }, public: null, hidden_reason: HIDDEN_BY_STAFF });
       expect(mine).not.toContain("Watchful");
+      expect(storage.exec("SELECT staff_note FROM profile_blocks").toArray()).toEqual([{ staff_note: "Reported by Watchful" }]);
       expect(profiles.reports(owner, undefined, now).body).toEqual([expect.objectContaining({ id: 1, status: "open", handle: "Upgraded", bio: "Bio", details: "Text", hidden: true })]);
       expect(profiles.resolve(owner, 1, { note: "Done" }, now).status).toBe(200);
       expect(profiles.reports(owner, undefined, now).body).toEqual([expect.objectContaining({ id: 1, status: "resolved", details: "Text" })]);
       expect(profiles.hide(owner, { id: "p", hidden: false, reason: "Fine" }, now).status).toBe(200);
       expect(profiles.read("upgraded").status).toBe(200);
+    });
+  });
+
+  const wardrobe = { owned: () => new Set<string>(), admit: () => ({}), wearable: () => [], wearing: () => null };
+
+  it.each(["creator", "reviewer"])("lets the previous release finish renaming a credited %s after a rollback", async role => {
+    await isolated(`migration-18-rename-${role}`, async state => {
+      const storage = await databaseAt(state, 17);
+      storage.exec("INSERT INTO accounts (id, username, email, created_at) VALUES ('creator', 'Creator', '', 0), ('reviewer', 'Reviewer', '', 0)");
+      storage.exec("INSERT INTO mod_listings VALUES ('credited', 'creator', '', '', '', '', 0, 0)");
+      const approve = (id: number, by: string) => {
+        storage.exec(`INSERT INTO mod_versions (id, slug, version, sha256, bytes, grants, reach, status, submitted_at, decided_at, signature, statement)
+          VALUES (?, 'credited', ?, ?, 1, '{}', 0, 'approved', 0, 0, 's', '{}')`, id, `${id}.0.0`, String(id));
+        storage.exec("INSERT INTO mod_pipeline (version_id, metadata, job_id, publish_mode) VALUES (?, '{}', ?, 'manual')", id, String(id));
+        storage.exec("INSERT INTO mod_approvals VALUES (?, ?, 1, 0)", id, by);
+      };
+      approve(1, "reviewer");
+      const publish = () => new MarketplaceSnapshots(migrated(state), storage, env.API_CACHE, undefined).publish("edit");
+      await publish();
+      // This release replaces the only version that credits the reviewer in the catalogue.
+      approve(2, "creator");
+      await publish();
+      // The previous release's rename: it records which credits the catalogue owes, then retries until its triggers clear them.
+      storage.exec("UPDATE accounts SET username = 'Renamed' WHERE id = ?", role);
+      storage.exec(`INSERT INTO mod_attribution_pending (account_id, slug, catalogue_credit) SELECT ?1, slug, EXISTS (SELECT 1 FROM mod_listings l WHERE l.creator = ?1)
+        OR EXISTS (SELECT 1 FROM mod_approvals a WHERE a.account_id = ?1 AND a.version_id IN (2, catalogue_version)) FROM mod_snapshots WHERE slug = 'credited'`, role);
+      await publish();
+      expect(storage.exec("SELECT * FROM mod_attribution_pending").toArray()).toEqual([]);
+    });
+  });
+
+  it("keeps staff notes from the player when the previous release reads or writes a hide", async () => {
+    await isolated("migration-18-notes", async state => {
+      await state.storage.deleteAll();
+      const storage = state.storage.sql, store = migrated(state), now = Date.now(), profiles = new ProfileStore(storage, store, wardrobe, false);
+      storage.exec("INSERT INTO accounts (id, username, email, email_verified, created_at) VALUES ('p', 'Hidden', '', 0, 1), ('o', 'Boss', ?, 1, 1)", `${OWNER}@test.invalid`);
+      storage.exec("INSERT INTO web_sessions (id_hash, account_id, csrf, created_at) VALUES ('p', 'p', 'c', ?), ('o', 'o', 'c', ?)", now, now);
+      const hide = (player_reason?: string) => expect(profiles.hide({ session: "o", csrf: "c" }, { id: "p", hidden: true, reason: "Reported by Watchful", player_reason }, now).status).toBe(200);
+      const previouslyShown = () => storage.exec<{ reason: string }>("SELECT reason FROM profile_blocks WHERE account_id = 'p'").one().reason;
+      hide();
+      expect(previouslyShown()).toBe(HIDDEN_BY_STAFF);
+      hide("Your bio breaks the rules.");
+      expect(previouslyShown()).toBe("Your bio breaks the rules.");
+      storage.exec("INSERT OR REPLACE INTO profile_blocks (account_id, reason, at) VALUES ('p', 'Reported by Watchful', 0)");
+      expect(profiles.mine({ session: "p" }, now).body).toMatchObject({ hidden_reason: HIDDEN_BY_STAFF });
+    });
+  });
+
+  it("erases a deleted profile's evidence whichever release resolves the report", async () => {
+    await isolated("migration-18-erase", async state => {
+      await state.storage.deleteAll();
+      migrated(state);
+      const storage = state.storage.sql, evidence = () => storage.exec("SELECT status, handle, bio, details, erase FROM profile_reports ORDER BY id").toArray();
+      for (const erase of [1, 0]) storage.exec(`INSERT INTO profile_reports (account_id, reporter, reason, details, handle, bio, at, erase)
+        VALUES ('p', 'r', 'spam', 'Text', 'Handle', 'Bio', 0, ?)`, erase);
+      // The statement the previous release resolves with.
+      storage.exec("UPDATE profile_reports SET status = 'resolved', resolution = 'Done'");
+      const kept = { status: "resolved", handle: "Handle", bio: "Bio", details: "Text", erase: 0 }, wiped = { ...kept, handle: "", bio: "", details: "" };
+      expect(evidence()).toEqual([wiped, kept]);
+      storage.exec("DROP TRIGGER profile_reports_erase");
+      storage.exec("UPDATE profile_reports SET erase = 1");
+      storage.exec("DELETE FROM market_schema WHERE version = 18");
+      migrated(state);
+      expect(evidence()).toEqual([wiped, wiped]);
     });
   });
 });

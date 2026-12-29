@@ -22,7 +22,7 @@ delete its profile but not the reports about it.
   `ProfileStore.published(accountId)`, and show no owner when that returns null.
 - A username can change once every 30 days. The old name is then held for 30 days, so nobody can take over its links. The
   hold applies to everyone, including the old owner, and doesn't record who that was. Changing only capitals holds nothing.
-- Marketplace credits follow a rename at once. If publication fails, the rename still succeeds and cron updates them.
+- Marketplace credits of a creator or reviewer follow a rename at once. If publication fails, the rename still succeeds and cron updates them.
 
 ## Routes
 
@@ -72,13 +72,14 @@ Badges are computed on each read and never accepted from a client.
 - A report stores the handle and bio as they were. Repeating an open report with the same reason, details, handle and bio
   adds nothing; anything new is kept as another report.
 - An account can file ten reports a day.
-- A moderator sees reports about their own profile without the reporter, and can't resolve them.
+- A moderator sees reports about their own profile without the reporter or the resolution, and can't resolve them.
+- Following `next` never lists a report twice. One resolved after the first page is left out of the resolved ones.
 
 ## Moderation
 
 - Hiding or restoring a profile needs a sign-in from the last 10 minutes. Only admins restore, and only owners can hide or
   restore the profile of an admin or owner.
-- `reason` is the staff note. It goes to the audit log and is never shown to the player.
+- `reason` is the staff note. It goes to the audit log and is never shown to the player, even one who is staff.
 - `player_reason` is optional text for the player, returned as `hidden_reason`. Without it they are told to contact staff.
 - Staff text with malformed Unicode answers 422.
 

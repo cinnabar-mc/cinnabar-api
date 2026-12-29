@@ -360,6 +360,8 @@ describe("handles", () => {
       expect((await publicRead("NewSoloProfile")).status).toBe(200);
       expect((await player.post("/me/profile/username", { username: "NextSoloProfile" })).status).toBe(409);
       expect((await claimant.post("/me/profile/username", { username: "FirstSoloProfile" })).status).toBe(200);
+      // Only the marketplace route and the listing's creator had anything to publish.
+      expect(publish).toHaveBeenCalledTimes(2);
     } finally {
       publish.mockRestore();
     }
@@ -925,31 +927,57 @@ describe("reports and moderation", () => {
       // A report filed or resolved between pages must not shift the ones still to come.
       if (!pages++) {
         await sql("INSERT INTO profile_reports (account_id, reporter, reason, details, handle, bio, at) VALUES ('paged', ?, 'spam', 'late', '', '', ?)", reporter.id, Date.now());
-        await sql("UPDATE profile_reports SET status = 'resolved' WHERE id = ?", page[0]!.id);
+        const listed = page.find(row => row.account_id === "paged" && row.status === "open")!;
+        expect((await moderator.post(`/staff/profiles/reports/${listed.id}/resolve`, { note: "Between pages" })).status).toBe(200);
       }
       path = /^<\/v1([^>]+)>; rel="next"$/.exec(response.headers.get("Link") ?? "")?.[1];
       if (path) expect(response.headers.get("Access-Control-Expose-Headers")).toContain("Link");
     }
     const all = await sql<{ id: number }>("SELECT id FROM profile_reports WHERE account_id = 'paged' AND details = ''");
     const paged = seen.filter(row => row.account_id === "paged");
-    expect(new Set(paged.map(row => row.id))).toEqual(new Set(all.map(row => row.id)));
+    expect(paged).toHaveLength(450);
+    expect(paged.map(row => row.id).sort((a, b) => a - b)).toEqual(all.map(row => row.id).sort((a, b) => a - b));
     const open = paged.filter(row => row.status === "open").map(row => row.id);
     expect(open).toHaveLength(440);
     expect(open).toEqual([...open].sort((a, b) => b - a));
     expect(seen.findIndex(row => row.status === "resolved")).toBeGreaterThan(seen.findLastIndex(row => row.status === "open"));
-    for (const after of ["", "open", "closed.1.1", "open.1.1;", "open.-1.1"]) {
+    for (const after of ["", "open", "open.1.1", "closed.1.1.1", "open.1.1.1;", "open.-1.1.1"]) {
       expect((await moderator.get(`/staff/profiles/reports?after=${encodeURIComponent(after)}`)).status, after).toBe(400);
     }
     await sql("DELETE FROM profile_reports WHERE account_id = 'paged'");
   });
 
-  it("hides who reported a moderator from that moderator only", async () => {
-    const moderator = await account({ role: "moderator", handle: "ReportedStaff" }), other = await account({ role: "moderator" }), reporter = await account({ handle: "BraveReporter" });
+  it("hides who reported a moderator, and what staff noted, from that moderator only", async () => {
+    const moderator = await account({ role: "moderator", handle: "ReportedStaff" }), other = await account({ role: "admin" }), reporter = await account({ handle: "BraveReporter" });
     await moderator.save();
     expect((await reporter.post("/profiles/ReportedStaff/reports", { reason: "abusive", details: "Power trip" })).status).toBe(200);
     const read = async (by: typeof other) => (await (await by.get("/staff/profiles/reports")).json() as Report[]).find(row => row.account_id === moderator.id);
     expect(await read(moderator)).toMatchObject({ reporter: null, reporter_name: null, details: "Power trip" });
-    expect(await read(other)).toMatchObject({ reporter: reporter.id, reporter_name: "BraveReporter" });
+    const report = await read(other);
+    expect(report).toMatchObject({ reporter: reporter.id, reporter_name: "BraveReporter" });
+    const note = "BraveReporter is right";
+    expect((await other.post(`/staff/profiles/reports/${report!.id}/resolve`, { note })).status).toBe(200);
+    for (const hidden of [true, false]) expect((await other.post("/staff/profiles/hide", { id: moderator.id, hidden, reason: note })).status).toBe(200);
+    expect(await read(moderator)).toMatchObject({ status: "resolved", resolution: "" });
+    expect(await read(other)).toMatchObject({ resolution: note });
+    const notes = async (by: typeof other) => (await (await by.get("/staff/audit")).json() as { target: string; note: string }[]).filter(entry => entry.target === moderator.id).map(entry => entry.note);
+    expect(await notes(moderator)).toEqual(["", "", ""]);
+    expect(await notes(other)).toEqual([note, note, note]);
+  });
+
+  it("keeps a repeated report when the first one's evidence is due to be erased", async () => {
+    const player = await account({ handle: "Republisher" }), reporter = await account(), moderator = await account({ role: "moderator" });
+    const reports = async () => (await (await moderator.get("/staff/profiles/reports")).json() as Report[]).filter(row => row.account_id === player.id);
+    const report = async () => expect((await reporter.post("/profiles/Republisher/reports", { reason: "spam", details: "Same" })).status).toBe(200);
+    await player.save();
+    await report();
+    expect((await player.post("/me/profile/delete")).status).toBe(200);
+    await player.save();
+    for (let i = 0; i < 2; i++) await report();
+    const open = await reports();
+    expect(open).toHaveLength(2);
+    for (const { id } of open) expect((await moderator.post(`/staff/profiles/reports/${id}/resolve`, { note: "Done" })).status).toBe(200);
+    expect((await reports()).map(row => row.details)).toEqual(["Same", ""]);
   });
 });
 
