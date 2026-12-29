@@ -102,7 +102,7 @@ export interface SubmittedFile { sha256: string; bytes: number; grants: Grants |
 type PipelineRow = {
   version_id: number; metadata: string; media: string; icon_error: string | null; baseline: number | null;
   job_id: string; completed_at: number | null; publish_mode: "manual" | "automatic" | "official" | null;
-  /** When a decided version is next due to publish; null once nothing is waiting. */
+  /** When a decided version is next due to publish, or null; triggers set and clear it, see migration 15. */
   next_attempt_at: number | null;
 };
 
@@ -273,6 +273,9 @@ export class MarketplaceStore {
         WHERE COALESCE(c.pending_xuid, x.xuid) IS NOT NULL`,
       "DROP TABLE contributors_by_account");
     // Index the lookups and expiry sweeps that scanned whole tables, and queue publications by when they are next due.
+    // Triggers own the queue, because a rolled-back release keeps deciding and publishing without knowing about it.
+    const queue = (version: string) => `UPDATE mod_pipeline SET next_attempt_at = (SELECT 0 FROM mod_versions v
+      WHERE v.id = ${version} AND v.status = 'submitted' AND mod_pipeline.publish_mode IS NOT NULL) WHERE version_id = ${version};`;
     migrate(15,
       "CREATE INDEX IF NOT EXISTS web_sessions_expiry ON web_sessions (created_at)",
       "CREATE INDEX IF NOT EXISTS web_sessions_account ON web_sessions (account_id)",
@@ -285,11 +288,20 @@ export class MarketplaceStore {
       "ALTER TABLE mod_pipeline ADD COLUMN next_attempt_at INTEGER",
       "CREATE INDEX mod_pipeline_due ON mod_pipeline (next_attempt_at) WHERE next_attempt_at IS NOT NULL",
       `UPDATE mod_pipeline SET next_attempt_at = 0 WHERE publish_mode IS NOT NULL
-        AND version_id IN (SELECT id FROM mod_versions WHERE status = 'submitted')`);
+        AND version_id IN (SELECT id FROM mod_versions WHERE status = 'submitted')`,
+      `CREATE TRIGGER mod_pipeline_added AFTER INSERT ON mod_pipeline WHEN NEW.publish_mode IS NOT NULL BEGIN ${queue("NEW.version_id")} END`,
+      `CREATE TRIGGER mod_pipeline_decided AFTER UPDATE OF publish_mode ON mod_pipeline BEGIN ${queue("NEW.version_id")} END`,
+      `CREATE TRIGGER mod_versions_decided AFTER UPDATE OF status ON mod_versions BEGIN ${queue("NEW.id")} END`);
   }
 
   /** Increases whenever the set of pulled versions changes, so callers can tell a memoized revocation list is stale. */
   revocationRevision = 0;
+
+  /** The version already committed from exactly this official release, or null. */
+  committedOfficial(input: ModRelease): number | null {
+    return this.sql.exec<{ id: number }>(`SELECT v.id FROM mod_versions v JOIN mod_official_releases o ON o.version_id = v.id
+      WHERE v.slug = ? AND v.version = ? AND o.release = ?`, OFFICIAL_SLUG, input.manifest.version, JSON.stringify(canonicalRelease(input))).toArray()[0]?.id ?? null;
+  }
 
   /** Records CI approval and byte validation; presentation media must already be stored and derived from the component. */
   officialRelease(input: ModRelease, grants: Grants, license: string, now: number,
@@ -297,12 +309,8 @@ export class MarketplaceStore {
     const release = canonicalRelease(input), m = release.manifest;
     const listing = this.listing(OFFICIAL_SLUG);
     if (listing && listing.creator !== OFFICIAL_CREATOR) return null;
-    const existing = this.versions("v.slug = ? AND v.version = ?", OFFICIAL_SLUG, m.version)[0];
+    if (this.versions("v.slug = ? AND v.version = ?", OFFICIAL_SLUG, m.version).length) return this.committedOfficial(release);
     const encoded = JSON.stringify(release);
-    if (existing) {
-      const stored = this.sql.exec<{ release: string }>("SELECT release FROM mod_official_releases WHERE version_id = ?", existing.id).toArray()[0];
-      return stored?.release === encoded ? existing.id : null;
-    }
     if (this.officialDigestPulled(m.artifact.sha256)) return null;
     const metadata: ListingFields = { slug: OFFICIAL_SLUG, name: "Cinnabar Official Mod", summary: "The official Cinnabar gameplay and interface mod.",
       description: "The Official Mod, published by Cinnabar's authenticated release pipeline.", source: "", category: "Utilities", license, notes: "", version: m.version };
@@ -315,9 +323,9 @@ export class MarketplaceStore {
     this.sql.exec(`INSERT INTO mod_official_releases (version_id, release, validation) VALUES (?, ?, ?)`, id, encoded,
       JSON.stringify({ policy: OFFICIAL_POLICY, at: now, sha256: m.artifact.sha256, bytes: m.artifact.size,
         checks: ["manifest", "publisher", "sha256", "size", "component-framing", "declarations", "grants", "executable-size"], approval: "authenticated-release-hook" }));
-    this.sql.exec(`INSERT INTO mod_pipeline (version_id, metadata, media, icon_error, job_id, state, completed_at, publish_mode, next_attempt_at)
-      VALUES (?, ?, ?, ?, ?, 'complete', ?, 'official', ?)`, id, JSON.stringify(metadata), JSON.stringify(presentation.media),
-      presentation.iconError ?? null, crypto.randomUUID(), now, now);
+    this.sql.exec(`INSERT INTO mod_pipeline (version_id, metadata, media, icon_error, job_id, state, completed_at, publish_mode)
+      VALUES (?, ?, ?, ?, ?, 'complete', ?, 'official')`, id, JSON.stringify(metadata), JSON.stringify(presentation.media),
+      presentation.iconError ?? null, crypto.randomUUID(), now);
     for (const item of presentation.media) this.sql.exec("INSERT OR IGNORE INTO mod_media (sha256, version_id) VALUES (?, ?)", item.sha256, id);
     this.log(OFFICIAL_CREATOR, "official approval", `${OFFICIAL_SLUG} ${m.version}`, OFFICIAL_POLICY, now);
     return id;
@@ -677,7 +685,6 @@ export class MarketplaceStore {
   publish(versionId: number, statement: string, signature: string, now: number): boolean {
     if (this.publicationReady(versionId)?.statement !== statement) return false;
     this.sql.exec("UPDATE mod_versions SET status = 'approved', statement = ?, signature = ? WHERE id = ?", statement, signature, versionId);
-    this.sql.exec("UPDATE mod_pipeline SET next_attempt_at = NULL WHERE version_id = ?", versionId);
     const v = this.versionRow(versionId)!;
     this.log("system", "published", `${v.slug} ${v.version}`, this.pipeline(versionId)!.publish_mode!, now);
     return true;
@@ -965,7 +972,7 @@ export class MarketplaceStore {
       const done = approvalsComplete(state.reach, approvals);
       if (done) {
         this.sql.exec("UPDATE mod_versions SET decided_at = ?, note = ? WHERE id = ?", now, note, v.id);
-        this.sql.exec("UPDATE mod_pipeline SET publish_mode = 'manual', next_attempt_at = ? WHERE version_id = ?", now, v.id);
+        this.sql.exec("UPDATE mod_pipeline SET publish_mode = 'manual' WHERE version_id = ?", v.id);
       }
       this.log(staff.id, done ? "approved" : `approved (${approvals.length} of ${approvalRule(state.reach).count})`, target, note, now);
       return ok(this.versionView(this.versionRow(v.id)!), done ? { approved: v.id } : {});
@@ -976,7 +983,6 @@ export class MarketplaceStore {
     if (!note) return fail(400, "Tell the creator why.");
     const status = body.decision === "reject" ? "rejected" : "changes";
     this.sql.exec("UPDATE mod_versions SET status = ?, decided_at = ?, note = ? WHERE id = ?", status, now, note, v.id);
-    this.sql.exec("UPDATE mod_pipeline SET next_attempt_at = NULL WHERE version_id = ? AND next_attempt_at IS NOT NULL", v.id);
     this.log(staff.id, status === "rejected" ? "rejected" : "requested changes", target, note, now);
     return ok(this.versionView(this.versionRow(v.id)!));
   }

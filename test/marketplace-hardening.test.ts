@@ -281,9 +281,41 @@ describe("query plans and publication recovery", () => {
     expect(await sql(storage => storage.exec("SELECT version_id FROM mod_pipeline WHERE next_attempt_at IS NOT NULL").toArray())).toEqual([]);
   });
 
+  it("keeps the retry queue in step while a rolled-back release writes without it", async () => {
+    const owner = await person(OWNER), creator = await person();
+    const [interrupted, published, rejected] = await Promise.all(["1.0.0", "1.1.0", "1.2.0"].map(version => submit(creator, "rollback-queue", version)));
+    // The statements the release before migration 15 runs, none of which name the queue.
+    const decide = (storage: SqlStorage, id: string) => {
+      storage.exec("INSERT INTO mod_approvals (version_id, account_id, admin, at) VALUES (?, ?, 1, ?)", Number(id), owner.id, Date.now());
+      storage.exec("UPDATE mod_versions SET decided_at = ?, note = '' WHERE id = ?", Date.now(), Number(id));
+      storage.exec("UPDATE mod_pipeline SET publish_mode = 'manual' WHERE version_id = ?", Number(id));
+      storage.exec("UPDATE mod_pipeline SET promotion_attempt_at = ? WHERE version_id = ?", Date.now(), Number(id));
+    };
+    const official = await sql(storage => {
+      for (const { id } of [interrupted!, published!, rejected!]) decide(storage, id);
+      storage.exec("UPDATE mod_versions SET status = 'approved', statement = '{}', signature = 'old' WHERE id = ?", Number(published!.id));
+      storage.exec("UPDATE mod_versions SET status = 'rejected', decided_at = ?, note = 'Fixture' WHERE id = ?", Date.now(), Number(rejected!.id));
+      const id = storage.exec<{ id: number }>(`INSERT INTO mod_versions (slug, version, sha256, bytes, grants, reach, status, submitted_at, decided_at)
+        VALUES ('rollback-queue', '2.0.0', '', 1, '{}', 0, 'submitted', 0, ?) RETURNING id`, Date.now()).one().id;
+      storage.exec(`INSERT INTO mod_pipeline (version_id, metadata, media, icon_error, job_id, state, completed_at, publish_mode)
+        VALUES (?, '{}', '[]', NULL, 'rollback-official', 'complete', 0, 'official')`, id);
+      return id;
+    });
+    await sql(storage => {
+      const store = new MarketplaceStore(storage, OWNERS);
+      expect(store.pendingPublications(Date.now()).sort()).toEqual([Number(interrupted!.id), official].sort());
+      storage.exec("DELETE FROM mod_pipeline WHERE version_id = ?", official);
+      storage.exec("DELETE FROM mod_versions WHERE id = ?", official);
+    });
+    await hub().recoverModPublications();
+    expect((await api(`/mods/rollback-queue/releases/1.0.0/${interrupted!.sha256}`)).status).toBe(200);
+    expect(await sql(storage => storage.exec("SELECT version_id FROM mod_pipeline WHERE next_attempt_at IS NOT NULL").toArray())).toEqual([]);
+  });
+
   it("queues publications that were already waiting when the index was added", async () => {
     const { id } = await submit(await person(), "waiting-publication", "1.0.0");
     await sql(storage => {
+      for (const trigger of ["mod_pipeline_added", "mod_pipeline_decided", "mod_versions_decided"]) storage.exec(`DROP TRIGGER ${trigger}`);
       storage.exec("DROP INDEX mod_pipeline_due");
       storage.exec("ALTER TABLE mod_pipeline DROP COLUMN next_attempt_at");
       storage.exec("DELETE FROM market_schema WHERE version = 15");

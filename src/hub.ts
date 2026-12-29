@@ -258,14 +258,20 @@ export class Hub extends DurableObject<Env> {
     const bytes = new Uint8Array(await object.arrayBuffer());
     const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map(b => b.toString(16).padStart(2, "0")).join("");
     if (hash !== artifact.sha256) return false;
+    // A retry was validated when it was committed; the client may have retired one of its permissions since.
+    const id = this.market.committedOfficial(release) ?? await this.commitOfficial(release, bytes);
+    return id !== null && (this.market.officialSigned(id) || await this.publishMod(id) || this.market.officialSigned(id));
+  }
+
+  /** Validates a new official component's declarations and commits its approval; null when they or its metadata are refused. */
+  private async commitOfficial(release: ModRelease, bytes: Uint8Array): Promise<number | null> {
     let declarations: ReturnType<typeof readComponent>;
-    try { declarations = readComponent(bytes, MAX_MOD_ASSET_BYTES); } catch { return false; }
-    if (declarations.version && declarations.version !== release.manifest.version) return false;
+    try { declarations = readComponent(bytes, MAX_MOD_ASSET_BYTES); } catch { return null; }
+    if (declarations.version && declarations.version !== release.manifest.version) return null;
     const icon = await storeComponentIcon(this.env.MOD_FILES, declarations.icon);
-    const id = this.ctx.storage.transactionSync(() => this.mods.matches(release)
+    return this.ctx.storage.transactionSync(() => this.mods.matches(release)
       ? this.market.officialRelease(release, declarations.grants ?? {}, declarations.licenses, Date.now(),
         { media: icon ? [icon] : [], iconError: declarations.iconError }) : null);
-    return id !== null && (this.market.officialSigned(id) || await this.publishMod(id) || this.market.officialSigned(id));
   }
 
   /** Public original official manifests plus unshadowed legacy rows, excluding revoked bytes. */

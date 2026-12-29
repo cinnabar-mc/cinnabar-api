@@ -494,6 +494,7 @@ describe("account-ID persistence", () => {
       sql.exec("DROP TABLE IF EXISTS scan_ai_days");
       sql.exec("DROP TABLE contributors");
       sql.exec("ALTER TABLE staff_audit DROP COLUMN owner_only");
+      for (const trigger of ["mod_pipeline_added", "mod_pipeline_decided", "mod_versions_decided"]) sql.exec(`DROP TRIGGER ${trigger}`);
       sql.exec("DROP INDEX mod_pipeline_due");
       sql.exec("ALTER TABLE mod_pipeline DROP COLUMN next_attempt_at");
       sql.exec("DELETE FROM market_schema WHERE version >= 8");

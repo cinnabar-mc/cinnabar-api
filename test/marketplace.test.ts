@@ -1672,6 +1672,7 @@ describe("admin role dashboard", () => {
       const sql = state.storage.sql;
       sql.exec("DROP TABLE contributors");
       sql.exec(`CREATE TABLE contributors (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT UNIQUE, pending_xuid TEXT UNIQUE)`);
+      for (const trigger of ["mod_pipeline_added", "mod_pipeline_decided", "mod_versions_decided"]) sql.exec(`DROP TRIGGER ${trigger}`);
       sql.exec("DROP INDEX mod_pipeline_due");
       sql.exec("ALTER TABLE mod_pipeline DROP COLUMN next_attempt_at");
       sql.exec("DELETE FROM market_schema WHERE version >= 14");

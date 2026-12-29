@@ -242,7 +242,8 @@ hash, grants, snapshot, media, client revision, policy and publication
 mode, then rechecks all live gates after I/O before atomically marking approved.
 Unsigned or interrupted releases stay private. Cron retries committed publication
 decisions, waiting longer after each failure up to fifteen minutes; a missing key or
-file returns 503 and leaves a recoverable decision.
+file returns 503 and leaves a recoverable decision. Database triggers keep that retry
+queue, so decisions made by an older Worker during a rollback are retried too.
 The catalogue shows the highest published version by SemVer precedence, whatever order versions were approved in.
 Public listing, download and send-to-game paths all require an actual signature.
 
@@ -312,8 +313,8 @@ through the marketplace until a newer version is published. The
 original manifest, including package, mod revision, host repository/revisions,
 artifact filename/size/digest and normalized legacy download URL, is retained
 verbatim after the same unknown-field canonicalization as the old hook. Identical
-retries do not change timestamps, evidence or signatures; changed metadata returns
-409. Byte validation failures return 409 before a decision is recorded. Missing
+retries do not change timestamps, evidence or signatures, and still succeed after the
+client retires a permission the release holds; changed metadata returns 409. Byte validation failures return 409 before a decision is recorded. Missing
 signing or publication-time storage resources return 409 with a private, durable
 publication decision; retrying or cron recovers it. Pulling never gets undone by
 a hook retry.

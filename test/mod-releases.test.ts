@@ -281,6 +281,27 @@ describe("revision-aware mod releases", () => {
     expect((await staffFile()).status).toBe(404);
   });
 
+  it.each([true, false])("acknowledges a retry of a release holding a permission since retired, but refuses new ones (signed: %s)", async signed => {
+    const bytes = component([["cinnabar:grants", '{"hud":true,"packet_delay":false}']]), hash = await sha256(bytes);
+    await env.MOD_ASSETS.put(`mod-releases/${hash}`, bytes, { customMetadata: { sha256: hash } });
+    const body = release(); body.manifest.artifact = { ...body.manifest.artifact, size: bytes.length, sha256: hash };
+    // Committed while the client still declared the permission, before or after signing finished.
+    await runInDurableObject(hub(), (_, state) => {
+      const id = new MarketplaceStore(state.storage.sql, new Set()).officialRelease(served(body), { hud: true }, "", Date.now());
+      state.storage.sql.exec("UPDATE mod_versions SET grants = ? WHERE id = ?", '{"hud":true,"packet_delay":false}', id);
+    });
+    if (signed) await hub().recoverModPublications();
+    const before = (await market({ op: "mod", slug: "cinnabar-mod" })).body;
+    expect((await publish(body)).status).toBe(204);
+    const listing = await market({ op: "mod", slug: "cinnabar-mod" });
+    expect(listing).toMatchObject({ status: 200, body: { version: "1.0.0", capabilities: ["hud"] } });
+    if (signed) expect(listing.body).toEqual(before);
+    const changed = structuredClone(body); changed.manifest.revision = "3".repeat(40);
+    expect((await publish(changed)).status).toBe(409);
+    const next = release("2.0.0", HOST_A, "2".repeat(40)); next.manifest.artifact = body.manifest.artifact;
+    expect((await publish(next)).status).toBe(409);
+  });
+
   it("holds unsigned official publications privately and recovers them through the durable outbox", async () => {
     // Stage a validated decision directly, as a crash before signing would leave it.
     await runInDurableObject(hub(), (_, state) => {
