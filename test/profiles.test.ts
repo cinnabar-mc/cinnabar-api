@@ -132,23 +132,36 @@ describe("publishing", () => {
     expect(await (await publicRead("Minimal")).json()).toEqual({ id: player.id, handle: "Minimal", bio: EDIT.bio, banner: "stars", color: "tide" });
   });
 
-  it("erases a deleted profile while keeping the original report available after republishing", async () => {
-    const player = await account({ handle: "Vanisher" }), reporter = await account(), moderator = await account({ role: "moderator" });
-    expect((await player.save()).status).toBe(200);
-    expect((await reporter.post("/profiles/Vanisher/reports", { reason: "spam", details: "Already reviewed" })).status).toBe(200);
-    const [resolved] = await sql<{ id: number }>("SELECT id FROM profile_reports WHERE account_id = ?", player.id);
-    expect((await moderator.post(`/staff/profiles/reports/${resolved!.id}/resolve`, { note: "Reviewed" })).status).toBe(200);
-    expect((await reporter.post("/profiles/Vanisher/reports", { reason: "spam", details: "Repeated advert" })).status).toBe(200);
+  it("erases the profile and the reports quoting it on deletion, keeping the username", async () => {
+    const player = await account({ handle: "Vanisher" }), reporter = await account();
+    await player.save();
+    await reporter.post("/profiles/Vanisher/reports", { reason: "spam", details: "" });
     expect((await player.post("/me/profile/delete")).status).toBe(200);
     expect((await publicRead("Vanisher")).status).toBe(404);
-    expect(await sql("SELECT * FROM profiles WHERE account_id = ?", player.id)).toEqual([]);
-    expect(await sql("SELECT * FROM profile_reports WHERE id = ?", resolved!.id)).toEqual([]);
+    for (const table of ["profiles", "profile_reports"]) expect(await sql(`SELECT * FROM ${table} WHERE account_id = ?`, player.id)).toEqual([]);
     expect(await player.mine()).toMatchObject({ handle: "Vanisher", saved: false });
+  });
+
+  it("leaves staff an audit event when a profile is deleted with open reports", async () => {
+    const player = await account({ handle: "ReportedDelete" }), reporter = await account(), moderator = await account({ role: "moderator" });
+    expect((await player.save({ bio: "Reported bio" })).status).toBe(200);
+    expect((await reporter.post("/profiles/ReportedDelete/reports", { reason: "spam", details: "Already reviewed" })).status).toBe(200);
+    const [resolved] = await sql<{ id: number }>("SELECT id FROM profile_reports WHERE account_id = ?", player.id);
+    expect((await moderator.post(`/staff/profiles/reports/${resolved!.id}/resolve`, { note: "Reviewed" })).status).toBe(200);
+    expect((await reporter.post("/profiles/ReportedDelete/reports", { reason: "spam", details: "Reporter text" })).status).toBe(200);
+    expect((await player.post("/me/profile/delete")).status).toBe(200);
+    expect(await sql("SELECT * FROM profile_reports WHERE account_id = ?", player.id)).toEqual([]);
+    expect((await player.post("/me/profile/delete")).status).toBe(200);
     expect((await player.save()).status).toBe(200);
-    expect((await publicRead("Vanisher")).status).toBe(200);
-    const reports = await (await moderator.get("/staff/profiles/reports")).json();
-    expect(reports).toContainEqual(expect.objectContaining({ account_id: player.id, reporter: reporter.id, handle: "Vanisher",
-      bio: EDIT.bio, reason: "spam", details: "Repeated advert", status: "open" }));
+    expect((await publicRead("ReportedDelete")).status).toBe(200);
+    expect((await reporter.get("/staff/audit")).status).toBe(403);
+    const audit = await (await moderator.get("/staff/audit")).json() as { target: string }[];
+    expect(audit.filter(row => row.target === player.id)).toEqual([
+      expect.objectContaining({ actor: player.id, action: "deleted reported profile", note: "The profile had open reports when deleted." }),
+      expect.objectContaining({ actor: moderator.id, action: "resolved profile report", note: "Reviewed" }),
+    ]);
+    expect(JSON.stringify(audit)).not.toContain("Reported bio");
+    expect(JSON.stringify(audit)).not.toContain("Reporter text");
   });
 
   it("requires a session, CSRF, the site's origin and a username", async () => {
@@ -347,6 +360,68 @@ describe("handles", () => {
     }
   });
 
+  it.each(["detail", "catalogue"] as const)("resumes a legacy rename with a pending %s upload after upgrade", async pending => {
+    const previous = pending === "detail" ? "PreDetail" : "PreCatalogue";
+    const next = pending === "detail" ? "PostDetail" : "PostCatalogue";
+    const creator = await account({ handle: previous }), legacy = await account();
+    const slug = `upgraded-${pending}`;
+    const version = pending === "detail" ? 77013 : 77014;
+    await sql("INSERT INTO mod_listings (slug, creator, name, summary, description, source, created_at) VALUES (?, ?, '', '', '', '', 0)", slug, creator.id);
+    await sql(`INSERT INTO mod_versions (id, slug, version, sha256, bytes, grants, reach, status, submitted_at, decided_at, signature, statement)
+      VALUES (?, ?, '1.0.0', ?, 1, '{}', 0, 'approved', 0, 0, 's', '{}')`, version, slug, version.toString(16).padStart(64, "0"));
+    await sql("INSERT INTO mod_pipeline (version_id, metadata, job_id, publish_mode) VALUES (?, '{}', ?, 'manual')", version, slug);
+    await hub().recoverModPublications();
+    const readAttribution = async (detail: string, catalogue: string) => {
+      expect(await (await exports.default.fetch(`https://api.test/v1/mods/${slug}`)).json()).toMatchObject({ creator_name: detail });
+      expect(await (await exports.default.fetch("https://api.test/v1/mods")).json()).toContainEqual(expect.objectContaining({ slug, creator_name: catalogue }));
+    };
+    await readAttribution(previous, previous);
+    // Reproduce the old durable receipt and account update, plus any detail write committed before upgrading.
+    await sql("CREATE TABLE IF NOT EXISTS profile_attribution_pending (account_id TEXT PRIMARY KEY)");
+    await sql("INSERT INTO profile_attribution_pending VALUES (?)", creator.id);
+    await sql("UPDATE accounts SET username = ? WHERE id = ?", next, creator.id);
+    const key = pending === "detail" ? listingKey(slug) : CATALOGUE_KEY;
+    const write = env.API_CACHE.put.bind(env.API_CACHE);
+    const put = vi.spyOn(env.API_CACHE, "put").mockImplementation(async (object, value, options) => {
+      if (object === key) throw new Error("Snapshot unavailable");
+      return write(object, value, options);
+    });
+    try {
+      expect((await legacy.post("/me/username", { username: `Other${pending}` })).status).toBe(503);
+      await readAttribution(pending === "detail" ? previous : next, previous);
+      await runInDurableObject(hub(), (_, state) => state.storage.transactionSync(() => {
+        const storage = state.storage.sql;
+        storage.exec("DROP TRIGGER IF EXISTS mod_attribution_catalogue");
+        storage.exec("DROP TRIGGER IF EXISTS mod_attribution_detail");
+        storage.exec("DROP TABLE IF EXISTS mod_attribution_pending");
+        storage.exec("DELETE FROM market_schema WHERE version > 16");
+        new MarketplaceStore(storage, new Set());
+      }));
+      expect((await creator.post("/me/profile/username", { username: next })).status).toBe(503);
+    } finally {
+      put.mockRestore();
+    }
+    expect((await creator.post("/me/profile/username", { username: next })).status).toBe(200);
+    await readAttribution(next, next);
+  });
+
+  it("finishes a queued withdrawal before acknowledging a rename of its still-public creator", async () => {
+    const creator = await account({ handle: "PriorWithdrawn" });
+    const slug = "withdrawing-credit";
+    await sql("INSERT INTO mod_listings (slug, creator, name, summary, description, source, created_at) VALUES (?, ?, '', '', '', '', 0)", slug, creator.id);
+    await sql(`INSERT INTO mod_versions (id, slug, version, sha256, bytes, grants, reach, status, submitted_at, signature, statement)
+      VALUES (77015, ?, '1.0.0', ?, 1, '{}', 0, 'approved', 0, 's', '{}')`, slug, "d".repeat(64));
+    await sql("INSERT INTO mod_pipeline (version_id, metadata, job_id, publish_mode) VALUES (77015, '{}', ?, 'manual')", slug);
+    await hub().recoverModPublications();
+    const read = () => exports.default.fetch(`https://api.test/v1/mods/${slug}`);
+    expect(await (await read()).json()).toMatchObject({ creator_name: "PriorWithdrawn" });
+    await sql("UPDATE mod_listings SET hidden = 1 WHERE slug = ?", slug);
+    expect((await read()).status).toBe(200);
+    expect((await creator.post("/me/profile/username", { username: "AfterWithdrawal" })).status).toBe(200);
+    expect((await read()).status).toBe(404);
+    expect(await (await exports.default.fetch("https://api.test/v1/mods")).json()).not.toContainEqual(expect.objectContaining({ slug }));
+  });
+
   it("renames once a month and holds the old name for everyone", async () => {
     const player = await account({ handle: "OldName" }), other = await account();
     await player.save();
@@ -402,7 +477,7 @@ describe("badges", () => {
 });
 
 describe("outfits", () => {
-  it("captures an already-visible outfit when linking Xbox and leaves an old outfit behind on unlink", async () => {
+  it("captures an already-visible outfit when linking Xbox and clears it on unlink", async () => {
     const player = await account({ handle: "LinkDresser" });
     const character = async () => (await (await publicRead("LinkDresser")).json() as { character?: object }).character;
     const visible = await game("2535400000071204"), hidden = await game("2535400000071205", false);

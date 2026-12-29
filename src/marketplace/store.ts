@@ -339,6 +339,22 @@ export class MarketplaceStore {
       `CREATE TRIGGER IF NOT EXISTS mod_attribution_catalogue AFTER UPDATE OF generation ON mod_snapshots WHEN NEW.slug = '' AND NEW.generation = 0 BEGIN
         DELETE FROM mod_attribution_pending WHERE catalogue_pending = 1;
       END`);
+    // Old receipts tracked the whole queue. Transfer dirty credited details and any catalogue already awaiting upload.
+    migrate(18,
+      "CREATE TABLE IF NOT EXISTS profile_attribution_pending (account_id TEXT PRIMARY KEY)",
+      `WITH credits AS (
+        SELECT receipt.account_id, l.slug FROM profile_attribution_pending receipt JOIN mod_listings l ON l.creator = receipt.account_id
+        UNION SELECT receipt.account_id, v.slug FROM profile_attribution_pending receipt JOIN mod_approvals a ON a.account_id = receipt.account_id
+          JOIN mod_versions v ON v.id = a.version_id JOIN mod_pipeline p ON p.version_id = v.id WHERE v.status = 'approved'
+      )
+      INSERT OR IGNORE INTO mod_attribution_pending (account_id, slug, catalogue_pending)
+        SELECT credits.account_id, s.slug, 0 FROM credits JOIN mod_snapshots s ON s.slug = credits.slug
+        WHERE s.generation > 0 AND (s.summary IS NOT NULL OR EXISTS (
+          SELECT 1 FROM mod_versions v WHERE v.slug = s.slug AND ${PUBLISHED}
+        ))
+        UNION ALL SELECT receipt.account_id, '', 1 FROM profile_attribution_pending receipt
+        WHERE EXISTS (SELECT 1 FROM mod_snapshots WHERE slug = '' AND generation > 0)`,
+      "DELETE FROM profile_attribution_pending");
   }
 
   /** The version already committed from exactly this official release, or null. */
@@ -808,14 +824,15 @@ export class MarketplaceStore {
       .some(listing => !!this.publicVersion(listing));
   }
 
-  /** Tracks publication of a changed username on each public listing that credits the account. */
+  /** Tracks a changed username on each credited listing with a live release or a public summary awaiting replacement. */
   queueAttribution(accountId: string): void {
     const listings = this.sql.exec<{ slug: string }>(`SELECT slug FROM mod_listings WHERE creator = ?
       UNION SELECT v.slug
       FROM mod_approvals a JOIN mod_versions v ON v.id = a.version_id JOIN mod_pipeline p ON p.version_id = v.id
       WHERE a.account_id = ? AND v.status = 'approved'`, accountId, accountId).toArray();
     for (const { slug } of listings) {
-      if (this.publicVersion(this.listing(slug))) this.sql.exec(
+      if (this.publicVersion(this.listing(slug)) || this.sql.exec(
+        "SELECT 1 FROM mod_snapshots WHERE slug = ? AND summary IS NOT NULL", slug).toArray().length) this.sql.exec(
         "INSERT OR REPLACE INTO mod_attribution_pending (account_id, slug) VALUES (?, ?)", accountId, slug);
     }
   }

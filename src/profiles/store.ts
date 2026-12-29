@@ -202,13 +202,17 @@ export class ProfileStore {
     return { ...this.mine(caller, now), publishAttribution: this.market.hasPendingAttribution(id) ? id : undefined };
   }
 
-  /** Erases the profile and resolved reports, preserving a private choice, staff blocks and open reports. */
+  /** Erases the profile and its reports, leaving a private choice and any staff block in force. */
   remove(caller: Caller, now: number): MarketResult {
     const session = this.market.writer(caller, now);
     if ("status" in session) return session;
-    this.sql.exec("DELETE FROM profiles WHERE account_id = ?", session.account.id);
-    this.sql.exec("DELETE FROM profile_reports WHERE account_id = ? AND status = 'resolved'", session.account.id);
-    this.sql.exec("INSERT OR IGNORE INTO profile_deletions (account_id) VALUES (?)", session.account.id);
+    const { id } = session.account;
+    if (this.sql.exec("SELECT 1 FROM profile_reports WHERE account_id = ? AND status = 'open' LIMIT 1", id).toArray().length) {
+      this.market.log(id, "deleted reported profile", id, "The profile had open reports when deleted.", now);
+    }
+    this.sql.exec("DELETE FROM profiles WHERE account_id = ?", id);
+    this.sql.exec("DELETE FROM profile_reports WHERE account_id = ?", id);
+    this.sql.exec("INSERT OR IGNORE INTO profile_deletions (account_id) VALUES (?)", id);
     return this.mine(caller, now);
   }
 
