@@ -2,7 +2,8 @@ import { Validator, type Schema } from "@cfworker/json-schema";
 import fallback from "./catalog.json";
 import schema from "../schema/v1.json";
 
-export type Catalog = typeof fallback;
+type Fallback = typeof fallback;
+export type Catalog = Omit<Fallback, "emotes"> & { emotes: (Fallback["emotes"][number] & { tags?: string[] })[] };
 export const CATALOG_KEY = "cosmetics/catalog.json";
 const MAX_BYTES = 1024 * 1024;
 const TTL_MS = 60_000;

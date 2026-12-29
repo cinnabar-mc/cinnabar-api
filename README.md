@@ -477,7 +477,8 @@ create legacy sources and direct deletes remove all sources for that grant.
 
 On the currently linked Xbox identity, admins and owners
 also get restricted items tagged `founder`; unlinking or losing the role drops them. Contributor membership adds
-restricted items tagged `contributor` to its Xbox account, linked or not. Direct grants are never affected.
+restricted items tagged `contributor` to its Xbox account, linked or not. Restricted emotes use the same tags, and the
+Hub does not relay one its player does not own. Direct grants are never affected.
 The same authenticated workflow can convert an existing complete Contributor grant once with
 `{operation: "import-contributor", xuid}`. Import never changes staff permissions.
 

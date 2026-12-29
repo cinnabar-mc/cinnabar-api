@@ -1619,6 +1619,34 @@ describe("admin role dashboard", () => {
     expect(asked).not.toContain("xuid/Someone");
   });
 
+  it("gives contributors restricted emotes and relays them for nobody else", async () => {
+    const member = "99114", stranger = "99115", watcher = "99116";
+    const emote = { ...catalog.emotes[0]!, id: "fixture:member_dance", free: false, tags: ["contributor"] };
+    await env.COSMETIC_ASSETS.put(CATALOG_KEY, JSON.stringify({ ...catalog, version: catalog.version + 1, emotes: [...catalog.emotes, emote] }));
+    try {
+      fakeProfiles({ [member]: "Member" });
+      await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
+      const owner = await signIn(OWNER, "OreKeeper");
+      expect((await owner.post(path, { action: "grant", gamertag: "Member", reason: "Helped" })).status).toBe(200);
+      const a = await login({ xuid: member }), b = await login({ xuid: stranger }), c = await login({ xuid: watcher });
+      open.push(a.client, b.client, c.client);
+      expect(a.welcome.owned_cosmetics).toContain(emote.id);
+      expect(b.welcome.owned_cosmetics).not.toContain(emote.id);
+      c.client.send({ type: "emote_state", xuids: [member, stranger], emote_id: null, elapsed_ms: 0 });
+      await c.client.lookup([], 1);
+      // The stranger's refused emote never arrives, so the first one seen is the member's.
+      b.client.send({ type: "emote_state", xuids: [watcher], emote_id: emote.id, elapsed_ms: 0 });
+      await b.client.lookup([], 2);
+      a.client.send({ type: "emote_state", xuids: [watcher], emote_id: emote.id, elapsed_ms: 0 });
+      let seen = await c.client.next();
+      while (seen.type !== "emote") seen = await c.client.next();
+      expect(seen).toMatchObject({ xuid: member, emote_id: emote.id });
+    } finally {
+      await env.COSMETIC_ASSETS.delete(CATALOG_KEY);
+      await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
+    }
+  });
+
   it("refuses names it can't confirm and prefers a connected player's signed name", async () => {
     const asked = fakeProfiles({ "99102": "Renamed" }, { OldName: "99102" });
     const owner = await signIn(OWNER, "OreKeeper");
