@@ -1658,6 +1658,18 @@ describe("admin role dashboard", () => {
       expect(await plain.client.next()).toEqual({ type: "lookup_result", id: 1, cinnabar: [xuid, "99015"],
         cinnabar_uuids: [uuid], contributors: [xuid, uuid] });
 
+      // Only a membership that really changed makes the next lookup read the list again.
+      const listReads = await runInDurableObject(hub(), (_: Hub, state) => {
+        const exec = vi.spyOn(state.storage.sql, "exec");
+        return () => exec.mock.calls.filter(([query]) => query === "SELECT xuid FROM contributors").length;
+      });
+      expect((await owner.post(path, { action: "grant", gamertag: "Artist Renamed", reason: "Retry" })).status).toBe(409);
+      expect((await owner.post(path, { action: "revoke", id: 999_999, reason: "Stale" })).status).toBe(404);
+      await hub().setCosmeticEntitlements(OWNER, [contributor.id], true);
+      expect(await hub().importContributor(OWNER)).toEqual({ linked: true, founder: true });
+      expect(await plain.client.lookup([xuid], 5)).toEqual({ type: "lookup_result", id: 5, cinnabar: [xuid], contributors: [xuid] });
+      expect(listReads()).toBe(0);
+
       // A contributor who just left is still reported for a while, and still marked, until the role ends.
       const left = await login({ xuid: "99317" });
       const leftUuid = await identityUuid("99317");
@@ -1669,6 +1681,7 @@ describe("admin role dashboard", () => {
       const answer = { type: "lookup_result", cinnabar: ["99317"], cinnabar_uuids: [leftUuid] };
       plain.client.send({ ...lookup, id: 3 });
       expect(await plain.client.next()).toEqual({ ...answer, id: 3, contributors: ["99317", leftUuid] });
+      expect(listReads()).toBe(1);
       const departed = (await roster(owner)).find(r => r.xuid === "99317")!;
       expect((await owner.post(path, { action: "revoke", id: departed.contributor_id, reason: "Retired" })).status).toBe(200);
       plain.client.send({ ...lookup, id: 4 });

@@ -1050,8 +1050,9 @@ export class MarketplaceStore {
   /** Convert a verified existing collection grant without conferring any staff privilege; true when a website account is linked. */
   importContributor(xuid: string, now: number): boolean {
     const id = this.accountForXbox(xuid);
-    this.contributors = undefined;
-    this.sql.exec("INSERT OR IGNORE INTO contributors (xuid, gamertag) VALUES (?, ?)", xuid, id ? this.xbox(id)!.gamertag : null);
+    const inserted = this.sql.exec("INSERT OR IGNORE INTO contributors (xuid, gamertag) VALUES (?, ?) RETURNING id",
+      xuid, id ? this.xbox(id)!.gamertag : null);
+    if (inserted.toArray().length) this.contributors = undefined;
     this.log("system", "imported contributor", xuid, "Converted direct collection grants", now, true);
     return !!id;
   }
@@ -1116,12 +1117,12 @@ export class MarketplaceStore {
     const change = this.contributorChange(caller, input, now);
     if ("status" in change) return change;
     const { actor, body, reason } = change;
-    this.contributors = undefined;
     if (body.action === "grant") {
       if (!parseGamertag(body.gamertag)) return fail(400, "Enter an Xbox gamertag.");
       if (!player) return fail(404, "Couldn't find that gamertag. Check the spelling, or try again while they're playing Cinnabar.");
       const inserted = this.sql.exec("INSERT OR IGNORE INTO contributors (xuid, gamertag) VALUES (?, ?) RETURNING id", player.xuid, player.gamertag);
       if (!inserted.toArray().length) return fail(409, `${player.gamertag} is already a contributor.`);
+      this.contributors = undefined;
       this.log(actor, "added contributor", `${player.gamertag} (${player.xuid})`, reason, now, true);
       return ok({ gamertag: player.gamertag }, { cosmetics: player.xuid });
     }
@@ -1129,6 +1130,7 @@ export class MarketplaceStore {
     const row = this.sql.exec<{ xuid: string; gamertag: string | null }>(
       "DELETE FROM contributors WHERE id = ? RETURNING xuid, gamertag", body.id).toArray()[0];
     if (!row) return fail(404, "Contributor no longer assigned.");
+    this.contributors = undefined;
     this.log(actor, "removed contributor", row.gamertag ? `${row.gamertag} (${row.xuid})` : row.xuid, reason, now, true);
     return ok({}, { cosmetics: row.xuid });
   }
