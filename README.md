@@ -71,6 +71,7 @@ so reconnecting clients supply their signed identity again.
   Reconnecting or opening another socket does not reset the bucket.
   Results contain `cinnabar` XUID matches and, when UUIDs were requested, `cinnabar_uuids` UUID
   matches. Each result array contains only identifiers from its corresponding request array.
+  `profiles` names the public profiles among those matches, and is absent when there are none.
 - Welcome advertises `lookup_batch_max`, `lookup_bucket_capacity`, `lookup_refill_per_min`,
   `cache_ttl_ms` (120,000), `ping_interval_ms` (30,000), and `reconnect_max_ms` (300,000).
   These fields and `hello.client_build` are optional in v1. Catch-up compares version, then build.
@@ -102,9 +103,10 @@ mod pages, files and revocations are public.
 - Sessions last 30 days. A role change needs a sign-in from the last 10 minutes.
 - `GET /v1/me` returns `{account: {id, username: string | null, email, role, suspended, xbox: {xuid, gamertag} | null} | null,
   library, csrf, game_online}`. Marketplace roles, submissions and libraries belong to account IDs.
-- `POST /v1/me/username` (session + CSRF) chooses a username exactly once and returns the updated `/v1/me` body.
+- `POST /v1/me/username` (session + CSRF) chooses the first username and returns the updated `/v1/me` body;
+  `POST /v1/me/profile/username` can also change it once every 30 days.
   Handles use 3–16 ASCII letters, digits or underscores, preserve case and are unique case-insensitively.
-  Staff/project names are reserved; attempts are limited to five per account per ten minutes. Google names are never stored.
+  Staff, brand and website route names, and spellings that read like them, are reserved; attempts are limited to five per account per ten minutes. Google names are never stored.
 - Link Xbox through the game: `POST /v1/me/xbox/link-code` (session + CSRF) returns `{code, expires_in: 600}`.
   Enter the code in Cinnabar; its authenticated game socket sends `{type: "account_link", code}`.
   The API uses the socket's signed Xbox identity, replies with `account_link_result` and pushes the library.
@@ -217,6 +219,11 @@ Then set the `MARKETPLACE_ORIGIN`, `GOOGLE_CLIENT_ID` and `OWNER_EMAILS` variabl
   are separate from merging the API code.
   See [deployment and recovery](docs/marketplace.md#deployment-and-recovery).
 
+## Public profiles
+
+A profile is opt-in and belongs to a Cinnabar account. The account ID is its stable public ID and the username is its
+handle. [docs/profiles.md](docs/profiles.md) describes the routes, visibility rules, badges and moderation.
+
 ## Privacy
 
 - Unique-user tracking retains one salted account digest per successfully authenticated and admitted
@@ -295,6 +302,12 @@ keep its matching credential in a release environment restricted to release refs
   the XUID, signed gamertag and link time separately. Sessions store only a SHA-256 cookie hash, account ID,
   CSRF token and creation time. Google tokens are never stored or logged. A pending sign-in's random state, PKCE verifier and return address
   are kept only in the browser's encrypted cookie, for at most ten minutes.
+- A saved profile stores its bio, banner, colour, showcased items, visible sections and, while the character section
+  is on, the last outfit worn with presence visible. Nothing is public until the player publishes. Unpublishing hides it
+  on the next read; deleting erases it and the reports quoting it. A staff block and its reason outlive the profile.
+  Reports keep the reporter's account ID, their text, and the handle and bio at the time.
+  A changed username stays held for its old account for 30 days.
+  Public profiles never contain an XUID, gamertag, email, server or online status.
 - The marketplace also keeps:
   - each player's sent mods
   - the reports they file, with their account ID and text

@@ -9,6 +9,7 @@ import { uploadModAsset, downloadModAsset } from "./mod-assets";
 import { isChannel, isModHostRevisionsRequest, isReleaseHookRequest } from "./protocol";
 import { hubFor } from "./routing";
 import { marketplaceRoutes } from "./marketplace/routes";
+import { profileRoutes } from "./profiles/routes";
 import { DEFAULT_HISTORY_RANGE, HISTORY_RANGES, loadHistory, snapshotHistory, type HistoryRange } from "./history-snapshot";
 
 export { Hub } from "./hub";
@@ -190,6 +191,7 @@ async function publishOfficial(body: ModRelease, env: Env): Promise<204 | 403 | 
   return await hubFor(env).publishOfficialModRelease(body) ? 204 : 409;
 }
 
+app.route("/v1", profileRoutes);
 app.route("/v1", marketplaceRoutes);
 
 app.get("/v1/connect", (c) => {

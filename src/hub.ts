@@ -13,6 +13,7 @@ import { signText } from "./marketplace/signing";
 import { reusableRevocations, type SignedRevocations } from "./marketplace/revocations";
 import { PresenceHistory } from "./presence-history";
 import { LoginRewards, type LoginReward } from "./login-rewards";
+import { ProfileStore, handleProfile, type ProfileCall } from "./profiles/store";
 import { count } from "./metrics";
 import { IssuerUnavailable, encodeBase64Url, identityUuid, issuerKeys, verifyProof } from "./identity";
 import {
@@ -112,6 +113,7 @@ export class Hub extends DurableObject<Env> {
   private readonly lookupBudgets = new Map<string, LookupBudget>();
   private cosmeticCatalog: Catalog = catalog;
   private readonly market: MarketplaceStore;
+  private readonly profiles: ProfileStore;
   /** The last signed revocation list, see `reusableRevocations`. */
   private revocationMemo: SignedRevocations | null = null;
   private readonly entitlements = new Map<string, { catalog: Catalog; items: Set<string> }>();
@@ -122,6 +124,16 @@ export class Hub extends DurableObject<Env> {
     this.history = new PresenceHistory(ctx.storage.sql, env.API_CACHE, env.METRICS);
     this.market = ctx.storage.transactionSync(() => new MarketplaceStore(ctx.storage.sql,
       new Set((env.OWNER_EMAILS ?? "").split(",").map(email => email.trim().toLowerCase()).filter(Boolean))));
+    this.profiles = new ProfileStore(ctx.storage.sql, this.market, {
+      // Slot by slot, so losing one item doesn't undress the rest.
+      admit: (xuid, slots) => Object.assign({}, ...Object.entries(slots).map(([slot, item]) =>
+        admitLoadout({ [slot]: item }, id => !!xuid && this.ownedCosmeticIds(xuid).has(id), this.cosmeticCatalog.items))) as typeof slots,
+      wearable: xuid => {
+        const owned = xuid ? this.ownedCosmeticIds(xuid) : new Set<string>();
+        return this.cosmeticCatalog.items.filter(item => item.free || owned.has(item.id)).map(item => item.id);
+      },
+      wearing: xuid => this.visibleOutfit(xuid),
+    });
     this.mods = new ModReleases(ctx.storage.sql);
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS lookup_budgets (
       xuid TEXT PRIMARY KEY, tokens REAL NOT NULL, updated_at INTEGER NOT NULL
@@ -538,6 +550,7 @@ export class Hub extends DurableObject<Env> {
     if (state.visible !== visible) {
       const next = { ...state, visible, emote: visible ? state.emote : undefined };
       this.save(ws, next);
+      this.profiles.recordOutfit(state.xuid);
       if (!visible && state.emote) this.broadcastEmote(next, Date.now());
       if (state.loadout) this.broadcastLoadout(next);
     }
@@ -863,7 +876,31 @@ export class Hub extends DurableObject<Env> {
         ...current, loadout: { type: "loadout", revision: message.revision, slots },
       });
     }
+    this.profiles.recordOutfit(state.xuid);
     this.broadcastLoadout(state);
+  }
+
+  /** The newest outfit any visible connection of this account wears; hidden connections contribute nothing. */
+  private visibleOutfit(xuid: string): Record<string, string | null> | null {
+    return [...(this.byXuid.get(xuid) ?? [])].map(ws => this.sessions.get(ws))
+      .filter((session): session is Ready => session?.stage === "ready" && session.visible)
+      .flatMap(session => session.loadout ?? []).sort((a, b) => b.revision - a.revision)[0]?.slots ?? null;
+  }
+
+  /** Answers one profile request against the current catalog. */
+  async profile(call: ProfileCall): Promise<MarketResult> {
+    this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS);
+    return this.ctx.storage.transactionSync(() => handleProfile(this.profiles, call, Date.now()));
+  }
+
+  /** The XUID behind an identifier a lookup reported; a UUID resolves only while its player is connected. */
+  private xuidOf(identifier: string): string | null {
+    if (!identifier.includes("-")) return identifier;
+    for (const ws of this.byUuid.get(identifier) ?? []) {
+      const session = this.sessions.get(ws);
+      if (session?.stage === "ready") return session.xuid;
+    }
+    return null;
   }
 
   /** Rechecks grants for new state and replay so a revoked grant cannot survive hibernation. */
@@ -931,10 +968,18 @@ export class Hub extends DurableObject<Env> {
       }
       return;
     }
+    const cinnabar = xuids.filter((xuid) => this.isVisible(xuid));
+    const cinnabarUuids = uuids.filter((uuid) => this.isVisible(uuid));
+    // Only players this result already reports, so a missing profile says nothing about anyone else.
+    const profiles = [...cinnabar, ...cinnabarUuids].flatMap((id) => {
+      const xuid = this.xuidOf(id);
+      const handle = xuid && this.profiles.listedHandle(xuid);
+      return handle ? [{ id, handle }] : [];
+    });
     send(ws, {
-      type: "lookup_result", id: lookup.id,
-      cinnabar: xuids.filter((xuid) => this.isVisible(xuid)),
-      ...(lookup.uuids !== undefined ? { cinnabar_uuids: uuids.filter((uuid) => this.isVisible(uuid)) } : {}),
+      type: "lookup_result", id: lookup.id, cinnabar,
+      ...(lookup.uuids !== undefined ? { cinnabar_uuids: cinnabarUuids } : {}),
+      ...(profiles.length ? { profiles } : {}),
     });
   }
 

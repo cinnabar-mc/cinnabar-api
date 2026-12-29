@@ -37,10 +37,23 @@ export function equalHash(a: string, b: string): boolean {
 }
 
 export const USERNAME_RULES = "Use 3–16 ASCII letters, digits or underscores. Staff and project names are reserved.";
-const RESERVED_USERNAMES = new Set(["cinnabar", "admin", "administrator", "moderator", "mod", "staff", "official",
-  "support", "system", "root", "owner", "null", "undefined"]);
+/** Staff titles, other brands, and names the website uses or may use as routes. The project's own name is refused anywhere in a handle. */
+const RESERVED_USERNAMES = new Set(["admin", "administrator", "moderator", "mod", "staff", "official", "support", "system", "root", "owner",
+  "developer", "dev", "contributor", "founder", "team", "help", "security", "null", "undefined", "anonymous",
+  "mojang", "minecraft", "microsoft", "xbox",
+  "about", "account", "api", "app", "clip", "clips", "dashboard", "docs", "download", "downloads", "legal", "login", "logout", "marketplace",
+  "me", "mods", "news", "privacy", "profile", "profiles", "report", "reports", "search", "servers", "settings", "setup", "setups", "shop",
+  "signin", "signout", "signup", "status", "store", "terms", "www"].map(skeleton));
 
-/** Validates a case-preserving ASCII handle, rejecting reserved names case-insensitively. */
+/** Folds the spellings that read alike in a handle: case, underscores and digits standing in for letters. */
+function skeleton(name: string): string {
+  const lookalikes: Record<string, string> = { "0": "o", "1": "i", l: "i", "3": "e", "4": "a", "5": "s", "7": "t" };
+  return name.toLowerCase().replaceAll("_", "").replace(/[01l3457]/g, character => lookalikes[character]!);
+}
+
+/** Validates a case-preserving ASCII handle, rejecting reserved names and spellings that read like them. */
 export function validUsername(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9_]{3,16}$/.test(value) && !RESERVED_USERNAMES.has(value.toLowerCase());
+  if (typeof value !== "string" || !/^[A-Za-z0-9_]{3,16}$/.test(value)) return false;
+  const read = skeleton(value);
+  return !RESERVED_USERNAMES.has(read) && !read.includes(skeleton("cinnabar"));
 }
