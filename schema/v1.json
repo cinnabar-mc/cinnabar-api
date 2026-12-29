@@ -1702,7 +1702,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 48,
-      "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f]*$"
+      "pattern": "^[^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f][^\\x00-\\x1f\\x7f]*$"
     },
     "SetupOptionName": {
       "type": "string",
@@ -1752,7 +1752,7 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 96,
-                "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+                "pattern": "^[^\\x00-\\x1f\\x7f]*$"
               },
               "version": {
                 "type": "string",
@@ -1762,7 +1762,7 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 64,
-                "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+                "pattern": "^[^\\x00-\\x1f\\x7f]*$"
               }
             }
           }
@@ -1781,13 +1781,13 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 80,
-                "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+                "pattern": "^[^\\x00-\\x1f\\x7f]*$"
               },
               "version": {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 64,
-                "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+                "pattern": "^[^\\x00-\\x1f\\x7f]*$"
               },
               "slug": {
                 "type": "string",
@@ -1842,13 +1842,13 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 64,
-                    "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+                    "pattern": "^[^\\x00-\\x1f\\x7f]*$"
                   },
                   "value": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 64,
-                    "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+                    "pattern": "^[^\\x00-\\x1f\\x7f]*$"
                   }
                 }
               }
@@ -1896,13 +1896,13 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 64,
-                    "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+                    "pattern": "^[^\\x00-\\x1f\\x7f]*$"
                   },
                   "value": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 64,
-                    "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+                    "pattern": "^[^\\x00-\\x1f\\x7f]*$"
                   }
                 }
               }
@@ -1968,13 +1968,13 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 64,
-                    "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+                    "pattern": "^[^\\x00-\\x1f\\x7f]*$"
                   },
                   "value": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 64,
-                    "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+                    "pattern": "^[^\\x00-\\x1f\\x7f]*$"
                   }
                 }
               }
