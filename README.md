@@ -90,8 +90,9 @@ Both feeds start empty. Staff edits commit to Hub SQLite with a `staff_audit` en
 and publish immediately. A 503 reporting a saved edit means the minute job will retry.
 It also publishes schedule changes. No Worker deployment is needed.
 
-The following routes use the marketplace website session, origin and CSRF checks.
-GET lists the records. POST replaces the record with the supplied ID.
+These routes use the marketplace website session, origin and CSRF checks. All writes,
+including image uploads, require a sign-in within the last ten minutes. GET lists
+records, including scheduled news. POST replaces the record with the supplied ID.
 
 | Staff route | Permission and body |
 | --- | --- |
@@ -105,9 +106,10 @@ remove a record. Admins upload raw PNG, JPEG or WebP bytes (up to 1 MiB) to
 `POST /v1/staff/servers/assets`. Use the returned `sha256` for `icon` or `banner`.
 Uploaded art is public by digest. Never upload confidential material.
 
-Times other than `publishedAt` are Unix milliseconds. Placements include their start,
-exclude their end and sort by ascending position then server ID. Only active
-relationships reach the public snapshot. Clients receive `{type:"servers_changed",revision}`
+The minute job adds scheduled news to the public feed once `publishedAt` arrives.
+Other times are Unix milliseconds. Placements include their start, exclude their
+end and sort by ascending position then server ID. Only owners see placement audit
+records. Only active relationships reach the public snapshot. Clients receive `{type:"servers_changed",revision}`
 after publication. If a cached response has an older revision, retry after 60 seconds.
 Allow about two minutes for the schedule job and edge caches.
 
@@ -459,7 +461,10 @@ table holds direct `(xuid,item_id)` grants. Each grant in `cosmetic_entitlement_
 names its kind and reference, such as a login window's start time or an order ID.
 Insert and delete sources to update ownership. A grant lasts until its last source
 is removed. Historical rows retain a legacy source with unknown grant time because
-old claims cannot distinguish overlapping grants. On the currently linked Xbox identity, admins and owners
+old claims cannot distinguish overlapping grants. During a rollback, direct inserts
+create legacy sources and direct deletes remove all sources for that grant.
+
+On the currently linked Xbox identity, admins and owners
 also get restricted items tagged `founder`; unlinking or losing the role drops them. Contributor membership adds
 restricted items tagged `contributor` to its Xbox account, linked or not. Direct grants are never affected.
 The same authenticated workflow can convert an existing complete Contributor grant once with

@@ -225,6 +225,8 @@ it("preserves ambiguous historical grants and never backfills new claims on a se
   const stub = env.HUB.get(env.HUB.idFromName("legacy-grants"));
   await runInDurableObject(stub, (_, state) => {
     const sql = state.storage.sql;
+    sql.exec("DROP TRIGGER IF EXISTS legacy_entitlement_grant");
+    sql.exec("DROP TRIGGER IF EXISTS legacy_entitlement_revoke");
     sql.exec("DROP TABLE IF EXISTS cosmetic_entitlement_sources");
     sql.exec("INSERT INTO cosmetic_entitlements VALUES ('legacy', ?)", rewardItem.id);
     sql.exec("INSERT INTO cosmetic_login_reward_claims VALUES ('legacy', ?)", rewardItem.id);
@@ -233,5 +235,36 @@ it("preserves ambiguous historical grants and never backfills new claims on a se
     expect(rewards.claim("new", 1000)).toBe(true);
     expect(new LoginRewards(state.storage).stop(rewardItem.id)).toEqual(["new"]);
     expect(sql.exec("SELECT xuid FROM cosmetic_entitlements WHERE item_id = ?", rewardItem.id).toArray()).toEqual([{ xuid: "legacy" }]);
+  });
+});
+
+it("lets an admin revoke a direct grant made by a rolled-back Worker", async () => {
+  await publish();
+  await runInDurableObject(hub(), async (_, state) => {
+    state.storage.sql.exec("INSERT OR IGNORE INTO cosmetic_entitlements VALUES ('901', ?)", rewardItem.id);
+    const restored = new Hub(state, env);
+    expect(await restored.setCosmeticEntitlements("901", [rewardItem.id], false)).toEqual([]);
+  });
+});
+
+it("lets an admin re-grant after a rolled-back Worker deletes ownership directly", async () => {
+  await publish();
+  await hub().setCosmeticEntitlements("902", [rewardItem.id], true);
+  await runInDurableObject(hub(), async (_, state) => {
+    state.storage.sql.exec("DELETE FROM cosmetic_entitlements WHERE xuid = '902' AND item_id = ?", rewardItem.id);
+    const restored = new Hub(state, env);
+    expect(await restored.setCosmeticEntitlements("902", [rewardItem.id], true)).toContain(rewardItem.id);
+  });
+});
+
+it("keeps a rolled-back Worker's manual grant when a later login campaign stops", async () => {
+  await runInDurableObject(hub(), (_, state) => {
+    const sql = state.storage.sql;
+    sql.exec("INSERT OR IGNORE INTO cosmetic_entitlements VALUES ('903', ?)", rewardItem.id);
+    const rewards = new LoginRewards(state.storage);
+    rewards.start(rewardItem.id, 1000);
+    expect(rewards.claim("903", 1000)).toBe(true);
+    expect(rewards.stop(rewardItem.id)).toEqual([]);
+    expect(sql.exec("SELECT xuid FROM cosmetic_entitlements WHERE item_id = ?", rewardItem.id).toArray()).toEqual([{ xuid: "903" }]);
   });
 });

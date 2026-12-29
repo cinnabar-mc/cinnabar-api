@@ -256,3 +256,17 @@ it.each(["servers", "news"] as const)("serves and revalidates %s snapshots witho
   expect(await empty.json()).toEqual(feed === "servers" ? { ...data, revision: 0 } : data);
   expect(get).not.toHaveBeenCalled();
 });
+
+it("caches missing server images by valid digest for ten seconds", async () => {
+  const path = "/v1/servers/assets/" + "a".repeat(64);
+  const read = vi.spyOn(env.API_CACHE, "get");
+  const put = vi.spyOn(edge, "put");
+  for (const suffix of ["", "?ignored=1"]) {
+    const response = await request(path + suffix);
+    expect(response.status).toBe(404);
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=10");
+  }
+  expect((await request("/v1/servers/assets/invalid")).headers.get("Cache-Control")).toBeNull();
+  expect(read).toHaveBeenCalledOnce();
+  expect(put).toHaveBeenCalledOnce();
+});

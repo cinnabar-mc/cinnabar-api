@@ -42,9 +42,20 @@ export class News {
     return this.sql.exec("DELETE FROM launcher_news WHERE id = ?", id).rowsWritten > 0;
   }
 
-  /** Editors can retrieve older items outside the public feed. */
-  list(staff = false) {
-    const rows = this.sql.exec<{ story: string }>("SELECT story FROM launcher_news ORDER BY published_at DESC, id LIMIT ?", staff ? -1 : limit);
+  /** Editors can retrieve older and scheduled items outside the public feed. */
+  list() {
+    const rows = this.sql.exec<{ story: string }>("SELECT story FROM launcher_news ORDER BY published_at DESC, id");
     return { items: rows.toArray().map(row => JSON.parse(row.story) as Story) };
+  }
+
+  /** Returns the newest public stories and the next instant the feed can change without an edit. */
+  snapshot(now: number) {
+    const cutoff = new Date(now).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const rows = this.sql.exec<{ story: string }>(`SELECT story FROM launcher_news WHERE published_at <= ?
+      ORDER BY published_at DESC, id LIMIT ?`, cutoff, limit);
+    const items = rows.toArray().map(row => JSON.parse(row.story) as Story);
+    const { next } = this.sql.exec<{ next: string | null }>(
+      "SELECT MIN(published_at) AS next FROM launcher_news WHERE published_at > ?", cutoff).one();
+    return { data: { items }, next: next === null ? null : Date.parse(next) };
   }
 }

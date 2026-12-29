@@ -1,4 +1,4 @@
-import { env } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { beforeAll, expect, it, vi } from "vitest";
 import { Hub } from "../src/hub";
@@ -192,4 +192,41 @@ it("lets only an owner configure Popular, without skipping the shadow period", a
   expect(await (await owner("popular")).json()).toMatchObject({ popular_public_enabled: true });
   expect(await (await published("servers")).json()).toMatchObject({ popular: [] });
   expect((await owner("popular", { popular_public_enabled: false })).status).toBe(200);
+});
+
+it("rejects stale editorial writes for both admins and owners while keeping their reads", async () => {
+  const admin = await editor("admin", 600_000), owner = await editor("owner", 600_000);
+  expect((await admin("servers")).status).toBe(200);
+  expect((await owner("placements")).status).toBe(200);
+  expect((await admin("servers", server)).status).toBe(401);
+  expect((await owner("placements", {})).status).toBe(401);
+  expect((await owner("placements/islands/delete", {})).status).toBe(401);
+  expect((await owner("popular", { popular_public_enabled: true })).status).toBe(401);
+});
+
+it("checks session, role, CSRF and sign-in age before reading an oversized image", async () => {
+  const oversized = new Uint8Array(1_048_577);
+  const path = "servers/assets";
+  const admin = await editor(), moderator = await editor("moderator"), stale = await editor("admin", 600_000);
+  expect((await exports.default.fetch("https://api.test/v1/staff/" + path, { method: "POST", body: oversized })).status).toBe(401);
+  expect((await admin(path, oversized, { Cookie: "__Host-cinnabar_session=unrecognized" })).status).toBe(401);
+  expect((await moderator(path, oversized)).status).toBe(403);
+  expect((await admin(path, oversized, { "X-Cinnabar-CSRF": "wrong" })).status).toBe(403);
+  expect((await stale(path, oversized)).status).toBe(401);
+  expect((await admin(path, oversized)).status).toBe(413);
+});
+
+it("shows placement audit records only to owners while retaining ordinary directory audit records for admins", async () => {
+  const owner = await editor("owner"), admin = await editor();
+  const id = "scheduled-partner";
+  expect((await admin("servers", { ...server, id })).status).toBe(200);
+  expect((await owner("placements", { server_id: id, relationship: "partner", position: 0,
+    starts_at: Date.now() + 60_000, ends_at: Date.now() + 120_000, enabled: true })).status).toBe(200);
+  expect((await owner("placements/" + id + "/delete", {})).status).toBe(200);
+  const actions = async (user: typeof owner) => {
+    const entries = await (await user("audit")).json() as { action: string; target: string }[];
+    return entries.filter(row => row.target === id).map(row => row.action);
+  };
+  expect(await actions(owner)).toEqual(["delete placements", "save placements", "save servers"]);
+  expect(await actions(admin)).toEqual(["save servers"]);
 });

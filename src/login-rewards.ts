@@ -14,19 +14,26 @@ export class LoginRewards {
       xuid TEXT NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY (xuid, item_id)
     )`);
     storage.transactionSync(() => {
-      if (sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cosmetic_entitlement_sources'").toArray().length) return;
-      sql.exec(`CREATE TABLE cosmetic_entitlement_sources (
-        xuid TEXT NOT NULL, item_id TEXT NOT NULL, source_kind TEXT NOT NULL, source_ref TEXT NOT NULL,
-        granted_at INTEGER, PRIMARY KEY (xuid, item_id, source_kind, source_ref)
-      )`);
-      sql.exec("CREATE INDEX cosmetic_campaign ON cosmetic_entitlement_sources(item_id, source_kind, source_ref)");
-      // Historical claims cannot distinguish reward-only ownership from a pre-existing grant.
-      sql.exec(`INSERT INTO cosmetic_entitlement_sources SELECT xuid, item_id, 'legacy', '', NULL FROM cosmetic_entitlements`);
-      sql.exec(`CREATE TRIGGER grant_entitlement AFTER INSERT ON cosmetic_entitlement_sources
-        BEGIN INSERT OR IGNORE INTO cosmetic_entitlements VALUES (NEW.xuid, NEW.item_id); END`);
-      sql.exec(`CREATE TRIGGER revoke_entitlement AFTER DELETE ON cosmetic_entitlement_sources
-        WHEN NOT EXISTS (SELECT 1 FROM cosmetic_entitlement_sources WHERE xuid = OLD.xuid AND item_id = OLD.item_id)
-        BEGIN DELETE FROM cosmetic_entitlements WHERE xuid = OLD.xuid AND item_id = OLD.item_id; END`);
+      if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cosmetic_entitlement_sources'").toArray().length) {
+        sql.exec(`CREATE TABLE cosmetic_entitlement_sources (
+          xuid TEXT NOT NULL, item_id TEXT NOT NULL, source_kind TEXT NOT NULL, source_ref TEXT NOT NULL,
+          granted_at INTEGER, PRIMARY KEY (xuid, item_id, source_kind, source_ref)
+        )`);
+        sql.exec("CREATE INDEX cosmetic_campaign ON cosmetic_entitlement_sources(item_id, source_kind, source_ref)");
+        // Historical claims cannot distinguish reward-only ownership from a pre-existing grant.
+        sql.exec(`INSERT INTO cosmetic_entitlement_sources SELECT xuid, item_id, 'legacy', '', NULL FROM cosmetic_entitlements`);
+        sql.exec(`CREATE TRIGGER grant_entitlement AFTER INSERT ON cosmetic_entitlement_sources
+          BEGIN INSERT OR IGNORE INTO cosmetic_entitlements VALUES (NEW.xuid, NEW.item_id); END`);
+        sql.exec(`CREATE TRIGGER revoke_entitlement AFTER DELETE ON cosmetic_entitlement_sources
+          WHEN NOT EXISTS (SELECT 1 FROM cosmetic_entitlement_sources WHERE xuid = OLD.xuid AND item_id = OLD.item_id)
+          BEGIN DELETE FROM cosmetic_entitlements WHERE xuid = OLD.xuid AND item_id = OLD.item_id; END`);
+      }
+      // Older Workers write ownership directly during rollback. Mirror only grants without a source.
+      sql.exec(`CREATE TRIGGER IF NOT EXISTS legacy_entitlement_grant AFTER INSERT ON cosmetic_entitlements
+        WHEN NOT EXISTS (SELECT 1 FROM cosmetic_entitlement_sources WHERE xuid = NEW.xuid AND item_id = NEW.item_id)
+        BEGIN INSERT INTO cosmetic_entitlement_sources VALUES (NEW.xuid, NEW.item_id, 'legacy', '', NULL); END`);
+      sql.exec(`CREATE TRIGGER IF NOT EXISTS legacy_entitlement_revoke AFTER DELETE ON cosmetic_entitlements
+        BEGIN DELETE FROM cosmetic_entitlement_sources WHERE xuid = OLD.xuid AND item_id = OLD.item_id; END`);
     });
     this.rewards = new Map(sql.exec<LoginReward>("SELECT item_id, starts_at, ends_at FROM cosmetic_login_rewards")
       .toArray().map((reward) => [reward.item_id, reward]));

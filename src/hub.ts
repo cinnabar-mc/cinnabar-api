@@ -700,6 +700,7 @@ export class Hub extends DurableObject<Env> {
       if (gamertag) call = { ...call, player: this.connectedPlayer(ready => sameGamertag(ready.displayName, gamertag)) ?? await findPlayer(gamertag) };
     }
     const result = this.ctx.storage.transactionSync(() => handle(this.market, call, Date.now()));
+    if (call.op === "audit" && result.status === 200) result.body = this.editorial.visibleAudit(call, result.body, Date.now());
     if (call.op === "roles" && result.status === 200) await this.nameContributors(result.body as RoleRow[]);
     if ((call.op === "me" || call.op === "username") && result.status === 200) {
       const account = (result.body as { account: { xbox: { xuid: string } | null } | null }).account;

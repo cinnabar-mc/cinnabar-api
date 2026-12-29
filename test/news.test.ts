@@ -47,14 +47,15 @@ it("publishes, replaces and pulls the newest twenty news items and audits the ed
 });
 
 /** Uses an isolated Hub to control when R2 completes each editorial write. */
-async function withPublisher(test: (save: (title: string) => ReturnType<Hub["editorialRequest"]>, state: DurableObjectState) => Promise<void>) {
+async function withPublisher(test: (save: (title: string, changes?: Partial<typeof item>) => ReturnType<Hub["editorialRequest"]>, state: DurableObjectState) => Promise<void>) {
   const stub = env.HUB.get(env.HUB.newUniqueId());
   await runInDurableObject(stub, async (_, state) => {
     const publisher = new Hub(state, env);
     const session = crypto.randomUUID(), csrf = crypto.randomUUID();
     await publisher.marketplace({ op: "signin", newSession: session, newCsrf: csrf,
       identity: { provider: "google", email: env.OWNER_EMAILS!, email_verified: true, subject: "staff" } });
-    const save = (title: string) => publisher.editorialRequest({ action: "save", section: "news", session, csrf, body: { ...item, title } });
+    const save = (title: string, changes?: Partial<typeof item>) =>
+      publisher.editorialRequest({ action: "save", section: "news", session, csrf, body: { ...item, title, ...changes } });
     expect((await save("Original")).status).toBe(200);
     await test(save, state);
   });
@@ -96,4 +97,43 @@ it("recovers a saved edit on the first cron after a failed write and hibernation
       expect(spy).not.toHaveBeenCalled();
     } finally { spy.mockRestore(); }
   });
+});
+
+it("keeps future news out of R2 until its exact publication time, including after a restart", async () => {
+  await withPublisher(async (save, state) => {
+    const due = Math.ceil(Date.now() / 1000) * 1000 + 60_000;
+    const scheduled = { ...item, id: "scheduled", title: "Upcoming", publishedAt: new Date(due).toISOString().replace(".000", "") };
+    const original = { ...item, title: "Original" };
+    expect((await save(scheduled.title, scheduled)).status).toBe(200);
+    expect(await (await published("news")).json()).toEqual({ items: [original] });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(due - 1);
+    try {
+      const restored = new Hub(state, env);
+      await restored.maintainEditorial();
+      expect(await (await published("news")).json()).toEqual({ items: [original] });
+      clock.mockReturnValue(due);
+      await restored.maintainEditorial();
+      expect(await (await published("news")).json()).toEqual({ items: [scheduled, original] });
+    } finally { clock.mockRestore(); }
+  });
+});
+
+it("lets staff edit and pull scheduled news while the public feed stays unchanged", async () => {
+  const admin = await editor();
+  const scheduled = { ...item, id: "scheduled-draft", publishedAt: "2099-01-01T00:00:00Z" };
+  expect((await admin("news", scheduled)).status).toBe(200);
+  expect(await (await admin("news")).json()).toMatchObject({ items: expect.arrayContaining([scheduled]) });
+  expect(await (await published("news")).text()).not.toContain(scheduled.id);
+  expect((await admin("news", { ...scheduled, publishedAt: "2026-01-02T00:00:00Z" })).status).toBe(200);
+  expect(await (await published("news")).text()).toContain(scheduled.id);
+  expect((await admin("news", scheduled)).status).toBe(200);
+  expect(await (await published("news")).text()).not.toContain(scheduled.id);
+  expect((await admin("news/scheduled-draft/delete", {})).status).toBe(200);
+});
+
+it("requires a fresh sign-in to publish or pull news but still allows reads", async () => {
+  const stale = await editor("admin", 600_000);
+  expect((await stale("news")).status).toBe(200);
+  expect((await stale("news", item)).status).toBe(401);
+  expect((await stale("news/update/delete", {})).status).toBe(401);
 });

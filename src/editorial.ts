@@ -1,3 +1,4 @@
+import { MINUTE_MS } from "./history-snapshot";
 import { sha256Base64Url } from "./marketplace/auth";
 import { managesStaff, type Actor } from "./marketplace/policy";
 import type { Caller, MarketplaceStore, MarketResult } from "./marketplace/store";
@@ -12,8 +13,11 @@ export type EditorialCall = Caller & (
   | { action: "list"; section: Section }
   | { action: "save"; section: Section; body: unknown }
   | { action: "delete"; section: "news" | "placements"; id: string }
+  | { action: "upload-auth"; section: "servers" }
   | { action: "upload"; section: "servers"; bytes: Uint8Array }
 );
+const EDITORIAL_SIGN_IN_MS = 10 * MINUTE_MS;
+const placementActions = { save: "save placements", delete: "delete placements" };
 const settings = validatorFor("PopularSettings");
 const idSchema = validatorFor("EditorialId");
 
@@ -53,15 +57,28 @@ export class Editorial {
     if (!account) return error(401, "Sign in first.");
     if (!managesStaff(account) || ((call.section === "placements" || call.section === "popular") && account.role !== "owner"))
       return error(403, "Insufficient role.");
-    if (call.action !== "list" && (!call.csrf || call.csrf !== csrf)) return error(403, "Refresh the page and try again.");
+    if (call.action !== "list") {
+      if (!call.csrf || call.csrf !== csrf) return error(403, "Refresh the page and try again.");
+      if (!call.session || !this.sql.exec("SELECT 1 FROM web_sessions WHERE id_hash = ? AND created_at > ?",
+        call.session, now - EDITORIAL_SIGN_IN_MS).toArray().length) return error(401, "Sign in again before editing.");
+    }
     return account;
   }
 
-  /** Staff reads see unpublished schedules only on the owner routes. */
+  /** The general staff log includes admin-visible entries, but placement activity is owner-only. */
+  visibleAudit(caller: Caller, body: unknown, now: number) {
+    const entries = body as { action: string }[];
+    const visible = entries.filter(row => row.action !== placementActions.save && row.action !== placementActions.delete);
+    if (visible.length === entries.length) return entries;
+    const actor = this.authorize({ ...caller, action: "list", section: "placements" }, now);
+    return "status" in actor ? visible : entries;
+  }
+
+  /** Staff lists include scheduled records before they appear in public snapshots. */
   private list(section: Section): MarketResult {
     const popular = this.directory.popular;
     switch (section) {
-      case "news": return { status: 200, body: this.news.list(true) };
+      case "news": return { status: 200, body: this.news.list() };
       case "servers": return { status: 200, body: { servers: this.directory.list() } };
       case "placements": return { status: 200, body: { placements: this.directory.schedules() } };
       case "popular": return { status: 200, body: { ...popular.settings(), preview: popular.preview() } };
@@ -117,6 +134,7 @@ export class Editorial {
     const now = Date.now(), actor = this.authorize(call, now);
     if ("status" in actor) return actor;
     if (call.action === "list") return this.list(call.section);
+    if (call.action === "upload-auth") return { status: 200, body: {} };
     if (call.action === "upload") return this.upload(actor, call.bytes);
     const feed = call.section === "news" ? "news" : "servers";
     const result = this.storage.transactionSync(() => {
@@ -130,7 +148,8 @@ export class Editorial {
         if (!id) return error(400, "Invalid editorial record.");
         target = id;
       }
-      this.audit(actor, `${call.action} ${call.section}`, target, now);
+      const action = call.section === "placements" ? placementActions[call.action] : `${call.action} ${call.section}`;
+      this.audit(actor, action, target, now);
       this.sql.exec("UPDATE editorial_publication SET generation = generation + 1, next_at = 0 WHERE feed = ?", feed);
       return { status: 200, body: { id: target } };
     });
@@ -154,8 +173,9 @@ export class Editorial {
       "SELECT generation, fingerprint FROM editorial_publication WHERE feed = ? AND next_at <= ?", feed, now).toArray()[0];
     if (!row) return;
     const servers = feed === "servers";
-    const next = servers ? this.directory.nextChange(now) : null;
-    const data = servers ? this.directory.snapshot(now) : this.news.list();
+    const { data, next } = servers
+      ? { data: this.directory.snapshot(now), next: this.directory.nextChange(now) }
+      : this.news.snapshot(now);
     const fingerprint = await sha256Base64Url(JSON.stringify(data));
     let revision: number | undefined;
     if (fingerprint !== row.fingerprint) {

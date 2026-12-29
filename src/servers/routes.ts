@@ -30,7 +30,7 @@ editorialRoutes.get("/servers/assets/:hash", revalidateCatalog, publicCache("pub
   const hash = c.req.param("hash");
   if (!/^[a-f0-9]{64}$/.test(hash)) return c.notFound();
   const image = await c.env.API_CACHE.get(imageKey(hash));
-  if (!image) return c.notFound();
+  if (!image) return c.body(null, 404, { "Cache-Control": "public, max-age=10" });
   return c.body(image.body, 200, {
     "Content-Type": image.httpMetadata!.contentType!, ETag: `"${hash}"`,
     "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; sandbox",
@@ -53,6 +53,8 @@ for (const section of ["news", "placements"] as const) {
   editorialRoutes.post(`/staff/${section}/:id/delete`, c => staff(c, { action: "delete", section, id: c.req.param("id") }));
 }
 editorialRoutes.post("/staff/servers/assets", async c => {
+  const authorized = await staff(c, { action: "upload-auth", section: "servers" });
+  if (!authorized.ok) return authorized;
   let bytes: Uint8Array;
   try { bytes = await readLimited(c.req.raw, MAX_IMAGE_BYTES); }
   catch { return reply(c, { status: 413, body: { error: "Image exceeds 1 MiB." } }); }
