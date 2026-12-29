@@ -2,6 +2,7 @@ import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test"
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import worker from "../src/index";
+import { snapshotKey } from "../src/editorial";
 import { CATALOG_KEY, loadCatalog } from "../src/catalog-store";
 import { catalog } from "../src/cosmetics";
 
@@ -223,4 +224,49 @@ it("briefly caches a missing marketplace listing", async () => {
   }
   expect(hub).toHaveBeenCalledTimes(1);
   expect(put).toHaveBeenCalledTimes(1);
+});
+
+it.each(["servers", "news"] as const)("serves and revalidates %s snapshots without Hub access", async (feed) => {
+  const key = snapshotKey(feed);
+  const data = feed === "news" ? { items: [] } : { revision: 12, servers: [], placements: [], popular: [] };
+  const object = await env.API_CACHE.put(key, JSON.stringify(data));
+  const path = "/v1/" + feed;
+  const get = vi.spyOn(env.HUB, "get").mockImplementation(() => { throw new Error("Hub unavailable"); });
+  const read = vi.spyOn(env.API_CACHE, "get");
+  const first = await request(path);
+  expect(first.status).toBe(200);
+  const etag = first.headers.get("ETag")!;
+  expect(etag).toBe(object!.httpEtag);
+  expect(first.headers.get("Cache-Control")).toBe("public, max-age=60");
+  const bytes = await first.text();
+  expect(JSON.parse(bytes)).toEqual(data);
+  expect(await (await request(path + "?ignored=yes")).text()).toBe(bytes);
+  const conditional = { headers: { "If-None-Match": "W/" + etag } };
+  expect((await request(path, conditional)).status).toBe(304);
+  expect(read).toHaveBeenCalledTimes(1);
+  await edge.delete(origin + path);
+  expect((await request(path, conditional)).status).toBe(304);
+  expect(read).toHaveBeenCalledTimes(2);
+  await edge.delete(origin + path);
+  read.mockRejectedValueOnce(new Error("R2 outage"));
+  expect((await request(path)).status).toBe(503);
+  await env.API_CACHE.delete(key);
+  const empty = await request(path, conditional);
+  expect(empty.status).toBe(200);
+  expect(await empty.json()).toEqual(feed === "servers" ? { ...data, revision: 0 } : data);
+  expect(get).not.toHaveBeenCalled();
+});
+
+it("caches missing server images by valid digest for ten seconds", async () => {
+  const path = "/v1/servers/assets/" + "a".repeat(64);
+  const read = vi.spyOn(env.API_CACHE, "get");
+  const put = vi.spyOn(edge, "put");
+  for (const suffix of ["", "?ignored=1"]) {
+    const response = await request(path + suffix);
+    expect(response.status).toBe(404);
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=10");
+  }
+  expect((await request("/v1/servers/assets/invalid")).headers.get("Cache-Control")).toBeNull();
+  expect(read).toHaveBeenCalledOnce();
+  expect(put).toHaveBeenCalledOnce();
 });

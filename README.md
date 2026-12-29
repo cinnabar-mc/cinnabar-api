@@ -15,6 +15,9 @@ messages against it.
 | `GET /v1/users/count` | Public `{"unique":0}` total of verified accounts since tracking was deployed. Deduplicates reconnects and devices, includes visibility-off accounts, and persists after disconnects and restarts. Allows cross-origin reads and caching for 60 seconds; no historical backfill. |
 | `GET /v1/presence/players` | Private `{"names":[]}` list of verified names for those same online accounts. Requires a bearer token matching the `PRESENCE_READ_SECRET` Worker secret; never cached or exposed through CORS. |
 | `GET /v1/presence/history?range=24h` | Public anonymous player-count history. Ranges: `24h` (one minute), `7d` (ten minutes), `30d` (one hour). Allows cross-origin reads and caching for 60 seconds. |
+| `GET /v1/servers` | Reviewed destinations, up to three active placements, Popular IDs and a revision. |
+| `GET /v1/servers/assets/:sha256` | Server icon or banner by lowercase SHA-256. |
+| `GET /v1/news` | Launcher news as `{items}`, newest first, at most 20 stories. |
 | `POST /v1/releases` | Release hook. `Authorization: Bearer <RELEASE_HOOK_SECRET>`, body `{"channel","version","build"}`; records and broadcasts only a newer (version, build) pair. Repeats and older records are no-ops. Omitted v1 builds mean zero. |
 | `POST /v1/mod/host-revisions` | Requires `RELEASE_HOOK_SECRET`. Body `{"channel","mod_api_revisions"}`, sent after each published host build, replaces that channel's supported mod API revisions, even for a re-run of an older build. |
 | `POST /v1/mod/releases` | Requires a dedicated `MOD_RELEASE_HOOK_SECRET` bearer credential; the native release-hook credential is rejected. Publishes `{manifest, download_url}` for an immutable stable mod version. Identical retries return 204; changed metadata for that package/version returns 409. |
@@ -28,6 +31,8 @@ Public GET responses use the Cloudflare Cache API with lifetimes declared beside
 
 | Route | Cache lifetime |
 | --- | --- |
+| `/v1/servers`, `/v1/news` | 60 seconds with ETag revalidation |
+| `/v1/servers/assets/:sha256` | One year, immutable |
 | `/v1/health` | 60 seconds |
 | `/v1/downloads/count` | 300 seconds |
 | `/v1/presence/count` | 30 seconds |
@@ -77,6 +82,43 @@ so reconnecting clients supply their signed identity again.
   Release messages are hints; clients still verify the signed update manifest.
 - Issuer keys: cached for an hour, with at most one refresh attempt per 60 s, including unknown `kid`s
   and failures. Sessions remain authenticated after the original token expires.
+
+## Server directory and launcher news
+
+Public reads use the edge cache and `API_CACHE` R2, without calling the Hub.
+Both feeds start empty. Staff edits commit to Hub SQLite with a `staff_audit` entry
+and publish immediately. A 503 reporting a saved edit means the minute job will retry.
+It also publishes schedule changes. No Worker deployment is needed.
+
+These routes use the marketplace website session, origin and CSRF checks. All writes,
+including image uploads, require a sign-in within the last ten minutes. GET lists
+records, including scheduled news. POST replaces the record with the supplied ID.
+
+| Staff route | Permission and body |
+| --- | --- |
+| `/v1/staff/news` | Admin. Send a `NewsItem` with `id`, `title`, `summary`, HTTPS `url`, UTC `publishedAt` to the second, optional HTTPS `imageUrl` and `tag`. |
+| `/v1/staff/servers` | Admin. Send a `ServerEntry` plus boolean `enabled`. Disable a listing to withdraw it. `created_at` and `updated_at` are read-only. |
+| `/v1/staff/placements` | Owner. Send a `PlacementEdit` with `server_id`, `relationship` (paid, partner or pick), `position`, `starts_at`, `ends_at` and `enabled`. One slot per server. |
+| `/v1/staff/popular` | Owner. GET includes a private preview and `shadow_until`. POST takes `{popular_public_enabled: boolean}`. |
+
+POST to `/v1/staff/news/:id/delete` or `/v1/staff/placements/:server_id/delete` to
+remove a record. Admins upload raw PNG, JPEG or WebP bytes (up to 1 MiB) to
+`POST /v1/staff/servers/assets`. Use the returned `sha256` for `icon` or `banner`.
+Uploaded art is public by digest. Never upload confidential material.
+
+The minute job adds scheduled news to the public feed once `publishedAt` arrives.
+Other times are Unix milliseconds. Placements include their start, exclude their
+end and sort by ascending position then server ID. Only owners see placement audit
+records. Only active relationships reach the public snapshot. Clients receive `{type:"servers_changed",revision}`
+after publication. If a cached response has an older revision, retry after 60 seconds.
+Allow about two minutes for the schedule job and edge caches.
+
+Popular stays private for at least 14 days and until an owner opts in. The last
+seven complete UTC days count, including zero days. A server needs ten distinct
+accounts on at least four days. Each day's contribution is capped at three times
+the seven-day median and weighted by 0.8 for each day back from yesterday.
+With fewer than five qualifying enabled servers, `popular` is empty. Otherwise
+it contains up to eight IDs in score order. Counts and scores stay private.
 
 ## Mod marketplace
 
@@ -283,7 +325,16 @@ keep its matching credential in a release environment restricted to release refs
   admission-hash salt. Pending handshake attachments contain a salted hash of their IPv4 address
   or IPv6 /64, removed on authentication or close. In-memory counters rebuild from these hashes
   on wake. Raw IP addresses are used only to compute the hash during admission.
-- Server addresses are not sent, but submitted roster XUIDs can reveal who shares a server.
+- Clients match destinations locally and may send `{type:"server_play",server:"directory-id",placed:false}`
+  after authentication. Send `server:null` when leaving or playing elsewhere. Only a reviewed
+  ID and dwell timing live on the open socket. Hiding, leaving or disconnecting clears the
+  signal. Hidden, stale and placement-driven sessions (`placed:true`) earn no credit.
+- After ten continuous minutes on a visible socket within the UTC day, the Hub counts
+  at most one credit per account and server, across up to three servers per day.
+  It stores the directory ID with a daily salted account digest for deduplication.
+  Day rollover deletes the salt and digests. Only daily server totals survive for
+  35 completed days. No raw player addresses or account IDs enter this ledger.
+- Clients never report server addresses, but submitted roster XUIDs can reveal who shares a server.
   Player data is not logged. Analytics Engine receives only fixed event labels and counts for
   admission refusals, authentication failures, overload closes, lookups, history storage work,
   publication failures and cache failures, with no identifiers
@@ -406,7 +457,14 @@ A visibility or nearby change may repeat the same revision. Emotes keep their ow
 lease and no longer carry cosmetic state; `hat_id` and `cosmetic` are removed.
 
 Free catalog items are owned by everyone. The Hub SQL `cosmetic_entitlements`
-table holds direct `(xuid,item_id)` grants. On the currently linked Xbox identity, admins and owners
+table holds direct `(xuid,item_id)` grants. Each grant in `cosmetic_entitlement_sources`
+names its kind and reference, such as a login window's start time or an order ID.
+Insert and delete sources to update ownership. A grant lasts until its last source
+is removed. Historical rows retain a legacy source with unknown grant time because
+old claims cannot distinguish overlapping grants. During a rollback, direct inserts
+create legacy sources and direct deletes remove all sources for that grant.
+
+On the currently linked Xbox identity, admins and owners
 also get restricted items tagged `founder`; unlinking or losing the role drops them. Contributor membership adds
 restricted items tagged `contributor` to its Xbox account, linked or not. Direct grants are never affected.
 The same authenticated workflow can convert an existing complete Contributor grant once with
@@ -460,10 +518,9 @@ Claims survive hibernation and reconnects, and manual revocations are not undone
 by another sign-in. No window is started by deploying the API alone.
 
 The same administrative identity can DELETE `{ "item_id": "namespace:item" }`
-at `/v1/cosmetics/login-rewards` to stop a reward and revoke every ownership grant
-for that item atomically. Connected clients receive updated ownership. Its claim
-history is cleared, so an explicit later POST starts a fresh seven-day window.
-Other items and their ownership are preserved.
+at `/v1/cosmetics/login-rewards` to remove only that campaign's grants and claims
+atomically. Manual, purchase, legacy and collection ownership survives. Connected
+clients receive updated ownership. A later POST starts a fresh seven-day window.
 
 Cinnabar owns downloading, validation, caching, rendering and focused regression
 fixtures. Full catalog compatibility runs against the private checkout with
