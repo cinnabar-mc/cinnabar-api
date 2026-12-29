@@ -1,6 +1,6 @@
 import { clip, fieldsOf, malformedText, trimmed } from "../marketplace/policy";
 import type { Caller, MarketplaceStore, MarketResult } from "../marketplace/store";
-import type { ClipVideo } from "./mp4";
+import { MAX_CLIP_SECONDS, type ClipVideo } from "./mp4";
 
 export const MAX_CLIP_BYTES = 50 * 1024 * 1024;
 const MAX_TITLE = 80;
@@ -145,7 +145,8 @@ export class ClipStore {
     if (!session) return fail(401, "Sign in to Cinnabar first.");
     const rows = this.sql.exec<ClipRow>("SELECT * FROM clips WHERE account_id = ? AND state = 'public' ORDER BY created_at DESC",
       session.account.id).toArray();
-    return ok({ clips: rows.map(row => this.view(row)), limit: MAX_CLIPS_PER_ACCOUNT });
+    return ok({ clips: rows.map(row => this.view(row)), limit: MAX_CLIPS_PER_ACCOUNT, max_bytes: MAX_CLIP_BYTES,
+      max_seconds: MAX_CLIP_SECONDS });
   }
 
   /** Deletes the caller's own clip; suspended accounts can still withdraw theirs. */

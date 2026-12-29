@@ -107,7 +107,8 @@ describe("uploading clips", () => {
     const named = await owner.publish("public=1&show_owner=1");
     expect(named.owner).toBe(owner.name);
     expect(await (await api(`/clips?owner=${owner.name.toUpperCase()}`)).json()).toEqual({ clips: [named] });
-    expect((await (await owner.get("/clips/mine")).json() as { clips: Clip[] }).clips).toHaveLength(2);
+    expect(await (await owner.get("/clips/mine")).json()).toEqual({ clips: expect.arrayContaining([named]), limit: 20,
+      max_bytes: MAX_CLIP_BYTES, max_seconds: MAX_CLIP_SECONDS });
     expect((await api("/clips")).status).toBe(400);
   });
 

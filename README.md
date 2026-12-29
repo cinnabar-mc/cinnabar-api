@@ -229,7 +229,7 @@ Signed-in players publish short videos exported from their replays; anyone with 
 | `GET /v1/clips/:id` | public; `{id, title, owner, seconds, width, height, bytes, created_at}` |
 | `GET /v1/clips/:id/video` | public MP4 with byte ranges; browsers keep it for five minutes |
 | `GET /v1/clips?owner=<username>` | public `{clips}`, newest first: only the clips that player chose to show their name on |
-| `GET /v1/clips/mine` | signed in; `{clips, limit}` |
+| `GET /v1/clips/mine` | signed in; `{clips, limit, max_bytes, max_seconds}`, so the website states the limits enforced here |
 | `POST /v1/clips/:id/delete` | the uploader |
 | `POST /v1/clips/:id/reports` `{reason: private, harassment, sexual, violent, stolen or other, details}` | signed in |
 | `GET /v1/clips/reports`, `POST /v1/clips/:id/remove` `{reason}` | staff; removals enter the staff audit log |
