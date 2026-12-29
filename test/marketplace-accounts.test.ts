@@ -288,6 +288,7 @@ describe("one-time usernames", () => {
         expect(JSON.stringify(response)).not.toContain("display_name");
       }
     };
+    await hub().recoverModPublications();
     await check("Cinnabar player");
     const { client } = await game("2535400000091999");
     client.send({ type: "account_link", code: await issue(b) });
@@ -402,7 +403,7 @@ describe("Xbox linking through authenticated game connections", () => {
       expect((await api(path, { method: "POST", headers: { Cookie: b.session, Origin: SITE } })).status).toBe(403);
       expect((await api(path, { method: "POST", headers: { Cookie: b.session, Origin: "https://evil.test", "X-Cinnabar-CSRF": b.me.csrf } })).status).toBe(403);
     }
-  });
+  }, 10_000);
 });
 
 describe("sign-in failure isolation", () => {

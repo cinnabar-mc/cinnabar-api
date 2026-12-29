@@ -9,7 +9,7 @@ import { MAX_EXECUTABLE_BYTES, readComponent } from "../src/marketplace/componen
 import { TOKEN_URL, USERINFO_URL } from "../src/marketplace/google";
 import { normalizeLinkCode, sha256Base64Url } from "../src/marketplace/auth";
 import { approvalRule, approvalsComplete, canApprove, canSetRole, grantDiff, reachOf, validateListing, type Actor } from "../src/marketplace/policy";
-import { REVOCATION_BUDGET_BYTES, REVOCATION_MEMO_MS } from "../src/marketplace/revocations";
+import { REVOCATION_BUDGET_BYTES } from "../src/marketplace/revocations";
 import { marketplaceRoutes } from "../src/marketplace/routes";
 import { CLIENT_REVISION, REVIEW_POLICY } from "../src/marketplace/review";
 import { BodyLimitError, readLimited } from "../src/marketplace/uploads";
@@ -417,6 +417,7 @@ describe("upload and publication pipeline", () => {
       const restored = new MarketplaceStore(state.storage.sql, new Set([`${OWNER}@test.invalid`]));
       expect(restored.statement(Number(initial.id))).toBe(historical);
     });
+    await hub().recoverModPublications();
     for (const path of ["/mods/historical-signature", `/mods/historical-signature/releases/${original.version}/${original.sha256}`]) {
       expect(await (await api(path)).json()).toMatchObject({ release: { statement: historical, signature } });
     }
@@ -431,6 +432,7 @@ describe("upload and publication pipeline", () => {
       new MarketplaceStore(state.storage.sql, new Set([`${OWNER}@test.invalid`]));
       expect(state.storage.sql.exec("SELECT 1 FROM mod_approvals WHERE version_id = ?", Number(initial.id)).toArray()).toHaveLength(0);
     });
+    await hub().recoverModPublications();
     expect((await api("/mods/missing-statement")).status).toBe(404);
     expect(await (await owner.get(`/staff/versions/${initial.id}`)).json()).toMatchObject({ status: "submitted" });
     expect((await owner.post(`/staff/versions/${initial.id}/decision`, { decision: "approve" })).status).toBe(200);
@@ -597,6 +599,7 @@ describe("upload and publication pipeline", () => {
       expect(store.pendingPublications(Date.now())).not.toContain(Number(pending.id));
     });
     expect(await (await owner.get(`/staff/versions/${pending.id}`)).json()).toMatchObject({ status: "submitted", publication: null, note: "", decided_at: null });
+    await hub().recoverModPublications();
     const history = (await (await api("/mods/queued-automatic")).json() as any).history;
     expect(history).toEqual([expect.objectContaining({ version: "1.0.0", publication: "automatic" })]);
     expect((await owner.post(`/staff/versions/${pending.id}/decision`, { decision: "approve" })).status).toBe(200);
@@ -841,7 +844,7 @@ describe("marketplace revision-checked updates", () => {
     const { releases } = await project("update-selection", ["1.2.0", "1.10.0", "1.9.0"]);
     const response = await api(updateUrl("update-selection"));
     expect(response.status).toBe(200);
-    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(response.headers.get("Cache-Control")).toContain("must-revalidate");
     expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
     const body = await response.json() as any;
     expect(Object.keys(body)).toEqual(["release"]);
@@ -854,6 +857,14 @@ describe("marketplace revision-checked updates", () => {
     expect(revision()).toMatch(/^[0-9a-f]{40}$/);
     const exact = await (await api(`/mods/update-selection/releases/1.10.0/${releases[1]!.sha256}`)).json();
     expect(body).toEqual(exact);
+  });
+
+  it("selects the next distinct digest when the newest digest is installed", async () => {
+    const { releases } = await project("distinct-update", ["1.1.0", "1.2.0", "1.3.0"]);
+    const update = await api(updateUrl("distinct-update", { current_sha256: releases[2]!.sha256 }));
+    const { release } = await update.json() as { release: { statement: string; signature: string } };
+    expect(JSON.parse(release.statement)).toMatchObject({ version: "1.2.0", sha256: releases[1]!.sha256 });
+    expect(await verifies(release.statement, release.signature)).toBe(true);
   });
 
   it("returns no update without a supported API, newer version and different digest", async () => {
@@ -895,7 +906,12 @@ describe("marketplace revision-checked updates", () => {
     ];
     const original = await (await api(`/mods/update-gates/releases/1.2.0/${releases[1]!.sha256}`)).json() as any;
     for (const [disable, restore] of gates) {
-      await runInDurableObject(hub(), (_: Hub, state) => { state.storage.sql.exec(disable!, newest); });
+      await runInDurableObject(hub(), (_: Hub, state) => {
+        state.storage.sql.exec(disable!, newest);
+        // Keep recovery from signing the synthetic submitted version during this check.
+        state.storage.sql.exec("UPDATE mod_pipeline SET next_attempt_at = NULL WHERE version_id = ?", newest);
+      });
+      await hub().recoverModPublications();
       const response = await api(url);
       expect(response.status, disable).toBe(204);
       expect(await response.text()).toBe("");
@@ -903,6 +919,7 @@ describe("marketplace revision-checked updates", () => {
         if (restore) state.storage.sql.exec(restore, newest);
         else state.storage.sql.exec("UPDATE mod_versions SET statement = ?, signature = ? WHERE id = ?", original.release.statement, original.release.signature, newest);
       });
+      await hub().recoverModPublications();
       expect((await api(url)).status).toBe(200);
     }
     expect((await owner.post(`/staff/versions/${newest}/pull`, { reason: "Synthetic update pull" })).status).toBe(200);
@@ -939,6 +956,7 @@ describe("marketplace revision-checked updates", () => {
       expect(sql.exec<{ api_revision: string | null }>("SELECT api_revision FROM mod_versions WHERE id = ?", Number(releases[0]!.id)).one().api_revision).toBeNull();
       expect(restored.statement(Number(releases[0]!.id))).toBe(statement);
     });
+    await hub().recoverModPublications();
     expect(await (await api(exactUrl)).json()).toEqual({ release: { statement, signature } });
     expect(await verifies(statement, signature)).toBe(true);
     expect((await api(updateUrl("update-legacy"))).status).toBe(204);
@@ -960,7 +978,7 @@ describe("marketplace revision-checked updates", () => {
     expect(await verifies(selected.release.statement, selected.release.signature)).toBe(true);
   });
 
-  it("uses the slug/revision index without reading unrelated releases", async () => {
+  it("projects updates without reading unrelated releases", async () => {
     await project("update-index");
     await runInDurableObject(hub(), (_: Hub, state) => {
       const sql = state.storage.sql;
@@ -973,7 +991,8 @@ describe("marketplace revision-checked updates", () => {
       const store = new MarketplaceStore(counting, new Set([`${OWNER}@test.invalid`]));
       const rowsRead = () => {
         cursors.length = 0;
-        expect(store.update("update-index", { api_revisions: revision(), host_revision: "a".repeat(40), current_version: "1.0.0", current_sha256: installedHash }).status).toBe(200);
+        expect(store.projections(["update-index"])[0]?.snapshot?.updates).toHaveLength(1);
+        expect(cursors).toHaveLength(1);
         return cursors.reduce((total, cursor) => total + cursor.rowsRead, 0);
       };
       const before = rowsRead();
@@ -992,6 +1011,7 @@ describe("marketplace revision-checked updates", () => {
   });
 
   it("rejects malformed queries and distinguishes missing listings from no update", async () => {
+    await hub().recoverModPublications();
     const valid = { api_revisions: "b".repeat(40), host_revision: "a".repeat(40), current_version: "1.0.0", current_sha256: installedHash };
     const bad: Record<string, string>[] = [];
     for (const key of Object.keys(valid)) {
@@ -1225,7 +1245,7 @@ describe("staff conflicts, public load and revocation limits", () => {
     expect(await status(first.image)).toBe(404);
   });
 
-  it("reuses a signed revocation list briefly and signs a new one after a pull", async () => {
+  it("refreshes signed revocations on pull and each cron tick, never on a read", async () => {
     const owner = await signIn(OWNER, "OreKeeper");
     const { v } = await published(owner, "2535400000008041", "memo-pull");
     const start = Date.now();
@@ -1244,8 +1264,10 @@ describe("staff conflicts, public load and revocation limits", () => {
       const pulled = await read();
       expect(pulled.body.issued_at).toBe(start + 10_000);
       expect(pulled.body.revoked.map(r => r.slug)).toContain("memo-pull");
-      clock.mockReturnValue(start + 10_000 + REVOCATION_MEMO_MS);
-      expect((await read()).body.issued_at).toBe(start + 10_000 + REVOCATION_MEMO_MS);
+      clock.mockReturnValue(start + 70_000);
+      expect((await read()).text).toBe(pulled.text);
+      await hub().recoverModPublications();
+      expect((await read()).body.issued_at).toBe(start + 70_000);
     } finally {
       clock.mockRestore();
     }
@@ -1406,7 +1428,7 @@ describe("anonymous load, sign-in state and moderation probes", () => {
         file: { sha256: digest, bytes: 1, grants: null, media: [] } } as unknown as MarketCall;
       expect(await hub().marketplace(call), op).toEqual(anonymousResult(op));
     }
-    expect(anonymousResult("mods")).toBeNull();
+    expect(anonymousResult("release")).toBeNull();
     expect(anonymousResult("me")).toEqual({ status: 200, body: { account: null, library: [], csrf: null, game_online: false } });
   });
 
