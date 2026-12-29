@@ -220,13 +220,24 @@ it("serves cached marketplace reads with the catalogue's CORS and signed revocat
   expect(get).not.toHaveBeenCalled();
 });
 
-it("never retains a missing marketplace listing across first publication", async () => {
-  const hub = vi.spyOn(env.HUB, "get");
+it("distinguishes an unavailable catalogue from a missing listing without contacting the Hub", async () => {
+  await hub().recoverModPublications();
+  const get = vi.spyOn(env.HUB, "get").mockImplementation(() => { throw new Error("Hub unavailable"); });
   const put = vi.spyOn(edge, "put");
-  const response = await request("/v1/mods/no-such-listing");
-  expect(response.status).toBe(404);
-  expect(response.headers.get("Cache-Control")).toBe("no-store");
-  expect(hub).not.toHaveBeenCalled();
+  const query = new URLSearchParams({ api_revisions: contract.api_revision, host_revision: "a".repeat(40),
+    current_version: "1.0.0", current_sha256: "0".repeat(64) });
+  for (const suffix of ["", "/update?" + query]) {
+    const path = "/v1/mods/no-such-listing" + suffix;
+    const head = vi.spyOn(env.API_CACHE, "head").mockResolvedValue(null);
+    const response = await request(path);
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Retry-After")).toBe("30");
+    head.mockRestore();
+    const missing = await request(path);
+    expect(missing.status).toBe(404);
+    expect(missing.headers.get("Cache-Control")).toBe("no-store");
+  }
+  expect(get).not.toHaveBeenCalled();
   expect(put).not.toHaveBeenCalled();
 });
 
@@ -387,6 +398,24 @@ it("pages large catalogues in stable order without fetching unrelated listings",
   expect(seen).toEqual(Array.from({ length: 121 }, (_, i) => "large-" + i.toString().padStart(3, "0")));
   expect(reads).toHaveBeenCalledTimes(3);
   expect((await request("/v1/mods?page=-1")).status).toBe(400);
+  // A failed first-page commit must preserve all pages of the previous revision on a cold edge.
+  await runInDurableObject(stub, async (_, state) => {
+    const sql = state.storage.sql;
+    sql.exec("UPDATE accounts SET username = 'Renamed' WHERE id = 'bulk'");
+    const bucket = {
+      head: (key: string) => env.API_CACHE.head(key),
+      async put(key: string, body: string, options: R2PutOptions) {
+        if (key === CATALOGUE_KEY) throw new Error("Throttled");
+        return env.API_CACHE.put(key, body, options);
+      },
+      delete: (key: string) => env.API_CACHE.delete(key),
+    };
+    const writer = new MarketplaceSnapshots(new MarketplaceStore(sql, new Set()), sql, bucket as unknown as R2Bucket, undefined);
+    await expect(writer.publish("edit")).rejects.toThrow("Throttled");
+  });
+  origin = `https://${crypto.randomUUID()}.api.test`;
+  expect((await request("/v1/mods")).status).toBe(200);
+  expect(await (await request(previousLink!)).json()).toContainEqual(expect.objectContaining({ slug: "large-120", creator_name: "Bulk" }));
   await runInDurableObject(stub, (_, state) => {
     state.storage.sql.exec("UPDATE accounts SET suspended = 1 WHERE id = 'bulk'");
   });
@@ -422,16 +451,76 @@ it("keeps a valid signed snapshot through a failed renewal and refuses it after 
   expect(get).not.toHaveBeenCalled();
 });
 
+/** Seeds a published version so write failures exercise replacement of a live snapshot. */
+async function liveListing(sql: SqlStorage, slug: string) {
+  sql.exec("INSERT INTO mod_listings VALUES (?, 'writer', '', '', '', '', 0, 0)", slug);
+  const id = sql.exec<{ id: number }>(`INSERT INTO mod_versions (slug, version, sha256, bytes, grants, reach, status, submitted_at,
+    decided_at, statement, signature) VALUES (?, '1.0.0', ?, 1, '{}', 0, 'approved', 0, 1, '{}', 'fixture') RETURNING id`, slug, "c".repeat(64)).one().id;
+  sql.exec("INSERT INTO mod_pipeline (version_id, metadata, job_id) VALUES (?, '{}', ?)", id, slug);
+  const store = new MarketplaceStore(sql, new Set());
+  await new MarketplaceSnapshots(store, sql, env.API_CACHE, env.MARKETPLACE_SIGNING_KEY).publish("refresh");
+  return { store, id };
+}
+
+it("keeps the last good catalogue and listing through a throttled edit until cron retries", async () => {
+  const slug = "throttled";
+  await runInDurableObject(hub(), async (_, state) => {
+    const sql = state.storage.sql;
+    const { store } = await liveListing(sql, slug);
+    sql.exec(`INSERT INTO mod_versions (slug, version, sha256, bytes, grants, reach, status, submitted_at)
+      VALUES (?, '1.1.0', ?, 1, '{}', 0, 'submitted', 1)`, slug, "a".repeat(64));
+    const bucket = { put: async () => { throw new Error("429"); }, delete: (key: string) => env.API_CACHE.delete(key) };
+    const writer = new MarketplaceSnapshots(store, sql, bucket as unknown as R2Bucket, undefined);
+    await expect(writer.publish("edit")).rejects.toThrow("429");
+    expect(sql.exec("SELECT generation FROM mod_snapshots WHERE slug = ?", slug).one().generation).toBeGreaterThan(0);
+  });
+  const catalogue = await request("/v1/mods");
+  expect(catalogue.status).toBe(200);
+  expect(await catalogue.json()).toContainEqual(expect.objectContaining({ slug, update_pending: false }));
+  expect(await (await request("/v1/mods/" + slug)).json()).toMatchObject({ slug, update_pending: false });
+  await hub().recoverModPublications();
+  expect(await (await request("/v1/mods/" + slug)).json()).toMatchObject({ slug, update_pending: true });
+  expect(await (await request("/v1/mods")).json()).toContainEqual(expect.objectContaining({ slug, update_pending: true }));
+});
+
+it("backs off and retries throttled withdrawal writes before retiring any snapshot", async () => {
+  const slug = "retry-pull";
+  await runInDurableObject(hub(), async (_, state) => {
+    const sql = state.storage.sql;
+    const { store, id } = await liveListing(sql, slug);
+    const attempted = new Set<string>();
+    const bucket = {
+      async put(key: string, body: string, options: R2PutOptions) {
+        if (attempted.has(key)) return env.API_CACHE.put(key, body, options);
+        attempted.add(key);
+        throw new Error("429");
+      },
+      delete: vi.fn().mockRejectedValueOnce(new Error("429")).mockImplementation((key: string) => env.API_CACHE.delete(key)),
+    };
+    const writer = new MarketplaceSnapshots(store, sql, bucket as unknown as R2Bucket, env.MARKETPLACE_SIGNING_KEY);
+    const wait = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+    try {
+      sql.exec("UPDATE mod_versions SET pulled = 1, pull_reason = 'Withdrawn' WHERE id = ?", id);
+      await writer.publish("pull");
+      expect(attempted).toEqual(new Set([listingKey(slug), REVOCATIONS_KEY, CATALOGUE_KEY]));
+      expect(bucket.delete).not.toHaveBeenCalled();
+      expect(await (await env.API_CACHE.get(REVOCATIONS_KEY))!.json()).toMatchObject({
+        revoked: expect.arrayContaining([expect.objectContaining({ slug })]),
+      });
+      sql.exec("UPDATE mod_listings SET hidden = 1 WHERE slug = ?", slug);
+      await writer.publish("edit");
+      expect(await env.API_CACHE.head(listingKey(slug))).toBeNull();
+      expect(wait.mock.calls).toHaveLength(4);
+      for (const [delay] of wait.mock.calls) expect(delay).toBeGreaterThanOrEqual(1000);
+    } finally { wait.mockRestore(); }
+  });
+});
+
 it("retires stale objects after a failed pull and recovers from the durable queue", async () => {
   const slug = "interrupted", key = listingKey(slug);
   await runInDurableObject(hub(), async (_, state) => {
     const sql = state.storage.sql;
-    sql.exec("INSERT INTO mod_listings VALUES (?, 'writer', '', '', '', '', 0, 0)", slug);
-    const id = sql.exec<{ id: number }>(`INSERT INTO mod_versions (slug, version, sha256, bytes, grants, reach, status, submitted_at,
-      decided_at, statement, signature) VALUES (?, '1.0.0', ?, 1, '{}', 0, 'approved', 0, 1, '{}', 'fixture') RETURNING id`, slug, "c".repeat(64)).one().id;
-    sql.exec("INSERT INTO mod_pipeline (version_id, metadata, job_id) VALUES (?, '{}', ?)", id, slug);
-    const store = new MarketplaceStore(sql, new Set());
-    await new MarketplaceSnapshots(store, sql, env.API_CACHE, env.MARKETPLACE_SIGNING_KEY).publish("refresh");
+    const { store, id } = await liveListing(sql, slug);
     for (const object of [key, CATALOGUE_KEY, REVOCATIONS_KEY]) expect(await env.API_CACHE.head(object)).toBeTruthy();
     sql.exec("UPDATE mod_versions SET pulled = 1, pull_reason = 'Withdrawn' WHERE id = ?", id);
     const broken = { put: async () => { throw new Error("Write refused"); }, delete: (key: string) => env.API_CACHE.delete(key) };

@@ -10,6 +10,7 @@ import { isChannel, isModHostRevisionsRequest, isReleaseHookRequest } from "./pr
 import { hubFor } from "./routing";
 import { editorialRoutes } from "./servers/routes";
 import { marketplaceRoutes } from "./marketplace/routes";
+import { renewRevocations } from "./marketplace/revocations";
 import { DEFAULT_HISTORY_RANGE, HISTORY_RANGES, loadHistory, snapshotHistory, type HistoryRange } from "./history-snapshot";
 
 export { Hub } from "./hub";
@@ -253,14 +254,23 @@ async function bearerMatches(header: string | undefined, secret: string | undefi
   return diff === 0;
 }
 
+/** Keep the last signed withdrawals current during Hub outages and still report the failed maintenance. */
+async function recoverMarketplace(env: Env): Promise<void> {
+  try { await hubFor(env).recoverModPublications(); }
+  catch (error) {
+    if (env.MARKETPLACE_SIGNING_KEY) await renewRevocations(env.API_CACHE, env.MARKETPLACE_SIGNING_KEY, Date.now());
+    throw error;
+  }
+}
+
 export default {
   fetch: app.fetch,
   /** Samples at execution time, so delayed cron delivery cannot fabricate past counts. */
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
     const results = await Promise.allSettled([
-      hubFor(env).recordOnlineCount().catch(error => { count(env.METRICS, "history_publish_failed"); throw error; }),
-      hubFor(env).recoverModPublications(),
-      hubFor(env).maintainEditorial(),
+      Promise.resolve().then(() => hubFor(env).recordOnlineCount()).catch(error => { count(env.METRICS, "history_publish_failed"); throw error; }),
+      recoverMarketplace(env),
+      Promise.resolve().then(() => hubFor(env).maintainEditorial()),
     ]);
     for (const result of results) if (result.status === "rejected") throw result.reason;
   },

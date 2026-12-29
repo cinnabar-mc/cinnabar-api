@@ -1011,6 +1011,7 @@ describe("marketplace revision-checked updates", () => {
   });
 
   it("rejects malformed queries and distinguishes missing listings from no update", async () => {
+    await hub().recoverModPublications();
     const valid = { api_revisions: "b".repeat(40), host_revision: "a".repeat(40), current_version: "1.0.0", current_sha256: installedHash };
     const bad: Record<string, string>[] = [];
     for (const key of Object.keys(valid)) {

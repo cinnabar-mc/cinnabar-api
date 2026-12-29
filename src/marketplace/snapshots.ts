@@ -10,8 +10,19 @@ export type ListingSnapshot = NonNullable<Projection["snapshot"]>;
 
 /** Both detail and update selection use the same version of a listing. */
 export const listingKey = (slug: string) => `marketplace/listings-v1/${slug}.json`;
-/** The first page also identifies the current generation of all subsequent pages. */
-export const pageKey = (page: number) => page === 1 ? CATALOGUE_KEY : `marketplace/pages-v1/${page}.json`;
+/** Page one selects one of two slots so staging a revision never overwrites the live pages. */
+export const pageKey = (page: number, slot?: string) =>
+  page === 1 ? CATALOGUE_KEY : `marketplace/pages-v1/${slot === "b" ? "b/" : ""}${page}.json`;
+
+/** Retry withdrawals outside R2's per-key write interval. Ordinary edits can wait for cron. */
+async function writeSnapshot(withdrawal: boolean, operation: () => Promise<unknown>): Promise<void> {
+  try { await operation(); }
+  catch (error) {
+    if (!withdrawal) throw error;
+    await scheduler.wait(1000);
+    await operation();
+  }
+}
 
 /** Waits for sibling writes before releasing the publisher to the next generation. */
 async function settle(work: Promise<void>[]): Promise<void> {
@@ -37,51 +48,63 @@ export class MarketplaceSnapshots {
 
   /** A routine renewal failure leaves the last valid signature available until its original expiry. */
   private async revocations(pull: boolean): Promise<void> {
-    const now = Date.now();
     try {
-      if (!this.signingKey) {
+      const key = this.signingKey;
+      if (!key) {
         if (pull) throw new Error("Missing marketplace signer.");
         return;
       }
-      await publishRevocations(this.bucket, this.signingKey, this.market.revocations(now), now);
+      await writeSnapshot(pull, () => {
+        const now = Date.now();
+        return publishRevocations(this.bucket, key, this.market.revocations(now), now);
+      });
     } catch (error) {
-      if (pull) await this.bucket.delete(REVOCATIONS_KEY);
+      if (pull) await writeSnapshot(true, () => this.bucket.delete(REVOCATIONS_KEY));
       throw error;
     }
   }
 
-  /** Only acknowledge unchanged rows. Concurrent edits keep their place in the durable queue. */
+  /** Drain withdrawals before ordinary edits, with the empty catalogue slug last in each group. */
   private async listings(): Promise<void> {
-    try {
-      for (;;) {
-        const batch = this.sql.exec<{ slug: string; generation: number }>(
-          "SELECT slug, generation FROM mod_snapshots WHERE generation > 0 AND slug != '' ORDER BY slug LIMIT ?", BATCH_SIZE).toArray();
-        if (!batch.length) break;
+    for (;;) {
+      const rows = this.sql.exec<{ slug: string; generation: number; withdrawal: number }>(
+        `SELECT slug, generation, withdrawal FROM mod_snapshots WHERE generation > 0
+          ORDER BY withdrawal DESC, slug DESC LIMIT ?`, BATCH_SIZE).toArray();
+      const first = rows[0];
+      if (!first) return;
+      const withdrawal = !!first.withdrawal;
+      try {
+        if (!first.slug) {
+          await writeSnapshot(withdrawal, () => this.catalogue());
+          this.sql.exec("UPDATE mod_snapshots SET generation = 0, withdrawal = 0 WHERE slug = ''");
+          continue;
+        }
+        const batch = rows.filter(row => row.slug && row.withdrawal === first.withdrawal);
         const projections = this.market.projections(batch.map(row => row.slug));
-        await settle(projections.map(({ slug, snapshot }) => this.writeListing(slug, snapshot)));
+        await settle(projections.map(row => this.writeListing(row, withdrawal)));
+        // An edit during the upload owns a newer generation and must stay queued.
         const done = batch.map((row, i) => ({ ...row, summary: projections[i]!.summary }));
-        this.sql.exec(`UPDATE mod_snapshots SET generation = 0, summary = json_extract(value, '$.summary')
+        this.sql.exec(`UPDATE mod_snapshots SET generation = 0, withdrawal = 0, summary = json_extract(value, '$.summary')
           FROM json_each(?) WHERE slug = json_extract(value, '$.slug') AND generation = json_extract(value, '$.generation')`,
           JSON.stringify(done));
+      } catch (error) {
+        if (withdrawal) {
+          this.sql.exec("UPDATE mod_snapshots SET generation = 1, withdrawal = 1 WHERE slug = ''");
+          await writeSnapshot(true, () => this.bucket.delete(CATALOGUE_KEY));
+        }
+        throw error;
       }
-      if (!this.sql.exec("SELECT 1 FROM mod_snapshots WHERE slug = '' AND generation > 0").toArray().length) return;
-      await this.catalogue();
-      this.sql.exec("UPDATE mod_snapshots SET generation = 0 WHERE slug = ''");
-    } catch (error) {
-      this.sql.exec("UPDATE mod_snapshots SET generation = 1 WHERE slug = ''");
-      await this.bucket.delete(CATALOGUE_KEY);
-      throw error;
     }
   }
 
-  /** Hidden and suspended listings have no snapshot. Never leave a failed replacement public. */
-  private async writeListing(slug: string, snapshot: Projection["snapshot"]): Promise<void> {
+  /** A failed withdrawal must retire stale details. A failed edit keeps the last published version. */
+  private async writeListing({ slug, snapshot }: Projection, withdrawal: boolean): Promise<void> {
     const key = listingKey(slug);
-    if (!snapshot) return this.bucket.delete(key);
+    if (!snapshot) return writeSnapshot(true, () => this.bucket.delete(key));
     try {
-      await this.bucket.put(key, JSON.stringify(snapshot), { httpMetadata: JSON_HEADERS });
+      await writeSnapshot(withdrawal, () => this.bucket.put(key, JSON.stringify(snapshot), { httpMetadata: JSON_HEADERS }));
     } catch (error) {
-      await this.bucket.delete(key);
+      if (withdrawal) await writeSnapshot(true, () => this.bucket.delete(key));
       throw error;
     }
   }
@@ -91,10 +114,11 @@ export class MarketplaceSnapshots {
     const rows = this.sql.exec<{ summary: string }>(`SELECT summary FROM mod_snapshots WHERE summary IS NOT NULL
       ORDER BY json_extract(summary, '$.reach'), json_extract(summary, '$.updated_at') DESC, slug`).toArray();
     const pages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
-    const metadata = { generation: crypto.randomUUID(), pages: String(pages) };
+    const slot = pages > 1 && (await this.bucket.head(CATALOGUE_KEY))?.customMetadata?.slot !== "b" ? "b" : "a";
+    const metadata = { generation: crypto.randomUUID(), pages: String(pages), slot };
     for (let page = pages; page > 0; page--) {
       const summaries = rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map(row => row.summary);
-      await this.bucket.put(pageKey(page), `[${summaries.join(",")}]`, { httpMetadata: JSON_HEADERS, customMetadata: metadata });
+      await this.bucket.put(pageKey(page, slot), `[${summaries.join(",")}]`, { httpMetadata: JSON_HEADERS, customMetadata: metadata });
     }
   }
 }

@@ -248,7 +248,7 @@ marketplaceRoutes.get("/mods", revalidateCatalog, async c => {
     const revision = c.req.query("revision");
     if (revision && revision !== head.version) return c.json({ error: "Catalogue changed. Restart at page one." }, 409, { "Cache-Control": "no-store" });
     if (page > pages) return c.body(null, 404, { "Cache-Control": "no-store" });
-    const { response } = await snapshot(c, pageKey(page), head);
+    const { response } = await snapshot(c, pageKey(page, head.customMetadata.slot), head);
     if (page < pages) c.header("Link", `</v1/mods?page=${page + 1}&revision=${head.version}>; rel="next"`);
     return c.body(response.body!, 200, { "Content-Type": "application/json", "Cache-Control": REVALIDATE, ETag: `"${head.version}-${page}"` });
   } catch { return unavailable(c); }
@@ -295,7 +295,10 @@ marketplaceRoutes.get("/mods/media/:sha256", async c => {
 async function listing(c: Ctx, slug: string) {
   if (!LISTING_SLUG.test(slug)) return null;
   const key = listingKey(slug), head = await c.env.API_CACHE.head(key);
-  if (!head) return null;
+  if (!head) {
+    if (!await c.env.API_CACHE.head(CATALOGUE_KEY)) throw new Error("Marketplace catalogue unavailable.");
+    return null;
+  }
   const { response, current } = await snapshot(c, key, head);
   return { ...await response.json<ListingSnapshot>(), etag: current.httpEtag };
 }

@@ -293,31 +293,32 @@ export class MarketplaceStore {
       `CREATE TRIGGER mod_pipeline_decided AFTER UPDATE OF publish_mode ON mod_pipeline BEGIN ${queue("NEW.version_id")} END`,
       `CREATE TRIGGER mod_versions_decided AFTER UPDATE OF status ON mod_versions BEGIN ${queue("NEW.id")} END`);
     // Keep snapshot work durable across restarts and older writers. The empty slug represents the catalogue.
-    const dirty = `ON CONFLICT(slug) DO UPDATE SET generation = generation + 1;`;
+    const dirty = `ON CONFLICT(slug) DO UPDATE SET generation = generation + 1,
+      withdrawal = MAX(withdrawal, excluded.withdrawal);`;
     migrate(16,
-      "CREATE TABLE IF NOT EXISTS mod_snapshots (slug TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 1, summary TEXT)",
-      "CREATE INDEX IF NOT EXISTS mod_snapshots_pending ON mod_snapshots (slug) WHERE generation > 0",
+      "CREATE TABLE IF NOT EXISTS mod_snapshots (slug TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 1, withdrawal INTEGER NOT NULL DEFAULT 0, summary TEXT)",
+      "CREATE INDEX IF NOT EXISTS mod_snapshots_pending ON mod_snapshots (withdrawal, slug) WHERE generation > 0",
       "CREATE INDEX IF NOT EXISTS mod_versions_pending ON mod_versions (slug) WHERE status = 'submitted'",
       "CREATE INDEX IF NOT EXISTS mod_versions_revoked ON mod_versions (id) WHERE pulled = 1",
       "CREATE INDEX IF NOT EXISTS mod_reviewers ON mod_approvals (account_id, version_id)",
       "INSERT OR IGNORE INTO mod_snapshots (slug) SELECT slug FROM mod_listings UNION ALL SELECT ''",
       ...["INSERT", "UPDATE OF status, statement, signature, pulled, grants"].map((event, index) =>
         `CREATE TRIGGER IF NOT EXISTS mod_snapshot_version_${index} AFTER ${event} ON mod_versions BEGIN
-          INSERT INTO mod_snapshots (slug) VALUES (NEW.slug) ${dirty} END`),
+          INSERT INTO mod_snapshots (slug, withdrawal) VALUES (NEW.slug, NEW.pulled) ${dirty} END`),
       `CREATE TRIGGER IF NOT EXISTS mod_snapshot_pipeline AFTER UPDATE OF publish_mode ON mod_pipeline BEGIN
         INSERT INTO mod_snapshots (slug) SELECT slug FROM mod_versions WHERE id = NEW.version_id ${dirty} END`,
       `CREATE TRIGGER IF NOT EXISTS mod_snapshot_digest AFTER UPDATE OF pulled ON mod_versions
         WHEN NEW.slug = '${OFFICIAL_SLUG}' BEGIN
-          INSERT INTO mod_snapshots (slug) SELECT DISTINCT slug FROM mod_versions WHERE sha256 = NEW.sha256 ${dirty} END`,
+          INSERT INTO mod_snapshots (slug, withdrawal) SELECT DISTINCT slug, NEW.pulled FROM mod_versions WHERE sha256 = NEW.sha256 ${dirty} END`,
       `CREATE TRIGGER IF NOT EXISTS mod_snapshot_visibility AFTER UPDATE OF hidden ON mod_listings BEGIN
-        INSERT INTO mod_snapshots (slug) VALUES (NEW.slug) ${dirty} END`,
+        INSERT INTO mod_snapshots (slug, withdrawal) VALUES (NEW.slug, NEW.hidden) ${dirty} END`,
       `CREATE TRIGGER IF NOT EXISTS mod_snapshot_creator AFTER UPDATE OF suspended, username ON accounts BEGIN
-        INSERT INTO mod_snapshots (slug) SELECT slug FROM mod_listings WHERE creator = NEW.id ${dirty} END`,
+        INSERT INTO mod_snapshots (slug, withdrawal) SELECT slug, NEW.suspended FROM mod_listings WHERE creator = NEW.id ${dirty} END`,
       `CREATE TRIGGER IF NOT EXISTS mod_snapshot_reviewer AFTER UPDATE OF username ON accounts BEGIN
         INSERT INTO mod_snapshots (slug) SELECT DISTINCT v.slug FROM mod_approvals a JOIN mod_versions v ON a.version_id = v.id
         WHERE a.account_id = NEW.id ${dirty} END`,
       `CREATE TRIGGER IF NOT EXISTS mod_snapshot_summary AFTER UPDATE OF summary ON mod_snapshots WHEN OLD.summary IS NOT NEW.summary BEGIN
-        UPDATE mod_snapshots SET generation = 1 WHERE slug = ''; END`);
+        UPDATE mod_snapshots SET generation = 1, withdrawal = MAX(withdrawal, OLD.withdrawal) WHERE slug = ''; END`);
   }
 
   /** The version already committed from exactly this official release, or null. */

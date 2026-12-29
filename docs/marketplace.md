@@ -177,10 +177,12 @@ Fetch `GET /v1/mods/<slug>` for description, source, gallery, license, grants,
 release history and the signed release.
 
 The Hub queues changed slugs in SQLite and publishes their public details and update
-candidates to `API_CACHE`. It writes catalogue pages from compact summaries and
-publishes `marketplace/catalogue-v1.json` last. The first minute cron after upgrade
-backfills existing listings. Cron also retries interrupted writes. A missing catalogue
-or missing, unsigned or expired revocation snapshot returns 503 with `Retry-After`.
+candidates to `API_CACHE`. It stages new pages separately and switches the live
+revision by publishing `marketplace/catalogue-v1.json` last. The minute cron
+backfills existing listings and retries interrupted writes. A failed edit keeps
+the last good snapshot. Withdrawals retry after one second before deleting stale
+snapshots. A missing catalogue returns 503 with `Retry-After`, including on
+detail and update requests when the listing snapshot is also missing.
 
 Each public read checks the R2 object version before using the edge cache. The edge
 keeps listing and catalogue data for 30 seconds and signed revocations for 60 seconds.
@@ -207,10 +209,11 @@ Pulled, hidden, unsigned or suspended-creator releases are unavailable. Revocati
 include signed millisecond `issued_at` and `expires_at` timestamps, valid for fifteen
 minutes. Clients must reject expired/rollback snapshots, retain known revocations,
 and hold managed mods when current revocation evidence is unavailable. The Hub signs
-a new snapshot on publication, on pull and every minute. A failed routine refresh
-leaves the previous signed bytes available until expiry. Clients refuse
-bodies over 1 MiB, so a pull that would make the body exceed 768 KiB returns 409; an
-operator must compact old revocations before more versions can be pulled.
+a new snapshot on publication, on pull and every minute. During Hub outages the
+minute cron verifies and renews the last unexpired R2 snapshot only if its ETag
+is unchanged. Missing, unsigned or expired evidence returns 503 with `Retry-After`.
+Clients refuse bodies over 1 MiB. A pull that would exceed 768 KiB returns 409
+until an operator compacts old revocations.
 An authenticated game socket can send `mod_library_remove` with `slug`, `sha256`
 and the exact `sent_at` timestamp. It removes that account's matching selection
 and broadcasts its new library; stale requests cannot remove a later website send.

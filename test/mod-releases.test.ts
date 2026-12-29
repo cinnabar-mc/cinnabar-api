@@ -171,6 +171,7 @@ describe("revision-aware mod releases", () => {
   });
 
   it("leaves the native release hook for native notifications only", async () => {
+    await hub().recoverModPublications();
     const response = await exports.default.fetch("https://api.test/v1/releases", {
       method: "POST", headers: { Authorization: "Bearer test-hook-secret" }, body: JSON.stringify(release()),
     });
@@ -310,6 +311,7 @@ describe("revision-aware mod releases", () => {
   });
 
   it("holds unsigned official publications privately and recovers them through the durable outbox", async () => {
+    await hub().recoverModPublications();
     // Stage a validated decision directly, as a crash before signing would leave it.
     await runInDurableObject(hub(), (_, state) => {
       const store = new MarketplaceStore(state.storage.sql, new Set());
