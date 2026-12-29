@@ -106,8 +106,7 @@ it.each(["active", "expired", "hidden", "elsewhere"] as const)(
     newer.send({ type: "emote_state", xuids: [B], emote_id: "cinnabar:wave", elapsed_ms: 900 });
     await watcher.next();
 
-    await runInDurableObject(hub(), async (live: Hub, state) => {
-    live.saveWatches();
+    await runInDurableObject(hub(), async (_, state) => {
       const sources = state.getWebSockets().filter((ws) => ws.deserializeAttachment()?.xuid === A);
       const withdrawing = sources.find((ws) => ws.deserializeAttachment().emote.id === CLIP)!;
       const remaining = sources.find((ws) => ws !== withdrawing)!;
@@ -141,8 +140,7 @@ it("rebuilds watches and replay leases from socket attachments", async () => {
   await flush(b);
   a.send({ type: "emote_state", xuids: [B], emote_id: CLIP, elapsed_ms: 300 });
   expect(await b.next()).toMatchObject({ xuid: A, emote_id: CLIP });
-  await runInDurableObject(hub(), async (live: Hub, state) => {
-    live.saveWatches();
+  await runInDurableObject(hub(), async (_, state) => {
     const rebuilt = new Hub(state, env);
     const source = state.getWebSockets().find((ws) => ws.deserializeAttachment()?.xuid === A)!;
     await rebuilt.webSocketMessage(source, JSON.stringify({ type: "emote_state", xuids: [B], emote_id: CLIP, elapsed_ms: 900 }));
@@ -184,8 +182,7 @@ it("replays a live dance to new watchers and refuses expired leases", async () =
   expect(await b.next()).toMatchObject({ xuid: A, emote_id: CLIP });
   b.send({ type: "emote_state", xuids: [], uuids: [], emote_id: null, elapsed_ms: 0 });
   await flush(b);
-  await runInDurableObject(hub(), async (live: Hub, state) => {
-    live.saveWatches();
+  await runInDurableObject(hub(), async (_, state) => {
     const source = state.getWebSockets().find((ws) => ws.deserializeAttachment()?.xuid === A)!;
     const attachment = source.deserializeAttachment();
     source.serializeAttachment({ ...attachment, emote: { ...attachment.emote, updated: Date.now() - 15001 } });
