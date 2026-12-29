@@ -325,7 +325,7 @@ export class Hub extends DurableObject<Env> {
     // A retry was validated when it was committed; the client may have retired one of its permissions since.
     const id = this.market.committedOfficial(release) ?? await this.commitOfficial(release, bytes);
     if (id === null || !(this.market.officialSigned(id) || await this.publishMod(id) || this.market.officialSigned(id))) return false;
-    await this.marketSnapshots.publish("refresh");
+    await this.publishMarketplaceSnapshots("refresh");
     return true;
   }
 
@@ -755,9 +755,15 @@ export class Hub extends DurableObject<Env> {
 
   /** Completes a saved write's public projection before acknowledging it, or reports durable publication pending. */
   private async publishMarketplaceResult(result: MarketResult, reason: "edit" | "refresh" | "pull"): Promise<MarketResult> {
-    try { await this.marketSnapshots.publish(reason); }
+    try { await this.publishMarketplaceSnapshots(reason); }
     catch { return { status: 503, body: { error: "Saved. Publication is pending and will retry automatically." } }; }
     return { status: result.status, body: result.body };
+  }
+
+  /** Publishes queued marketplace snapshots and completes any pending profile renames they carry. */
+  private async publishMarketplaceSnapshots(reason: Parameters<MarketplaceSnapshots["publish"]>[0]): Promise<void> {
+    await this.marketSnapshots.publish(reason);
+    this.profiles.clearPublishedAttribution();
   }
 
   /** A connected player's signed identity, which is fresher than any public lookup. */
@@ -826,7 +832,7 @@ export class Hub extends DurableObject<Env> {
   /** Recover committed decisions and renew signed revocations even on an idle marketplace. */
   async recoverModPublications(): Promise<void> {
     for (const id of this.market.pendingPublications(Date.now())) await this.publishMod(id);
-    await this.marketSnapshots.publish("refresh");
+    await this.publishMarketplaceSnapshots("refresh");
   }
 
   /** Reads paid ownership from the durable database, including after hibernation. */

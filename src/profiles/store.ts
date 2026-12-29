@@ -40,6 +40,7 @@ export class ProfileStore {
       `CREATE TABLE IF NOT EXISTS profiles (account_id TEXT PRIMARY KEY, published INTEGER NOT NULL, bio TEXT NOT NULL,
         banner TEXT NOT NULL, color TEXT NOT NULL, showcase TEXT NOT NULL, visible TEXT NOT NULL, outfit TEXT NOT NULL DEFAULT '{}')`,
       `CREATE TABLE IF NOT EXISTS profile_deletions (account_id TEXT PRIMARY KEY)`,
+      `CREATE TABLE IF NOT EXISTS profile_attribution_pending (account_id TEXT PRIMARY KEY)`,
       // Outlives the profile, so deleting and starting again can't undo a staff decision.
       `CREATE TABLE IF NOT EXISTS profile_blocks (account_id TEXT PRIMARY KEY, reason TEXT NOT NULL, at INTEGER NOT NULL)`,
       `CREATE TABLE IF NOT EXISTS profile_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, reporter TEXT NOT NULL,
@@ -192,8 +193,17 @@ export class ProfileStore {
     if (session.account.suspended) return SUSPENDED;
     const refused = this.market.changeUsername(session.account, input, now);
     if (refused) return refused;
-    // An identical retry must also finish publication if the previous rename was saved but could not publish.
-    return { ...this.mine(caller, now), publishAttribution: this.market.hasPublicAttribution(session.account.id) };
+    const { id, username } = session.account;
+    if (fieldsOf(input).username !== username && this.market.hasPublicAttribution(id)) {
+      this.sql.exec("INSERT OR IGNORE INTO profile_attribution_pending (account_id) VALUES (?)", id);
+    }
+    const publishAttribution = this.sql.exec("SELECT 1 FROM profile_attribution_pending WHERE account_id = ?", id).toArray().length > 0;
+    return { ...this.mine(caller, now), publishAttribution };
+  }
+
+  /** Retires rename retries after the snapshot queue drains, including updates queued during publication. */
+  clearPublishedAttribution(): void {
+    this.sql.exec("DELETE FROM profile_attribution_pending WHERE NOT EXISTS (SELECT 1 FROM mod_snapshots WHERE generation > 0)");
   }
 
   /** Erases the profile and its reports, leaving a private choice and any staff block in force. */

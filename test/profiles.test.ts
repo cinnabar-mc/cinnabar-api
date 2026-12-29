@@ -235,6 +235,16 @@ describe("handles", () => {
     expect((await player.post("/me/profile/username", { username: "NewCreator" })).status).toBe(200);
     await attribution("NewCreator");
 
+    const outage = vi.spyOn(MarketplaceSnapshots.prototype, "publish").mockRejectedValue(new Error("Catalogue unavailable"));
+    try {
+      const unchanged = await player.post("/me/profile/username", { username: "NewCreator" });
+      expect(unchanged.status).toBe(200);
+      expect(await unchanged.json()).toMatchObject({ handle: "NewCreator" });
+      expect(outage).not.toHaveBeenCalled();
+    } finally {
+      outage.mockRestore();
+    }
+
     const reviewer = await account({ handle: "OldReviewer", role: "moderator" });
     await sql(`INSERT INTO mod_versions (id, slug, version, sha256, bytes, grants, reach, status, submitted_at, decided_at, signature, statement, pulled)
       VALUES (77000, 'rename-mod', '0.9.0', ?, 1, '{}', 0, 'approved', 0, 0, 's', '{}', 1)`, "b".repeat(64));
