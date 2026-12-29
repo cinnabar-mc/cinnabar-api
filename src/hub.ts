@@ -16,6 +16,7 @@ import { DAY_MS } from "./history-snapshot";
 import type { Dwell } from "./servers/popular";
 import { PresenceHistory } from "./presence-history";
 import { LoginRewards, type LoginReward } from "./login-rewards";
+import { ProfileStore, handleProfile, type ProfileCall } from "./profiles/store";
 import { count } from "./metrics";
 import { IssuerUnavailable, encodeBase64Url, identityUuid, issuerKeys, verifyProof } from "./identity";
 import {
@@ -67,6 +68,8 @@ type Session =
       linkAttempts?: number;
       play?: Dwell;
       loadout?: LoadoutState;
+      profileLoadout?: LoadoutState;
+      privateLoadoutSource?: boolean;
       watching?: string[]; emote?: { id: string; elapsed: number; updated: number }; lookupBudget?: LookupBudget };
 
 interface LookupBudget {
@@ -117,6 +120,7 @@ export class Hub extends DurableObject<Env> {
   private readonly lookupBudgets = new Map<string, LookupBudget>();
   private cosmeticCatalog: Catalog = catalog;
   private readonly market: MarketplaceStore;
+  private readonly profiles: ProfileStore;
   private readonly editorial: Editorial;
   private readonly marketSnapshots: MarketplaceSnapshots;
   private readonly entitlements = new Map<string, { catalog: Catalog; items: Set<string> }>();
@@ -127,6 +131,16 @@ export class Hub extends DurableObject<Env> {
     this.history = new PresenceHistory(ctx.storage.sql, env.API_CACHE, env.METRICS);
     this.market = ctx.storage.transactionSync(() => new MarketplaceStore(ctx.storage.sql,
       new Set((env.OWNER_EMAILS ?? "").split(",").map(email => email.trim().toLowerCase()).filter(Boolean))));
+    this.profiles = new ProfileStore(ctx.storage.sql, this.market, {
+      // Slot by slot, so losing one item doesn't undress the rest.
+      admit: (xuid, slots) => Object.assign({}, ...Object.entries(slots).map(([slot, item]) =>
+        admitLoadout({ [slot]: item }, id => !!xuid && this.ownedCosmeticIds(xuid).has(id), this.cosmeticCatalog.items))) as typeof slots,
+      wearable: xuid => {
+        const owned = xuid ? this.ownedCosmeticIds(xuid) : new Set<string>();
+        return this.cosmeticCatalog.items.filter(item => item.free || owned.has(item.id)).map(item => item.id);
+      },
+      wearing: xuid => this.visibleOutfit(xuid),
+    }, env.PUBLIC_PROFILES_BY_DEFAULT);
     this.marketSnapshots = new MarketplaceSnapshots(this.market, ctx.storage.sql, env.API_CACHE, env.MARKETPLACE_SIGNING_KEY);
     this.editorial = new Editorial(ctx.storage, env.API_CACHE, this.market, revision => {
       for (const sockets of this.byXuid.values()) {
@@ -580,12 +594,12 @@ export class Hub extends DurableObject<Env> {
       this.linger.delete(xuid);
       this.linger.delete(uuid);
     }
-    const loadout = [...(this.byXuid.get(xuid) ?? [])].map((socket) => this.sessions.get(socket))
+    const latestOutfit = [...(this.byXuid.get(xuid) ?? [])].map((socket) => this.sessions.get(socket))
       .filter((session): session is Ready => session?.stage === "ready")
-      .map((session) => session.loadout).filter((value): value is LoadoutState => value !== undefined)
-      .sort((a, b) => b.revision - a.revision)[0];
+      .sort((a, b) => (b.loadout?.revision ?? -1) - (a.loadout?.revision ?? -1))[0];
+    const { loadout, profileLoadout } = latestOutfit ?? {};
     this.uniqueUsers.record(userDigest);
-    this.save(ws, { stage: "ready", xuid, displayName, uuid, channel, visible, loadout, lastSeen: now });
+    this.save(ws, { stage: "ready", xuid, displayName, uuid, channel, visible, loadout, profileLoadout, lastSeen: now });
     this.claimLoginRewards(xuid, now, ws);
     this.market.nameContributor(xuid, displayName);
     const modLibrary = this.market.libraryForXbox(xuid);
@@ -606,6 +620,8 @@ export class Hub extends DurableObject<Env> {
     if (state.visible !== visible) {
       const next = { ...state, visible, play: undefined, emote: visible ? state.emote : undefined };
       this.save(ws, next);
+      if (visible && state.privateLoadoutSource && state.loadout) this.shareLoadout(ws, next, state.loadout);
+      this.profiles.recordOutfit(state.xuid);
       if (!visible && state.emote) this.broadcastEmote(next, Date.now());
       // Hiding withdraws from peers who could see the player until now, so it is sent as the visible state.
       if (state.loadout) this.broadcastLoadout(visible ? next : state);
@@ -712,7 +728,15 @@ export class Hub extends DurableObject<Env> {
       const gamertag = this.market.gamertagToFind(call, call.body, Date.now());
       if (gamertag) call = { ...call, player: this.connectedPlayer(ready => sameGamertag(ready.displayName, gamertag)) ?? await findPlayer(gamertag) };
     }
-    const result = this.ctx.storage.transactionSync(() => handle(this.market, call, Date.now()));
+    const result = this.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      const handled = handle(this.market, call, now);
+      if (call.op === "unlink" && handled.cosmetics) {
+        const session = this.market.session(call, now);
+        if (session) this.profiles.clearOutfit(session.account.id);
+      }
+      return handled;
+    });
     if (call.op === "audit" && result.status === 200) result.body = this.editorial.visibleAudit(call, result.body, Date.now());
     if (call.op === "roles" && result.status === 200) await this.nameContributors(result.body as RoleRow[]);
     if ((call.op === "me" || call.op === "username") && result.status === 200) {
@@ -732,9 +756,15 @@ export class Hub extends DurableObject<Env> {
     }
     if (result.status === 200 && ["submit", "decide", "pull", "hide", "suspend", "username"].includes(call.op)) {
       const reason = call.op === "pull" ? "pull" : result.approved !== undefined ? "refresh" : "edit";
-      try { await this.marketSnapshots.publish(reason); }
-      catch { return { status: 503, body: { error: "Saved. Publication is pending and will retry automatically." } }; }
+      return this.publishMarketplaceResult(result, reason);
     }
+    return { status: result.status, body: result.body };
+  }
+
+  /** Completes a saved write's public projection before acknowledging it, or reports durable publication pending. */
+  private async publishMarketplaceResult(result: MarketResult, reason: "edit" | "refresh" | "pull", attributionAccount?: string): Promise<MarketResult> {
+    try { await this.marketSnapshots.publish(reason, attributionAccount); }
+    catch { return { status: 503, body: { error: "Saved. Publication is pending and will retry automatically." } }; }
     return { status: result.status, body: result.body };
   }
 
@@ -764,7 +794,11 @@ export class Hub extends DurableObject<Env> {
       return;
     }
     const hash = await sha256Base64Url(normalizeLinkCode(code));
-    const result = this.ctx.storage.transactionSync(() => this.market.linkXbox(hash, state.xuid, state.displayName, now));
+    const result = this.ctx.storage.transactionSync(() => {
+      const linked = this.market.linkXbox(hash, state.xuid, state.displayName, now);
+      if (linked.ok) this.profiles.recordOutfit(state.xuid, true);
+      return linked;
+    });
     send(ws, { type: "account_link_result", ...result });
     if (result.ok) {
       this.notifyModLibrary(state.xuid);
@@ -915,20 +949,44 @@ export class Hub extends DurableObject<Env> {
 
   /** Validates ownership atomically before replacing every socket's account snapshot. */
   private onLoadout(ws: WebSocket, state: Ready, message: LoadoutState): void {
-    const sources = [...(this.byXuid.get(state.xuid) ?? [])];
-    if (sources.some((source) => {
+    if ([...(this.byXuid.get(state.xuid) ?? [])].some((source) => {
       const current = this.sessions.get(source);
       return current?.stage === "ready" && (current.loadout?.revision ?? -1) >= message.revision;
     })) return;
     const slots = this.ownedLoadout(state.xuid, message.slots);
     if (slots === null) { send(ws, { type: "error", code: "invalid_loadout" }); return; }
-    for (const source of sources) {
+    this.shareLoadout(ws, state, { type: "loadout", revision: message.revision, slots });
+    if (state.visible) this.profiles.recordOutfit(state.xuid);
+    this.broadcastLoadout(state);
+  }
+
+  /** Syncs the game loadout across sockets. A hidden update can reach the profile only when its source becomes visible. */
+  private shareLoadout(ws: WebSocket, state: Ready, loadout: LoadoutState): void {
+    for (const source of this.byXuid.get(state.xuid) ?? []) {
       const current = this.sessions.get(source);
       if (current?.stage === "ready") this.save(source, {
-        ...current, loadout: { type: "loadout", revision: message.revision, slots },
+        ...current, loadout,
+        profileLoadout: state.visible ? loadout : current.profileLoadout,
+        privateLoadoutSource: !state.visible && source === ws,
       });
     }
-    this.broadcastLoadout(state);
+  }
+
+  /** Returns the last publicly eligible outfit while the account has a visible connection. */
+  private visibleOutfit(xuid: string): Record<string, string | null> | null {
+    for (const ws of this.byXuid.get(xuid) ?? []) {
+      const session = this.sessions.get(ws);
+      if (session?.stage === "ready" && session.visible && session.profileLoadout) return session.profileLoadout.slots;
+    }
+    return null;
+  }
+
+  /** Answers one profile request against the current catalog. */
+  async profile(call: ProfileCall): Promise<MarketResult> {
+    this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS);
+    const { publishAttribution, ...result } = this.ctx.storage.transactionSync(() => handleProfile(this.profiles, call, Date.now()));
+    if (publishAttribution) return this.publishMarketplaceResult(result, "edit", publishAttribution);
+    return result;
   }
 
   /** Rechecks grants for new state and replay so a revoked grant cannot survive hibernation. */
@@ -999,14 +1057,23 @@ export class Hub extends DurableObject<Env> {
       }
       return;
     }
-    const cinnabar = xuids.filter((xuid) => this.isVisible(xuid));
-    const cinnabarUuids = uuids.filter((uuid) => this.isVisible(uuid));
-    const contributors = [...cinnabar.filter((xuid) => this.market.isContributor(xuid)),
-      ...cinnabarUuids.filter((uuid) => this.isContributorUuid(uuid))];
+    const cinnabar = xuids.filter((xuid) => this.visibleXuid(xuid, now) !== null);
+    const byUuid = uuids.flatMap((id) => {
+      const xuid = this.visibleXuid(id, now);
+      return xuid === null ? [] : [{ id, xuid }];
+    });
+    const matches = [...cinnabar.map((xuid) => ({ id: xuid, xuid })), ...byUuid];
+    const contributors = matches.filter(({ xuid }) => this.market.isContributor(xuid)).map(({ id }) => id);
+    // Only players this result already reports, so a missing profile says nothing about anyone else.
+    const profiles = matches.flatMap(({ id, xuid }) => {
+      const handle = this.profiles.listedHandle(xuid);
+      return handle ? [{ id, handle }] : [];
+    });
     send(ws, {
       type: "lookup_result", id: lookup.id, cinnabar,
-      ...(lookup.uuids !== undefined ? { cinnabar_uuids: cinnabarUuids } : {}),
+      ...(lookup.uuids !== undefined ? { cinnabar_uuids: byUuid.map(({ id }) => id) } : {}),
       ...(contributors.length ? { contributors } : {}),
+      ...(profiles.length ? { profiles } : {}),
     });
   }
 
@@ -1029,26 +1096,16 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
-  /** Whether a reported player's UUID belongs to a contributor, connected or recently departed. */
-  private isContributorUuid(uuid: string): boolean {
-    for (const ws of this.byUuid.get(uuid) ?? []) {
-      const state = this.sessions.get(ws);
-      if (state?.stage === "ready" && this.market.isContributor(state.xuid)) return true;
-    }
-    const retained = this.linger.get(uuid);
-    return retained !== undefined && this.market.isContributor(retained.xuid);
-  }
-
-  /** Checks active and retained visibility for either kind of identifier. */
-  private isVisible(identifier: string): boolean {
+  /** Resolves a lookup identifier to its XUID only while it has active or retained visible presence. */
+  private visibleXuid(identifier: string, now: number): string | null {
     for (const ws of this.byXuid.get(identifier) ?? this.byUuid.get(identifier) ?? []) {
       const state = this.sessions.get(ws);
-      if (state?.stage === "ready" && state.visible) return true;
+      if (state?.stage === "ready" && state.visible) return state.xuid;
     }
     const retained = this.linger.get(identifier);
-    if (retained && retained.until > Date.now()) return true;
+    if (retained && retained.until > now) return retained.xuid;
     this.linger.delete(identifier);
-    return false;
+    return null;
   }
 
   private reject(ws: WebSocket): void {

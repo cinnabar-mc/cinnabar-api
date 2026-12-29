@@ -1,4 +1,4 @@
-import { catalogResponse, assetResponse, revalidateCatalog } from "./cosmetics";
+import { catalogResponse, assetResponse, cosmeticCors, revalidateCatalog } from "./cosmetics";
 import { authorizePublisher, entitlementCommand, loginRewardCommand } from "./cosmetics-admin";
 import { Hono } from "hono";
 import { bearerMatches } from "./bearer";
@@ -12,6 +12,7 @@ import { isChannel, isModHostRevisionsRequest, isReleaseHookRequest } from "./pr
 import { hubFor } from "./routing";
 import { editorialRoutes } from "./servers/routes";
 import { marketplaceRoutes } from "./marketplace/routes";
+import { profileRoutes } from "./profiles/routes";
 import { renewRevocations } from "./marketplace/revocations";
 import { DEFAULT_HISTORY_RANGE, HISTORY_RANGES, loadHistory, snapshotHistory, type HistoryRange } from "./history-snapshot";
 
@@ -60,7 +61,7 @@ app.get("/v1/presence/players", async (c) => {
   return c.json({ names: await hubFor(c.env).onlineNames() });
 });
 
-app.get("/v1/cosmetics/catalog", revalidateCatalog,
+app.get("/v1/cosmetics/catalog", cosmeticCors, revalidateCatalog,
   publicCache("public, max-age=300"),
   (c) => catalogResponse(c.env.COSMETIC_ASSETS));
 
@@ -74,7 +75,7 @@ app.get("/v1/presence/history", publicCache("public, max-age=60", { range: DEFAU
     return c.json({ error: "history unavailable" }, 503, { "Retry-After": "60" });
   }
 });
-app.get("/v1/cosmetics/assets/:hash",
+app.get("/v1/cosmetics/assets/:hash", cosmeticCors,
   publicCache("public, max-age=31536000, immutable"),
   (c) => assetResponse(c.req.param("hash"), c.env.COSMETIC_ASSETS));
 
@@ -195,6 +196,7 @@ async function publishOfficial(body: ModRelease, env: Env): Promise<204 | 403 | 
   catch { return 503; }
 }
 
+app.route("/v1", profileRoutes);
 app.route("/v1", marketplaceRoutes);
 app.route("/v1", editorialRoutes);
 app.route("/v1", benchmarkRoutes);

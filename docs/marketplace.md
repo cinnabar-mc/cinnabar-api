@@ -37,10 +37,12 @@ Staff role/suspension writes accept `{account_id, role|suspended, reason}`; exis
 also supply a case-insensitive `username`. Audit role/suspension targets use account IDs.
 
 `POST /v1/me/username` takes `{username: "Player_42"}` with the session, `X-Cinnabar-CSRF`
-and the same trusted-Origin checks as other writes. A username can be chosen exactly once.
+and the same trusted-Origin checks as other writes. This route sets the first username only;
+[`POST /v1/me/profile/username`](profiles.md) can also change it once every 30 days.
 It must contain 3–16 ASCII letters, digits or underscores; case is preserved and uniqueness is
-case-insensitive. Reserved names: cinnabar, admin, administrator, moderator, mod, staff, official,
-support, system, root, owner, null, undefined. Success returns the updated `GET /v1/me` body.
+case-insensitive. Staff, brand and website route names listed in `src/marketplace/auth.ts` are reserved,
+including spellings that read like them, and no name may contain “cinnabar”. Accounts that already hold a newly
+reserved name keep it but can't publish a profile under it. Success returns the updated `GET /v1/me` body.
 Invalid or reserved names return 400 with the rules; taken and already-set names return 409.
 Missing session returns 401, bad CSRF/untrusted Origin or suspension returns 403. Five attempts
 per account per ten minutes are allowed, including invalid and taken names; excess returns 429.

@@ -126,7 +126,8 @@ export type ServerMessage =
   | { type: "mod_library"; mods: ModLibraryEntry[] }
   | { type: "error"; code: "unauthorized" | "invalid_loadout" }
   | { type: "error"; code: "rate_limited"; id: number }
-  | { type: "lookup_result"; id: number; cinnabar: string[]; cinnabar_uuids?: string[]; contributors?: string[] }
+  | { type: "lookup_result"; id: number; cinnabar: string[]; cinnabar_uuids?: string[];
+      contributors?: string[]; profiles?: { id: string; handle: string }[] }
   | ({ type: "release" } & ReleaseRecord)
   | { type: "emote"; xuid: string; uuid: string; emote_id: string | null; elapsed_ms: number; valid_for_ms: number };
 

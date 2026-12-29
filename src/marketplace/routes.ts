@@ -27,7 +27,7 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const IMAGE_CSP = "default-src 'none'; sandbox";
 const REVALIDATE = "public, max-age=0, must-revalidate";
 
-type Ctx = Context<{ Bindings: Env }>;
+export type Ctx = Context<{ Bindings: Env }>;
 
 /** The configured website origin, normalised, or null while the marketplace's web access is unconfigured. */
 function siteOrigin(env: Env): string | null {
@@ -96,7 +96,7 @@ const callbackUrl = (c: Ctx) => new URL("/v1/auth/google/callback", c.req.url).t
 export const marketplaceRoutes = new Hono<{ Bindings: Env }>();
 
 /** Credentialed CORS for the configured website; anyone may read the public catalogue without credentials. */
-const cors = async (c: Ctx, next: () => Promise<void>) => {
+export const cors = async (c: Ctx, next: () => Promise<void>) => {
   const origin = c.req.header("Origin");
   const site = siteOrigin(c.env);
   const trusted = !!origin && origin === site;
@@ -108,14 +108,16 @@ const cors = async (c: Ctx, next: () => Promise<void>) => {
       "Access-Control-Max-Age": "600", Vary: "Origin",
     });
   }
-  // Writes from any other browser origin are refused outright; the CSRF token is the second check.
-  if (c.req.method !== "GET" && origin && !trusted) return c.json({ error: "Unknown origin." }, 403);
+  // Cookie-authenticated writes require the website Origin as well as the session's CSRF token.
+  if (c.req.method === "POST" && !trusted && (origin || getCookie(c, SESSION_COOKIE, "host"))) {
+    return c.json({ error: "Unknown origin." }, 403, { "Cache-Control": "no-store" });
+  }
   await next();
   c.res.headers.append("Vary", "Origin");
   if (trusted) {
     c.res.headers.set("Access-Control-Allow-Origin", origin);
     c.res.headers.set("Access-Control-Allow-Credentials", "true");
-  } else if (c.req.method === "GET" && c.req.path.startsWith("/v1/mods")) {
+  } else if (c.req.method === "GET" && /^\/v1\/(?:mods|profiles)/.test(c.req.path)) {
     c.res.headers.set("Access-Control-Allow-Origin", "*");
   }
   // Browsers hide custom headers cross-origin unless they are exposed, and the signature is needed to verify the body.
