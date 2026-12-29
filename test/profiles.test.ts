@@ -132,17 +132,16 @@ describe("publishing", () => {
     expect(await (await publicRead("Minimal")).json()).toEqual({ id: player.id, handle: "Minimal", bio: EDIT.bio, banner: "stars", color: "tide" });
   });
 
-  it("erases the profile and the reports quoting it on deletion, keeping the username", async () => {
-    const player = await account({ handle: "Vanisher" }), reporter = await account();
+  it("erases the saved profile on deletion, keeping the username", async () => {
+    const player = await account({ handle: "Vanisher" });
     await player.save();
-    await reporter.post("/profiles/Vanisher/reports", { reason: "spam", details: "" });
     expect((await player.post("/me/profile/delete")).status).toBe(200);
     expect((await publicRead("Vanisher")).status).toBe(404);
-    for (const table of ["profiles", "profile_reports"]) expect(await sql(`SELECT * FROM ${table} WHERE account_id = ?`, player.id)).toEqual([]);
+    expect(await sql("SELECT * FROM profiles WHERE account_id = ?", player.id)).toEqual([]);
     expect(await player.mine()).toMatchObject({ handle: "Vanisher", saved: false });
   });
 
-  it("leaves staff an audit event when a profile is deleted with open reports", async () => {
+  it("erases deleted profile content while keeping a redacted open case in the moderation queue", async () => {
     const player = await account({ handle: "ReportedDelete" }), reporter = await account(), moderator = await account({ role: "moderator" });
     expect((await player.save({ bio: "Reported bio" })).status).toBe(200);
     expect((await reporter.post("/profiles/ReportedDelete/reports", { reason: "spam", details: "Already reviewed" })).status).toBe(200);
@@ -150,18 +149,14 @@ describe("publishing", () => {
     expect((await moderator.post(`/staff/profiles/reports/${resolved!.id}/resolve`, { note: "Reviewed" })).status).toBe(200);
     expect((await reporter.post("/profiles/ReportedDelete/reports", { reason: "spam", details: "Reporter text" })).status).toBe(200);
     expect((await player.post("/me/profile/delete")).status).toBe(200);
-    expect(await sql("SELECT * FROM profile_reports WHERE account_id = ?", player.id)).toEqual([]);
     expect((await player.post("/me/profile/delete")).status).toBe(200);
-    expect((await player.save()).status).toBe(200);
+    expect((await player.save({ bio: "Reported bio" })).status).toBe(200);
     expect((await publicRead("ReportedDelete")).status).toBe(200);
-    expect((await reporter.get("/staff/audit")).status).toBe(403);
-    const audit = await (await moderator.get("/staff/audit")).json() as { target: string }[];
-    expect(audit.filter(row => row.target === player.id)).toEqual([
-      expect.objectContaining({ actor: player.id, action: "deleted reported profile", note: "The profile had open reports when deleted." }),
-      expect.objectContaining({ actor: moderator.id, action: "resolved profile report", note: "Reviewed" }),
+    expect((await reporter.get("/staff/profiles/reports")).status).toBe(403);
+    const reports = await (await moderator.get("/staff/profiles/reports")).json() as { account_id: string }[];
+    expect(reports.filter(row => row.account_id === player.id)).toEqual([
+      expect.objectContaining({ status: "open", reason: "spam", handle: "", bio: "", details: "", current_handle: "ReportedDelete" }),
     ]);
-    expect(JSON.stringify(audit)).not.toContain("Reported bio");
-    expect(JSON.stringify(audit)).not.toContain("Reporter text");
   });
 
   it("requires a session, CSRF, the site's origin and a username", async () => {
@@ -360,12 +355,12 @@ describe("handles", () => {
     }
   });
 
-  it.each(["detail", "catalogue"] as const)("resumes a legacy rename with a pending %s upload after upgrade", async pending => {
-    const previous = pending === "detail" ? "PreDetail" : "PreCatalogue";
-    const next = pending === "detail" ? "PostDetail" : "PostCatalogue";
+  it.each(["detail", "catalogue", "unrelated"] as const)("handles a legacy rename with a pending %s upload after upgrade", async pending => {
+    const previous = `Pre${pending}`;
+    const next = `Post${pending}`;
     const creator = await account({ handle: previous }), legacy = await account();
     const slug = `upgraded-${pending}`;
-    const version = pending === "detail" ? 77013 : 77014;
+    const version = pending === "detail" ? 77013 : pending === "catalogue" ? 77014 : 77016;
     await sql("INSERT INTO mod_listings (slug, creator, name, summary, description, source, created_at) VALUES (?, ?, '', '', '', '', 0)", slug, creator.id);
     await sql(`INSERT INTO mod_versions (id, slug, version, sha256, bytes, grants, reach, status, submitted_at, decided_at, signature, statement)
       VALUES (?, ?, '1.0.0', ?, 1, '{}', 0, 'approved', 0, 0, 's', '{}')`, version, slug, version.toString(16).padStart(64, "0"));
@@ -380,6 +375,10 @@ describe("handles", () => {
     await sql("CREATE TABLE IF NOT EXISTS profile_attribution_pending (account_id TEXT PRIMARY KEY)");
     await sql("INSERT INTO profile_attribution_pending VALUES (?)", creator.id);
     await sql("UPDATE accounts SET username = ? WHERE id = ?", next, creator.id);
+    if (pending === "unrelated") {
+      await hub().recoverModPublications();
+      await sql("UPDATE mod_snapshots SET generation = 1 WHERE slug = ''");
+    }
     const key = pending === "detail" ? listingKey(slug) : CATALOGUE_KEY;
     const write = env.API_CACHE.put.bind(env.API_CACHE);
     const put = vi.spyOn(env.API_CACHE, "put").mockImplementation(async (object, value, options) => {
@@ -388,7 +387,7 @@ describe("handles", () => {
     });
     try {
       expect((await legacy.post("/me/username", { username: `Other${pending}` })).status).toBe(503);
-      await readAttribution(pending === "detail" ? previous : next, previous);
+      await readAttribution(pending === "detail" ? previous : next, pending === "unrelated" ? next : previous);
       await runInDurableObject(hub(), (_, state) => state.storage.transactionSync(() => {
         const storage = state.storage.sql;
         storage.exec("DROP TRIGGER IF EXISTS mod_attribution_catalogue");
@@ -397,11 +396,12 @@ describe("handles", () => {
         storage.exec("DELETE FROM market_schema WHERE version > 16");
         new MarketplaceStore(storage, new Set());
       }));
-      expect((await creator.post("/me/profile/username", { username: next })).status).toBe(503);
+      expect((await creator.post("/me/profile/username", { username: next })).status).toBe(pending === "detail" ? 503 : 200);
     } finally {
       put.mockRestore();
     }
     expect((await creator.post("/me/profile/username", { username: next })).status).toBe(200);
+    if (pending === "catalogue") await hub().recoverModPublications();
     await readAttribution(next, next);
   });
 

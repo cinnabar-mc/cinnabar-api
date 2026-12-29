@@ -6,9 +6,9 @@ and default styling. The player can turn visibility off in Privacy Settings. The
 outfits, badges, account dates or links from in-game player lists. Staff hides and account suspensions take precedence.
 
 Enable the default only after the signed-in Privacy Settings control is live and verified. Turning the default
-off hides implicit pages and respects all saved choices. Deleting a profile erases its content and reports and keeps it
-hidden until the player publishes again. If any report was open, the staff audit log records the deletion with the
-account ID, time and a fixed note.
+off hides implicit pages and respects all saved choices. Deleting a profile erases its content, removes resolved reports
+and keeps it hidden until the player publishes again. Staff's open cases remain queued with the saved handle, bio
+and report text erased.
 
 ## Identity
 

@@ -369,9 +369,8 @@ keep its matching credential in a release environment restricted to release refs
   are kept only in the browser's encrypted cookie, for at most ten minutes.
 - A saved profile stores its bio, banner, colour, showcased items, visible sections and, while the character section
   is on, the last outfit worn on the linked Xbox account with presence visible. Unpublishing hides the page on the next
-  read. Deleting erases the saved profile and its reports and keeps the page private. Staff blocks survive deletion.
-  If any report was open, the staff audit log records that the account deleted a reported profile. Staff-only reports
-  keep the reporter's account ID, their text, and the handle and bio at the time until erased.
+  read. Deleting erases the saved profile, removes resolved reports and keeps the page private. Staff blocks survive
+  deletion. Open reports remain in the staff queue with their text and the saved handle and bio erased.
   A changed username stays held for its old account for 30 days.
   Public profiles never contain an XUID, gamertag, email, server or online status.
 - The marketplace also keeps:

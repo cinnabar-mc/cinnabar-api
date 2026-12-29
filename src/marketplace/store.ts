@@ -339,7 +339,7 @@ export class MarketplaceStore {
       `CREATE TRIGGER IF NOT EXISTS mod_attribution_catalogue AFTER UPDATE OF generation ON mod_snapshots WHEN NEW.slug = '' AND NEW.generation = 0 BEGIN
         DELETE FROM mod_attribution_pending WHERE catalogue_pending = 1;
       END`);
-    // Old receipts tracked the whole queue. Transfer dirty credited details and any catalogue already awaiting upload.
+    // Old receipts did not identify catalogue writes. Transfer only dirty details tied to each account's credits.
     migrate(18,
       "CREATE TABLE IF NOT EXISTS profile_attribution_pending (account_id TEXT PRIMARY KEY)",
       `WITH credits AS (
@@ -351,9 +351,7 @@ export class MarketplaceStore {
         SELECT credits.account_id, s.slug, 0 FROM credits JOIN mod_snapshots s ON s.slug = credits.slug
         WHERE s.generation > 0 AND (s.summary IS NOT NULL OR EXISTS (
           SELECT 1 FROM mod_versions v WHERE v.slug = s.slug AND ${PUBLISHED}
-        ))
-        UNION ALL SELECT receipt.account_id, '', 1 FROM profile_attribution_pending receipt
-        WHERE EXISTS (SELECT 1 FROM mod_snapshots WHERE slug = '' AND generation > 0)`,
+        ))`,
       "DELETE FROM profile_attribution_pending");
   }
 
