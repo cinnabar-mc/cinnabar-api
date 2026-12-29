@@ -20,7 +20,7 @@ const full = {
   mods: [{ name: "Example HUD", version: "1.0.0", slug: "example-hud" }],
   hud: { schema: 4, values: { gui_scale: 2 }, gui_scale: -1 },
   video: { schema: 4, values: { gfx_fov: 90 }, summary: [{ label: "FOV", value: "90" }] },
-  controls: { schema: 4, values: { sensitivity: 60 }, keys: { "key.jump": 44 } },
+  controls: { schema: 4, values: { sensitivity: 60 }, keys: { "key.jump": 44, "gamepad:key.jump": 512 } },
 };
 let account = 2535400000300000;
 const nextAccount = () => String(account++);

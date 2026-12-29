@@ -1707,7 +1707,7 @@
     "SetupOptionName": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[a-zA-Z0-9_.]+$"
+      "pattern": "^[a-zA-Z0-9_.:]+$"
     },
     "SetupDocument": {
       "description": "A published setup, at most 12 KiB as JSON. Every part is optional and an absent part was not shared. Options a settings part omits are at their defaults. Packs, mods and cosmetics are references only: receivers list what the player lacks and never fetch, install or unlock it. Receivers treat the whole document as untrusted.",
@@ -1948,7 +1948,7 @@
               }
             },
             "touch_layout": {
-              "description": "The client's own touch layout code.",
+              "description": "The client's own touch layout code. Without one, receivers keep their layout.",
               "type": "string",
               "maxLength": 4096,
               "pattern": "^[!-~]+$"
