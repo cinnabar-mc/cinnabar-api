@@ -796,6 +796,14 @@ export class MarketplaceStore {
       .some(listing => !!this.publicVersion(listing));
   }
 
+  /** Whether projecting a public listing credits this account as creator or as a reviewer anywhere in its history. */
+  hasPublicAttribution(accountId: string): boolean {
+    return this.hasPublicMod(accountId) || this.sql.exec<{ slug: string }>(`SELECT DISTINCT v.slug
+      FROM mod_approvals a JOIN mod_versions v ON v.id = a.version_id JOIN mod_pipeline p ON p.version_id = v.id
+      WHERE a.account_id = ? AND v.status = 'approved'`, accountId).toArray()
+      .some(({ slug }) => !!this.publicVersion(this.listing(slug)));
+  }
+
   /** Files a report against a visible listing's live version; suspended accounts can't report. */
   report(caller: Caller, slug: string, input: unknown, now: number): MarketResult {
     const session = this.writer(caller, now);

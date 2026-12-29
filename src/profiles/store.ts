@@ -27,6 +27,7 @@ const fail = (status: number, error: string): MarketResult => ({ status, body: {
 /** One answer for every handle without a public page, so nobody can tell a private or hidden profile from an unused name. */
 const NO_PROFILE = fail(404, "No public profile with that name.");
 const SUSPENDED = fail(403, "Your account is suspended.");
+type ProfileResult = MarketResult & { publishAttribution?: boolean };
 
 /**
  * Public profiles of eligible Cinnabar accounts, identified by account ID and reached by username.
@@ -184,12 +185,15 @@ export class ProfileStore {
     return this.mine(caller, now);
   }
 
-  /** Claims the account's first username or replaces its current one. */
-  rename(caller: Caller, input: unknown, now: number): MarketResult {
+  /** Claims or changes a username, requesting snapshot publication when the account is publicly credited. */
+  rename(caller: Caller, input: unknown, now: number): ProfileResult {
     const session = this.market.writer(caller, now);
     if ("status" in session) return session;
     if (session.account.suspended) return SUSPENDED;
-    return this.market.changeUsername(session.account, input, now) ?? this.mine(caller, now);
+    const refused = this.market.changeUsername(session.account, input, now);
+    if (refused) return refused;
+    // An identical retry must also finish publication if the previous rename was saved but could not publish.
+    return { ...this.mine(caller, now), publishAttribution: this.market.hasPublicAttribution(session.account.id) };
   }
 
   /** Erases the profile and its reports, leaving a private choice and any staff block in force. */
@@ -277,8 +281,8 @@ export type ProfileCall = Caller & (
   | { op: "report"; handle: string; body: unknown } | { op: "reports" } | { op: "resolve"; id: number; body: unknown } | { op: "hide"; body: unknown }
 );
 
-/** Routes one call to the store. */
-export function handleProfile(store: ProfileStore, call: ProfileCall, now: number): MarketResult {
+/** Routes one call to the store and signals when a handle write must refresh public marketplace attribution. */
+export function handleProfile(store: ProfileStore, call: ProfileCall, now: number): ProfileResult {
   switch (call.op) {
     case "read": return store.read(call.handle);
     case "mine": return store.mine(call, now);

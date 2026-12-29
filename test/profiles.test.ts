@@ -6,6 +6,7 @@ import schema from "../schema/v1.json";
 import catalog from "../src/catalog.json";
 import { identityUuid } from "../src/identity";
 import { sha256Base64Url } from "../src/marketplace/auth";
+import { MarketplaceSnapshots } from "../src/marketplace/snapshots";
 import { MarketplaceStore } from "../src/marketplace/store";
 import { ProfileStore } from "../src/profiles/store";
 import { hub, installFakeIssuer, login, type Client } from "./helpers";
@@ -189,6 +190,30 @@ describe("handles", () => {
     expect((await publicRead("FirstHandle")).status).toBe(200);
   });
 
+  it("claims and renames a profile-only handle during unrelated marketplace publication failures", async () => {
+    const player = await account({ handle: "SoloProfile" }), claimant = await account(), legacy = await account();
+    expect((await player.save()).status).toBe(200);
+    await sql("INSERT INTO mod_listings (slug, creator, name, summary, description, source, created_at) VALUES ('private-draft', ?, '', '', '', '', 0)", player.id);
+    const publish = vi.spyOn(MarketplaceSnapshots.prototype, "publish").mockRejectedValue(new Error("Catalogue unavailable"));
+    try {
+      // The marketplace route still reports its publication failure.
+      expect((await legacy.post("/me/username", { username: "LegacyPlayer" })).status).toBe(503);
+      expect(publish).toHaveBeenCalledOnce();
+      publish.mockClear();
+
+      const renamed = await player.post("/me/profile/username", { username: "NewSoloProfile" });
+      expect(renamed.status).toBe(200);
+      expect(await renamed.json()).toMatchObject({ handle: "NewSoloProfile", handle_change_at: expect.any(String) });
+      expect((await publicRead("SoloProfile")).status).toBe(404);
+      expect((await publicRead("NewSoloProfile")).status).toBe(200);
+      expect((await player.post("/me/profile/username", { username: "NextSoloProfile" })).status).toBe(409);
+      expect((await claimant.post("/me/profile/username", { username: "FirstSoloProfile" })).status).toBe(200);
+      expect(publish).not.toHaveBeenCalled();
+    } finally {
+      publish.mockRestore();
+    }
+  });
+
   it("refreshes public marketplace attribution before returning a successful rename", async () => {
     const player = await account({ handle: "OldCreator" });
     await sql("INSERT INTO mod_listings (slug, creator, name, summary, description, source, created_at) VALUES ('rename-mod', ?, '', '', '', '', 0)", player.id);
@@ -209,6 +234,29 @@ describe("handles", () => {
     await attribution("OldCreator");
     expect((await player.post("/me/profile/username", { username: "NewCreator" })).status).toBe(200);
     await attribution("NewCreator");
+
+    const reviewer = await account({ handle: "OldReviewer", role: "moderator" });
+    await sql(`INSERT INTO mod_versions (id, slug, version, sha256, bytes, grants, reach, status, submitted_at, decided_at, signature, statement, pulled)
+      VALUES (77000, 'rename-mod', '0.9.0', ?, 1, '{}', 0, 'approved', 0, 0, 's', '{}', 1)`, "b".repeat(64));
+    await sql("INSERT INTO mod_pipeline (version_id, metadata, job_id, publish_mode) VALUES (77000, '{}', 'old-rename', 'manual')");
+    await sql("INSERT INTO mod_approvals (version_id, account_id, admin, at) VALUES (77000, ?, 0, 0)", reviewer.id);
+    await hub().recoverModPublications();
+    const history = async () => {
+      const detail = await exports.default.fetch("https://api.test/v1/mods/rename-mod");
+      expect(detail.status).toBe(200);
+      return (await detail.json() as { history: unknown[] }).history;
+    };
+    expect(await history()).toContainEqual(expect.objectContaining({ version: "0.9.0", pulled: true, reviewers: ["OldReviewer"] }));
+    const publish = vi.spyOn(MarketplaceSnapshots.prototype, "publish").mockRejectedValueOnce(new Error("Catalogue unavailable"));
+    try {
+      expect((await reviewer.post("/me/profile/username", { username: "NewReviewer" })).status).toBe(503);
+      expect((await reviewer.mine()).handle).toBe("NewReviewer");
+      expect(await history()).toContainEqual(expect.objectContaining({ version: "0.9.0", pulled: true, reviewers: ["OldReviewer"] }));
+      expect((await reviewer.post("/me/profile/username", { username: "NewReviewer" })).status).toBe(200);
+      expect(await history()).toContainEqual(expect.objectContaining({ version: "0.9.0", pulled: true, reviewers: ["NewReviewer"] }));
+    } finally {
+      publish.mockRestore();
+    }
   });
 
   it("renames once a month and holds the old name for everyone", async () => {

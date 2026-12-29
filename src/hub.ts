@@ -972,8 +972,8 @@ export class Hub extends DurableObject<Env> {
   /** Answers one profile request against the current catalog. */
   async profile(call: ProfileCall): Promise<MarketResult> {
     this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS);
-    const result = this.ctx.storage.transactionSync(() => handleProfile(this.profiles, call, Date.now()));
-    if (call.op === "rename" && result.status === 200) return this.publishMarketplaceResult(result, "edit");
+    const { publishAttribution, ...result } = this.ctx.storage.transactionSync(() => handleProfile(this.profiles, call, Date.now()));
+    if (publishAttribution) return this.publishMarketplaceResult(result, "edit");
     return result;
   }
 
