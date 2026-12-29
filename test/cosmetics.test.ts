@@ -15,6 +15,20 @@ const item = catalog.items[0]!;
 beforeAll(installFakeIssuer);
 afterEach(() => Promise.all(open.splice(0).map((client) => (client.close(), client.closed))));
 
+it("admits wings alongside an owned cloth cape and preserves legacy cape loadouts", () => {
+  const { tag, legacy_slot: back, equipment_slot: cape } = schema.$defs.CosmeticSlot["x-cloth-cape"];
+  const wings = { ...item, slot: back, id: "cinnabar:test_wings", free: true };
+  const cloth = { ...item, slot: back, id: "cinnabar:test_cloth", tags: [tag], free: false };
+  const items = [wings, cloth];
+  const owns = (id: string) => id === cloth.id;
+  const paired = { [back]: wings.id, [cape]: cloth.id };
+  expect(admitLoadout(paired, owns, items)).toEqual(paired);
+  expect(admitLoadout({ [back]: cloth.id }, owns, items)).toEqual({ [back]: cloth.id });
+  expect(admitLoadout(paired, () => false, items)).toBeNull();
+  expect(admitLoadout({ [cape]: wings.id }, owns, items)).toBeNull();
+  expect(admitLoadout({ [back]: cloth.id, [cape]: cloth.id }, owns, items)).toBeNull();
+});
+
 /** Authenticates a fixture account and owns its cleanup. */
 async function player(xuid: string, visible = true) {
   const { client } = await login({ xuid, visible });
