@@ -4,6 +4,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Hub } from "../src/hub";
+import { identityUuid } from "../src/identity";
 import contract from "../.generated/contract.json";
 import { MAX_EXECUTABLE_BYTES, readComponent } from "../src/marketplace/component";
 import { TOKEN_URL, USERINFO_URL } from "../src/marketplace/google";
@@ -1670,6 +1671,43 @@ describe("admin role dashboard", () => {
       expect(welcome.owned_cosmetics).toEqual([other.id, contributor.id]);
       expect(await roster(owner)).toContainEqual(expect.objectContaining({ xuid, gamertag: "Artist Renamed" }));
 
+      // Rosters learn who contributes, by XUID or UUID, only for players the lookup already reports.
+      const plain = await login({ xuid: "99015" });
+      open.push(plain.client);
+      const uuid = await identityUuid(xuid);
+      plain.client.send({ type: "lookup", id: 1, xuids: [xuid, "99015", OWNER], uuids: [uuid] });
+      expect(await plain.client.next()).toEqual({ type: "lookup_result", id: 1, cinnabar: [xuid, "99015"],
+        cinnabar_uuids: [uuid], contributors: [xuid, uuid] });
+
+      // Only a membership that really changed makes the next lookup read the list again.
+      const listReads = await runInDurableObject(hub(), (_: Hub, state) => {
+        const exec = vi.spyOn(state.storage.sql, "exec");
+        return () => exec.mock.calls.filter(([query]) => query === "SELECT xuid FROM contributors").length;
+      });
+      expect((await owner.post(path, { action: "grant", gamertag: "Artist Renamed", reason: "Retry" })).status).toBe(409);
+      expect((await owner.post(path, { action: "revoke", id: 999_999, reason: "Stale" })).status).toBe(404);
+      await hub().setCosmeticEntitlements(OWNER, [contributor.id], true);
+      expect(await hub().importContributor(OWNER)).toEqual({ linked: true, founder: true });
+      expect(await plain.client.lookup([xuid], 5)).toEqual({ type: "lookup_result", id: 5, cinnabar: [xuid], contributors: [xuid] });
+      expect(listReads()).toBe(0);
+
+      // A contributor who just left is still reported for a while, and still marked, until the role ends.
+      const left = await login({ xuid: "99317" });
+      const leftUuid = await identityUuid("99317");
+      await hub().setCosmeticEntitlements("99317", [contributor.id], true);
+      expect(await hub().importContributor("99317")).toEqual({ linked: false, founder: false });
+      left.client.close();
+      await left.client.closed;
+      const lookup = { type: "lookup", xuids: ["99317"], uuids: [leftUuid] };
+      const answer = { type: "lookup_result", cinnabar: ["99317"], cinnabar_uuids: [leftUuid] };
+      plain.client.send({ ...lookup, id: 3 });
+      expect(await plain.client.next()).toEqual({ ...answer, id: 3, contributors: ["99317", leftUuid] });
+      expect(listReads()).toBe(1);
+      const departed = (await roster(owner)).find(r => r.xuid === "99317")!;
+      expect((await owner.post(path, { action: "revoke", id: departed.contributor_id, reason: "Retired" })).status).toBe(200);
+      plain.client.send({ ...lookup, id: 4 });
+      expect(await plain.client.next()).toEqual({ ...answer, id: 4 });
+
       const player = await signIn(xuid, "ArtistTwo");
       await promote(owner, "ArtistTwo", "admin");
       expect(await next(client, "promoted")).toMatchObject({ owned_cosmetics: [other.id, contributor.id, founder.id] });
@@ -1683,6 +1721,7 @@ describe("admin role dashboard", () => {
       const history = await (await owner.get(path + "/audit")).json() as { target: string; target_name: string }[];
       expect(history.filter(entry => entry.target.includes(xuid)).map(entry => entry.target_name)).toEqual(["Artist Renamed", "Artist Renamed"]);
       expect(await next(client, "removed")).toMatchObject({ owned_cosmetics: [other.id] });
+      expect(await plain.client.lookup([xuid], 2)).toEqual({ type: "lookup_result", id: 2, cinnabar: [xuid] });
     } finally {
       await env.COSMETIC_ASSETS.delete(CATALOG_KEY);
       await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);

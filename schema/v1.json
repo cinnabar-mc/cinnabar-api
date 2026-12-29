@@ -441,7 +441,7 @@
       }
     },
     "LookupResult": {
-      "description": "Each array contains only matches from the corresponding request array. cinnabar_uuids may be omitted when no UUID array was requested.",
+      "description": "Each array contains only matches from the corresponding request array. cinnabar_uuids may be omitted when no UUID array was requested. contributors repeats the matches that belong to contributors and is omitted when there are none.",
       "type": "object",
       "required": [
         "type",
@@ -467,6 +467,20 @@
           "maxItems": 128,
           "items": {
             "$ref": "#/$defs/Uuid"
+          }
+        },
+        "contributors": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Xuid"
+              },
+              {
+                "$ref": "#/$defs/Uuid"
+              }
+            ]
           }
         }
       }

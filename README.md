@@ -76,6 +76,8 @@ so reconnecting clients supply their signed identity again.
   Reconnecting or opening another socket does not reset the bucket.
   Results contain `cinnabar` XUID matches and, when UUIDs were requested, `cinnabar_uuids` UUID
   matches. Each result array contains only identifiers from its corresponding request array.
+  When any match is a contributor, `contributors` repeats those identifiers from both arrays, so the
+  client can mark their badge. It never names a player the result doesn't already report.
 - Welcome advertises `lookup_batch_max`, `lookup_bucket_capacity`, `lookup_refill_per_min`,
   `cache_ttl_ms` (120,000), `ping_interval_ms` (30,000), and `reconnect_max_ms` (300,000).
   These fields and `hello.client_build` are optional in v1. Catch-up compares version, then build.
