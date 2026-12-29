@@ -1,6 +1,6 @@
 import { validUsername } from "../marketplace/auth";
 import { atLeast, clip, fieldsOf, malformedText, trimmed } from "../marketplace/policy";
-import type { Caller, MarketResult, MarketplaceStore } from "../marketplace/store";
+import { staleSignIn, type Caller, type MarketResult, type MarketplaceStore } from "../marketplace/store";
 import { BADGES, EARLY_ADOPTER_BEFORE, NEW_PROFILE, PROFILE_OPTIONS, PROFILE_REPORT_REASONS, parseEdit, type Badge, type ProfileEdit, type Section } from "./policy";
 
 const EDIT_WINDOW_MS = 600_000;
@@ -240,6 +240,8 @@ export class ProfileStore {
   hide(caller: Caller, input: unknown, now: number): MarketResult {
     const staff = this.market.staff(caller, now, true);
     if ("status" in staff) return staff;
+    const stale = staleSignIn(staff, "hiding or restoring profiles", now);
+    if (stale) return stale;
     const body = fieldsOf(input);
     const target = typeof body.id === "string" ? this.market.account(body.id) : null;
     if (!target) return fail(404, "No such player.");

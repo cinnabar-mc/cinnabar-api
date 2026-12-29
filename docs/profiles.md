@@ -26,7 +26,7 @@ All bodies are JSON. Writes need the session cookie, the website `Origin` and `X
 | `POST /v1/me/profile/delete` | owner | erases the profile |
 | `GET /v1/staff/profiles/reports` | moderator | reports, open first |
 | `POST /v1/staff/profiles/reports/:id/resolve` | moderator | `{note}` |
-| `POST /v1/staff/profiles/hide` | moderator | `{id, hidden, reason}`; only admins restore |
+| `POST /v1/staff/profiles/hide` | moderator | `{id, hidden, reason}`; needs a sign-in from the last 10 minutes; only admins restore |
 
 Private, hidden, suspended, reserved and unused handles all answer the same 404. An account can make 20 changes per ten
 minutes. `schema/v1.json` defines `PublicProfile`, `ProfileEdit` and every choice and limit; the editor receives them as

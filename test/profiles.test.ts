@@ -274,6 +274,9 @@ describe("reports and moderation", () => {
 
     expect((await reporter.post("/staff/profiles/hide", { id: player.id, hidden: true, reason: "no" })).status).toBe(403);
     expect((await moderator.post("/staff/profiles/hide", { id: player.id, hidden: true, reason: "" })).status).toBe(400);
+    await sql("UPDATE web_sessions SET created_at = created_at - ? WHERE account_id = ?", 10 * 60_000, moderator.id);
+    expect((await moderator.post("/staff/profiles/hide", { id: player.id, hidden: true, reason: "Rude bio" })).status).toBe(401);
+    await sql("UPDATE web_sessions SET created_at = created_at + ? WHERE account_id = ?", 10 * 60_000, moderator.id);
     expect((await moderator.post("/staff/profiles/hide", { id: player.id, hidden: true, reason: "Rude bio" })).status).toBe(200);
     expect((await moderator.post(`/staff/profiles/reports/${open[0]!.id}/resolve`, { note: "Hidden" })).status).toBe(200);
     expect((await publicRead("Reported")).status).toBe(404);

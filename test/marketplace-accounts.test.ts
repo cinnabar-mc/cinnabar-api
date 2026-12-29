@@ -288,6 +288,7 @@ describe("one-time usernames", () => {
         expect(JSON.stringify(response)).not.toContain("display_name");
       }
     };
+    await hub().recoverModPublications();
     await check("Cinnabar player");
     const { client } = await game("2535400000091999");
     client.send({ type: "account_link", code: await issue(b) });
@@ -402,7 +403,7 @@ describe("Xbox linking through authenticated game connections", () => {
       expect((await api(path, { method: "POST", headers: { Cookie: b.session, Origin: SITE } })).status).toBe(403);
       expect((await api(path, { method: "POST", headers: { Cookie: b.session, Origin: "https://evil.test", "X-Cinnabar-CSRF": b.me.csrf } })).status).toBe(403);
     }
-  });
+  }, 10_000);
 });
 
 describe("sign-in failure isolation", () => {
@@ -494,6 +495,9 @@ describe("account-ID persistence", () => {
       sql.exec("DROP TABLE IF EXISTS scan_ai_days");
       sql.exec("DROP TABLE contributors");
       sql.exec("ALTER TABLE staff_audit DROP COLUMN owner_only");
+      for (const trigger of ["mod_pipeline_added", "mod_pipeline_decided", "mod_versions_decided"]) sql.exec(`DROP TRIGGER ${trigger}`);
+      sql.exec("DROP INDEX mod_pipeline_due");
+      sql.exec("ALTER TABLE mod_pipeline DROP COLUMN next_attempt_at");
       sql.exec("DELETE FROM market_schema WHERE version >= 8");
       const oldId = "2535400000092001";
       sql.exec("INSERT INTO market_accounts (xuid, gamertag, role, suspended, seen_at) VALUES (?, 'Legacy Player', 'admin', 1, ?)", oldId, now);

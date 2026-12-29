@@ -1,11 +1,11 @@
 import { equalHash, USERNAME_RULES, validUsername, type ProviderIdentity } from "./auth";
 import { compareVersions, type ModLibraryEntry } from "../protocol";
-import type { MarketplaceUpdateQuery } from "./updates";
+import { updateCandidates } from "./updates";
 import { canonicalRelease, type ModRelease } from "../mod-releases";
 import { OFFICIAL_CREATOR, OFFICIAL_POLICY, OFFICIAL_SLUG } from "./official";
 import {
   ROLES, STAFF_MANAGERS_ONLY, approvalRule, approvalsComplete, atLeast, canApprove, canReview, canSetRole, clip, fieldsOf, grantDiff,
-  malformedText, managesStaff, reachOf, requestedCapabilities, trimmed, validateListing, type Actor, type Grants, type ListingFields,
+  heldCapabilities, malformedText, managesStaff, reachOf, trimmed, validateListing, type Actor, type Grants, type ListingFields,
   type Reach, type ReviewState, type Role,
 } from "./policy";
 import { revocationBody, withinRevocationBudget, type RevokedRow } from "./revocations";
@@ -15,8 +15,10 @@ import { parseGamertag, type XboxPlayer } from "../xbox-profiles";
 /** How long a changed username stays unchanged, and how long nobody can take the one it replaced. */
 export const USERNAME_CHANGE_MS = 30 * 24 * 3_600_000;
 export const SESSION_MS = 30 * 24 * 3_600_000;
-/** Role changes need a sign-in this recent. */
-const ROLE_CHANGE_SIGN_IN_MS = 10 * 60_000;
+/** Role changes, approvals, pulls, suspensions and profile hiding need a sign-in this recent. */
+const SENSITIVE_SIGN_IN_MS = 10 * 60_000;
+/** A failed publication waits as long again as it has already been pending, up to this long. */
+const PUBLISH_RETRY_MAX_MS = 15 * 60_000;
 const MAX_PENDING_SUBMISSIONS = 5;
 const MAX_REPORTS_PER_DAY = 10;
 const MAX_LIBRARY = 100;
@@ -101,8 +103,14 @@ export interface SubmittedFile { sha256: string; bytes: number; grants: Grants |
  */
 type PipelineRow = {
   version_id: number; metadata: string; media: string; icon_error: string | null; baseline: number | null;
-  job_id: string; completed_at: number | null; publish_mode: "manual" | "automatic" | "official" | null; promotion_attempt_at: number;
+  job_id: string; completed_at: number | null; publish_mode: "manual" | "automatic" | "official" | null;
+  /** When a decided version is next due to publish, or null; triggers set and clear it, see migration 15. */
+  next_attempt_at: number | null;
 };
+
+/** Refuses a sensitive staff action from an old sign-in, so a borrowed thirty-day session can't perform it. */
+export const staleSignIn = (session: { created_at: number }, action: string, now: number): MarketResult | null =>
+  session.created_at + SENSITIVE_SIGN_IN_MS <= now ? fail(401, `For safety, sign out and sign in again before ${action}.`) : null;
 
 const ok = (body: unknown, extra: Partial<MarketResult> = {}): MarketResult => ({ status: 200, body, ...extra });
 const fail = (status: number, error: string, fields?: Record<string, string>): MarketResult =>
@@ -111,7 +119,7 @@ const fail = (status: number, error: string, fields?: Record<string, string>): M
 const parseWellFormed = (json: string): unknown => JSON.parse(json, (_, value) => typeof value === "string" ? value.toWellFormed() : value);
 
 /** A version's listing snapshot; snapshots migrated from before category, license and notes read them as "". */
-const snapshotOf = (p: PipelineRow): ListingFields => ({ category: "", license: "", notes: "", ...JSON.parse(p.metadata) });
+const snapshotOf = (p: Pick<PipelineRow, "metadata">): ListingFields => ({ category: "", license: "", notes: "", ...JSON.parse(p.metadata) });
 /** Public versions are approved and signed, official ones with a recorded official release; revoked official bytes stay withdrawn. */
 const PUBLISHED = `v.status = 'approved' AND v.signature IS NOT NULL AND v.statement IS NOT NULL AND v.pulled = 0
   AND EXISTS (SELECT 1 FROM mod_pipeline p WHERE p.version_id = v.id
@@ -269,10 +277,60 @@ export class MarketplaceStore {
         FROM contributors_by_account c LEFT JOIN xbox_links x ON x.account_id = c.account_id
         WHERE COALESCE(c.pending_xuid, x.xuid) IS NOT NULL`,
       "DROP TABLE contributors_by_account");
+    // Index the lookups and expiry sweeps that scanned whole tables, and queue publications by when they are next due.
+    // Triggers own the queue, because a rolled-back release keeps deciding and publishing without knowing about it.
+    const queue = (version: string) => `UPDATE mod_pipeline SET next_attempt_at = (SELECT 0 FROM mod_versions v
+      WHERE v.id = ${version} AND v.status = 'submitted' AND mod_pipeline.publish_mode IS NOT NULL) WHERE version_id = ${version};`;
+    migrate(15,
+      "CREATE INDEX IF NOT EXISTS web_sessions_expiry ON web_sessions (created_at)",
+      "CREATE INDEX IF NOT EXISTS web_sessions_account ON web_sessions (account_id)",
+      "CREATE INDEX IF NOT EXISTS mod_upload_attempts_at ON mod_upload_attempts (at)",
+      "CREATE INDEX IF NOT EXISTS username_attempts_at ON username_attempts (at)",
+      "CREATE INDEX IF NOT EXISTS account_link_attempts_at ON account_link_attempts (at)",
+      "CREATE INDEX IF NOT EXISTS mod_library_version ON mod_library (version_id)",
+      "CREATE INDEX IF NOT EXISTS mod_listings_creator ON mod_listings (creator)",
+      "CREATE INDEX IF NOT EXISTS mod_reports_reporter ON mod_reports (reporter, at)",
+      "ALTER TABLE mod_pipeline ADD COLUMN next_attempt_at INTEGER",
+      "CREATE INDEX mod_pipeline_due ON mod_pipeline (next_attempt_at) WHERE next_attempt_at IS NOT NULL",
+      `UPDATE mod_pipeline SET next_attempt_at = 0 WHERE publish_mode IS NOT NULL
+        AND version_id IN (SELECT id FROM mod_versions WHERE status = 'submitted')`,
+      `CREATE TRIGGER mod_pipeline_added AFTER INSERT ON mod_pipeline WHEN NEW.publish_mode IS NOT NULL BEGIN ${queue("NEW.version_id")} END`,
+      `CREATE TRIGGER mod_pipeline_decided AFTER UPDATE OF publish_mode ON mod_pipeline BEGIN ${queue("NEW.version_id")} END`,
+      `CREATE TRIGGER mod_versions_decided AFTER UPDATE OF status ON mod_versions BEGIN ${queue("NEW.id")} END`);
+    // Keep snapshot work durable across restarts and older writers. The empty slug represents the catalogue.
+    const dirty = `ON CONFLICT(slug) DO UPDATE SET generation = generation + 1,
+      withdrawal = MAX(withdrawal, excluded.withdrawal);`;
+    migrate(16,
+      "CREATE TABLE IF NOT EXISTS mod_snapshots (slug TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 1, withdrawal INTEGER NOT NULL DEFAULT 0, summary TEXT)",
+      "CREATE INDEX IF NOT EXISTS mod_snapshots_pending ON mod_snapshots (withdrawal, slug) WHERE generation > 0",
+      "CREATE INDEX IF NOT EXISTS mod_versions_pending ON mod_versions (slug) WHERE status = 'submitted'",
+      "CREATE INDEX IF NOT EXISTS mod_versions_revoked ON mod_versions (id) WHERE pulled = 1",
+      "CREATE INDEX IF NOT EXISTS mod_reviewers ON mod_approvals (account_id, version_id)",
+      "INSERT OR IGNORE INTO mod_snapshots (slug) SELECT slug FROM mod_listings UNION ALL SELECT ''",
+      ...["INSERT", "UPDATE OF status, statement, signature, pulled, grants"].map((event, index) =>
+        `CREATE TRIGGER IF NOT EXISTS mod_snapshot_version_${index} AFTER ${event} ON mod_versions BEGIN
+          INSERT INTO mod_snapshots (slug, withdrawal) VALUES (NEW.slug, NEW.pulled) ${dirty} END`),
+      `CREATE TRIGGER IF NOT EXISTS mod_snapshot_pipeline AFTER UPDATE OF publish_mode ON mod_pipeline BEGIN
+        INSERT INTO mod_snapshots (slug) SELECT slug FROM mod_versions WHERE id = NEW.version_id ${dirty} END`,
+      `CREATE TRIGGER IF NOT EXISTS mod_snapshot_digest AFTER UPDATE OF pulled ON mod_versions
+        WHEN NEW.slug = '${OFFICIAL_SLUG}' BEGIN
+          INSERT INTO mod_snapshots (slug, withdrawal) SELECT DISTINCT slug, NEW.pulled FROM mod_versions WHERE sha256 = NEW.sha256 ${dirty} END`,
+      `CREATE TRIGGER IF NOT EXISTS mod_snapshot_visibility AFTER UPDATE OF hidden ON mod_listings BEGIN
+        INSERT INTO mod_snapshots (slug, withdrawal) VALUES (NEW.slug, NEW.hidden) ${dirty} END`,
+      `CREATE TRIGGER IF NOT EXISTS mod_snapshot_creator AFTER UPDATE OF suspended, username ON accounts BEGIN
+        INSERT INTO mod_snapshots (slug, withdrawal) SELECT slug, NEW.suspended FROM mod_listings WHERE creator = NEW.id ${dirty} END`,
+      `CREATE TRIGGER IF NOT EXISTS mod_snapshot_reviewer AFTER UPDATE OF username ON accounts BEGIN
+        INSERT INTO mod_snapshots (slug) SELECT DISTINCT v.slug FROM mod_approvals a JOIN mod_versions v ON a.version_id = v.id
+        WHERE a.account_id = NEW.id ${dirty} END`,
+      `CREATE TRIGGER IF NOT EXISTS mod_snapshot_summary AFTER UPDATE OF summary ON mod_snapshots WHEN OLD.summary IS NOT NEW.summary BEGIN
+        UPDATE mod_snapshots SET generation = 1, withdrawal = MAX(withdrawal, OLD.withdrawal) WHERE slug = ''; END`);
   }
 
-  /** Increases whenever the set of pulled versions changes, so callers can tell a memoized revocation list is stale. */
-  revocationRevision = 0;
+  /** The version already committed from exactly this official release, or null. */
+  committedOfficial(input: ModRelease): number | null {
+    return this.sql.exec<{ id: number }>(`SELECT v.id FROM mod_versions v JOIN mod_official_releases o ON o.version_id = v.id
+      WHERE v.slug = ? AND v.version = ? AND o.release = ?`, OFFICIAL_SLUG, input.manifest.version, JSON.stringify(canonicalRelease(input))).toArray()[0]?.id ?? null;
+  }
 
   /** Records CI approval and byte validation; presentation media must already be stored and derived from the component. */
   officialRelease(input: ModRelease, grants: Grants, license: string, now: number,
@@ -280,12 +338,8 @@ export class MarketplaceStore {
     const release = canonicalRelease(input), m = release.manifest;
     const listing = this.listing(OFFICIAL_SLUG);
     if (listing && listing.creator !== OFFICIAL_CREATOR) return null;
-    const existing = this.versions("v.slug = ? AND v.version = ?", OFFICIAL_SLUG, m.version)[0];
+    if (this.versions("v.slug = ? AND v.version = ?", OFFICIAL_SLUG, m.version).length) return this.committedOfficial(release);
     const encoded = JSON.stringify(release);
-    if (existing) {
-      const stored = this.sql.exec<{ release: string }>("SELECT release FROM mod_official_releases WHERE version_id = ?", existing.id).toArray()[0];
-      return stored?.release === encoded ? existing.id : null;
-    }
     if (this.officialDigestPulled(m.artifact.sha256)) return null;
     const metadata: ListingFields = { slug: OFFICIAL_SLUG, name: "Cinnabar Official Mod", summary: "The official Cinnabar gameplay and interface mod.",
       description: "The Official Mod, published by Cinnabar's authenticated release pipeline.", source: "", category: "Utilities", license, notes: "", version: m.version };
@@ -321,9 +375,6 @@ export class MarketplaceStore {
   officialManaged(version: string): boolean {
     return this.versions("v.slug = ? AND v.version = ? AND v.status = 'approved'", OFFICIAL_SLUG, version).length > 0;
   }
-
-  /** Once official publication starts, catalogue reads must observe its withdrawals without an edge-cache delay. */
-  hasOfficialListing(): boolean { return !!this.listing(OFFICIAL_SLUG); }
 
   /** Identical retries acknowledge a committed signature, including pulled versions, without republishing. */
   officialSigned(id: number): boolean {
@@ -416,12 +467,12 @@ export class MarketplaceStore {
     return session;
   }
 
-  staff(caller: Caller, now: number, write: boolean): Account | MarketResult {
+  staff(caller: Caller, now: number, write: boolean): (Account & { created_at: number }) | MarketResult {
     const session = write ? this.writer(caller, now) : this.session(caller, now);
     if (!session) return fail(401, SIGN_IN_FIRST);
     if ("status" in session) return session;
     if (!atLeast(session.account, "moderator") || session.account.suspended) return fail(403, "Staff only.");
-    return session.account;
+    return { ...session.account, created_at: session.created_at };
   }
 
   name(id: string): string {
@@ -581,11 +632,11 @@ export class MarketplaceStore {
       .map((a) => ({ id: a.account_id, admin: !!a.admin, at: a.at, username: this.name(a.account_id) }));
   }
 
+  /** The highest published version; approving or replaying an older one later never replaces the catalogue head. */
   private liveVersion(slug: string): VersionRow | undefined {
-    // The hook may replay historical releases; backfilling an older official generation must not replace the catalogue head.
-    if (slug === OFFICIAL_SLUG) return this.versions(`v.slug = ? AND ${PUBLISHED}`, slug)
-      .sort((a, b) => compareVersions(b.version, a.version))[0];
-    return this.versions(`v.slug = ? AND ${PUBLISHED} ORDER BY v.decided_at DESC, v.id DESC LIMIT 1`, slug)[0];
+    const [head] = this.sql.exec<{ id: number; version: string }>(`SELECT v.id, v.version FROM mod_versions v WHERE v.slug = ? AND ${PUBLISHED}`, slug)
+      .toArray().sort((a, b) => compareVersions(b.version, a.version) || b.id - a.id);
+    return head && this.versionRow(head.id);
   }
 
   /** The live version of a listing that is visible with an active creator. */
@@ -597,44 +648,51 @@ export class MarketplaceStore {
     return this.sql.exec<ListingRow>("SELECT * FROM mod_listings WHERE slug = ?", slug).toArray()[0];
   }
 
-  /** A listing as the public catalogue shows it, given its public live version. */
-  private publicListing(listing: ListingRow, live: VersionRow) {
-    const p = this.pipeline(live.id)!;
-    const metadata = snapshotOf(p);
-    const grants = JSON.parse(live.grants) as Grants;
-    return {
-      slug: listing.slug, name: metadata.name, summary: metadata.summary, description: metadata.description,
-      source: metadata.source, gallery: this.gallery(live.id), icon: this.iconUrl(live.id), creator: listing.creator, creator_name: this.name(listing.creator),
-      category: metadata.category, license: metadata.license, grants,
-      version: live.version, version_id: String(live.id), reach: live.reach,
-      status: "approved",
-      capabilities: requestedCapabilities(grants), sha256: live.sha256, bytes: live.bytes,
-      updated_at: live.decided_at, reviewed_by: this.approvals(live.id).map((a) => a.username).join(", "),
-      publication: p.publish_mode,
-      update_pending: this.sql.exec("SELECT 1 FROM mod_versions WHERE slug = ? AND status = 'submitted'", listing.slug)
-        .toArray().length > 0,
+  /** Projects a batch in one query. A visible slug without a release still answers update polls with 204. */
+  projections(slugs: string[]) {
+    type Row = Pick<VersionRow, "id" | "slug" | "creator" | "version" | "sha256" | "bytes" | "grants" | "reach"
+      | "decided_at" | "pulled" | "signature" | "statement" | "api_revision"> & Pick<PipelineRow, "metadata" | "media" | "publish_mode"> & {
+      creator_name: string; reviewers: string; pending: number; published: number;
     };
-  }
-
-  /** Every public listing, lowest reach first, most recently approved first within a reach. */
-  mods(): MarketResult {
-    const all = this.sql.exec<ListingRow>("SELECT * FROM mod_listings").toArray().flatMap((listing) => {
-      const live = this.publicVersion(listing);
-      return live ? [this.publicListing(listing, live)] : [];
+    const groups = new Map<string, Row[]>();
+    const rows = this.sql.exec<Row>(`SELECT l.slug, l.creator, COALESCE(c.username, 'Cinnabar player') AS creator_name,
+      v.id, v.version, v.sha256, v.bytes, v.grants, v.reach, v.decided_at, v.pulled, v.signature, v.statement, v.api_revision,
+      p.metadata, p.media, p.publish_mode, (${PUBLISHED}) AS published,
+      EXISTS(SELECT 1 FROM mod_versions pending WHERE pending.slug = l.slug AND pending.status = 'submitted') AS pending,
+      (SELECT json_group_array(COALESCE(r.username, 'Cinnabar player') ORDER BY a.at, a.rowid)
+        FROM mod_approvals a LEFT JOIN accounts r ON r.id = a.account_id WHERE a.version_id = v.id) AS reviewers
+      FROM mod_listings l LEFT JOIN accounts c ON c.id = l.creator
+      LEFT JOIN mod_versions v ON v.slug = l.slug AND v.status = 'approved'
+      LEFT JOIN mod_pipeline p ON p.version_id = v.id
+      WHERE l.slug IN (SELECT value FROM json_each(?)) AND l.hidden = 0 AND COALESCE(c.suspended, 0) = 0
+      ORDER BY v.decided_at DESC, v.id DESC`, JSON.stringify(slugs));
+    for (const row of rows) {
+      const versions = groups.get(row.slug) ?? [];
+      if (row.id !== null && row.metadata !== null) versions.push(row);
+      groups.set(row.slug, versions);
+    }
+    return slugs.map(slug => {
+      const history = groups.get(slug);
+      if (!history) return { slug, summary: null, snapshot: null };
+      const releases = history.filter(v => v.published).sort((a, b) => compareVersions(b.version, a.version) || b.id - a.id);
+      const live = releases[0];
+      if (!live) return { slug, summary: null, snapshot: { detail: null, updates: [] } };
+      const metadata = snapshotOf(live), grants = JSON.parse(live.grants) as Grants, media = JSON.parse(live.media) as MediaFile[];
+      const icon = media.find(item => item.role === "icon");
+      const summary = {
+        slug, name: metadata.name, summary: metadata.summary, icon: icon ? `/v1/mods/media/${icon.sha256}` : null,
+        creator: live.creator, creator_name: live.creator_name, category: metadata.category, version: live.version,
+        version_id: String(live.id), reach: live.reach, status: "approved", capabilities: heldCapabilities(grants),
+        sha256: live.sha256, bytes: live.bytes, updated_at: live.decided_at, reviewed_by: (JSON.parse(live.reviewers) as string[]).join(", "),
+        publication: live.publish_mode, update_pending: !!live.pending,
+      };
+      const detail = { ...summary, description: metadata.description, source: metadata.source, license: metadata.license,
+        gallery: media.filter(item => item.role !== "icon"), grants,
+        history: history.map(v => ({ version: v.version, at: v.decided_at, pulled: !!v.pulled, reach: v.reach,
+          reviewers: JSON.parse(v.reviewers) as string[], publication: v.publish_mode, notes: snapshotOf(v).notes })),
+        release: { statement: live.statement, signature: live.signature } };
+      return { slug, summary, snapshot: { detail, updates: updateCandidates(releases) } };
     });
-    return ok(all.sort((a, b) => a.reach - b.reach || (b.updated_at ?? 0) - (a.updated_at ?? 0)));
-  }
-
-  mod(slug: string): MarketResult {
-    const listing = this.listing(slug);
-    const live = this.publicVersion(listing);
-    if (!listing || !live) return fail(404, "No public mod with that name.");
-    const history = this.versions("v.slug = ? AND v.status = 'approved' ORDER BY v.decided_at DESC", slug).map((v) => {
-      const p = this.pipeline(v.id)!;
-      return { version: v.version, at: v.decided_at, pulled: !!v.pulled, reach: v.reach,
-        reviewers: this.approvals(v.id).map((a) => a.username), publication: p.publish_mode, notes: snapshotOf(p).notes };
-    });
-    return ok({ ...this.publicListing(listing, live), history, release: { statement: live.statement, signature: live.signature } });
   }
 
   /** Stored files require an actually signed, visible release before public downloads are allowed. */
@@ -653,7 +711,8 @@ export class MarketplaceStore {
       slug: v.slug, version: v.version, metadata: parseWellFormed(p.metadata), media: parseWellFormed(p.media),
       policy: p.publish_mode === "official" ? OFFICIAL_POLICY : REVIEW_POLICY,
       client_revision: p.publish_mode === "official" ? this.officialManifest(versionId)!.manifest.host.revision : CLIENT_REVISION,
-      publication: p.publish_mode,
+      // Clients accept only "manual" and "automatic"; `policy` and `approvers` identify the official pipeline.
+      publication: p.publish_mode === "official" ? "automatic" : p.publish_mode,
       ...(v.api_revision === null ? {} : { api_revision: v.api_revision }) });
   }
 
@@ -663,21 +722,6 @@ export class MarketplaceStore {
     const v = this.versions(`v.slug = ? AND v.version = ? AND v.sha256 = ? AND ${PUBLISHED}`, slug, version, sha256)[0];
     if (!listing || listing.hidden || this.account(listing.creator)?.suspended || !v) return fail(404, "No such release.");
     return ok({ release: { statement: v.statement, signature: v.signature } });
-  }
-
-  /** Selects the highest newer public version for this slug and supported API list, without any compatibility fallback. */
-  update(slug: string, query: MarketplaceUpdateQuery): MarketResult {
-    const listing = this.listing(slug);
-    if (!listing || listing.hidden || this.account(listing.creator)?.suspended) return fail(404, "No such mod.");
-    const revisions = query.api_revisions.split(",");
-    const candidates = this.versions(`v.slug = ? AND v.api_revision IN (${revisions.map(() => "?").join(",")})
-      AND v.sha256 != ? AND ${PUBLISHED}`, slug, ...revisions, query.current_sha256);
-    let best: VersionRow | undefined;
-    for (const v of candidates) {
-      if (compareVersions(v.version, query.current_version) <= 0) continue;
-      if (!best || compareVersions(v.version, best.version) > 0) best = v;
-    }
-    return best ? ok({ release: { statement: best.statement, signature: best.signature } }) : { status: 204, body: null };
   }
 
   /** Atomically exposes a signed release after rechecking every gate following external I/O. */
@@ -850,9 +894,9 @@ export class MarketplaceStore {
   private gallery(id: number): MediaFile[] { return this.media(id).filter(item => item.role !== "icon"); }
 
   /** Uses the selected version's immutable digest, with authenticated preview access for private views. */
-  private iconUrl(id: number, preview = false): string | null {
+  private iconUrl(id: number): string | null {
     const icon = this.media(id).find(item => item.role === "icon");
-    return icon ? `${preview ? `/v1/me/mods/${id}/media` : "/v1/mods/media"}/${icon.sha256}` : null;
+    return icon ? `/v1/me/mods/${id}/media/${icon.sha256}` : null;
   }
 
   /** Pending screenshots and icons are visible only to their creator or active staff, under an authenticated no-store route. */
@@ -930,8 +974,8 @@ export class MarketplaceStore {
       submitted_at: v.submitted_at, decided_at: v.decided_at, pulled: !!v.pulled, pull_reason: v.pull_reason,
       name: metadata.name, summary: metadata.summary, description: metadata.description, source: metadata.source, hidden: !!listing.hidden,
       category: metadata.category, license: metadata.license, notes: metadata.notes,
-      gallery: this.gallery(v.id), icon: this.iconUrl(v.id, true), icon_error: p.icon_error, publication: p.publish_mode,
-      capabilities: requestedCapabilities(grants), rule: approvalRule(v.reach as Reach), approvals: this.approvals(v.id),
+      gallery: this.gallery(v.id), icon: this.iconUrl(v.id), icon_error: p.icon_error, publication: p.publish_mode,
+      capabilities: heldCapabilities(grants), rule: approvalRule(v.reach as Reach), approvals: this.approvals(v.id),
       ...(this.isOfficialVersion(v.id) ? { official_validation: JSON.parse(this.sql.exec<{ validation: string }>(
         "SELECT validation FROM mod_official_releases WHERE version_id = ?", v.id).one().validation),
         file_withdrawn: this.officialDigestPulled(v.sha256) } : {}),
@@ -968,6 +1012,8 @@ export class MarketplaceStore {
     if (body.decision === "approve") {
       const allowed = canApprove(staff, state);
       if (!allowed.ok) return fail(403, allowed.reason);
+      const stale = staleSignIn(staff, "approving mods", now);
+      if (stale) return stale;
       if (this.account(v.creator)?.suspended || this.listing(v.slug)?.hidden) return fail(409, "Restore the creator and listing before approving.");
       const admin = atLeast(staff, "admin");
       this.sql.exec("INSERT INTO mod_approvals (version_id, account_id, admin, at) VALUES (?, ?, ?, ?)", v.id, staff.id, admin ? 1 : 0, now);
@@ -997,6 +1043,8 @@ export class MarketplaceStore {
     if (!atLeast(staff, "admin")) return fail(403, "Only admins can pull a published version.");
     const v = this.versionRow(id);
     if (!v || v.status !== "approved" || v.pulled) return fail(404, "Only published versions can be pulled.");
+    const stale = staleSignIn(staff, "pulling mods", now);
+    if (stale) return stale;
     const rawReason = fieldsOf(input).reason;
     if (malformedText(rawReason)) return fail(422, MALFORMED_TEXT);
     const reason = clip(trimmed(rawReason), 500);
@@ -1007,19 +1055,19 @@ export class MarketplaceStore {
       return fail(409, "The signed revocation list is at its size limit, so clients couldn't download it. Hide the listing and ask an operator to compact revocations.");
     }
     this.sql.exec("UPDATE mod_versions SET pulled = 1, pull_reason = ? WHERE id = ?", reason, v.id);
-    this.revocationRevision++;
     this.log(staff.id, "pulled", `${v.slug} ${v.version}`, reason, now);
     const holders = this.sql.exec<{ account_id: string }>("SELECT account_id FROM mod_library WHERE version_id = ?", v.id).toArray().flatMap((r) => this.xbox(r.account_id)?.xuid ?? []);
     return ok(this.versionView(this.versionRow(v.id)!), { notify: holders });
   }
 
-  /** Hides or restores another creator's listing; restoring needs an admin. */
+  /** Hides or restores another creator's listing; restoring, or touching the Official Mod, needs an admin. */
   hide(caller: Caller, slug: string, input: unknown, now: number): MarketResult {
     const staff = this.staff(caller, now, true);
     if ("status" in staff) return staff;
     const listing = this.listing(slug);
     if (!listing) return fail(404, "No such mod.");
     if (listing.creator === staff.id) return fail(403, "You can't hide or restore your own mod.");
+    if (slug === OFFICIAL_SLUG && !atLeast(staff, "admin")) return fail(403, "Only admins can hide the Official Mod.");
     const body = fieldsOf(input);
     if (malformedText(body.reason)) return fail(422, MALFORMED_TEXT);
     const reason = trimmed(body.reason);
@@ -1124,7 +1172,8 @@ export class MarketplaceStore {
     const session = this.writer(caller, now);
     if ("status" in session) return session;
     if (!managesStaff(session.account)) return fail(403, DASHBOARD_ONLY);
-    if (session.created_at + ROLE_CHANGE_SIGN_IN_MS <= now) return fail(401, "For safety, sign out and sign in again before changing roles.");
+    const stale = staleSignIn(session, "changing roles", now);
+    if (stale) return stale;
     const body = fieldsOf(input);
     if (malformedText(body.reason)) return fail(422, MALFORMED_TEXT);
     const reason = trimmed(body.reason);
@@ -1158,6 +1207,7 @@ export class MarketplaceStore {
     return ok({}, { cosmetics: row.xuid });
   }
 
+  /** Staff, owners and suspended accounts, highest role first; only admins and owners see their emails. */
   people(caller: Caller, now: number): MarketResult {
     const staff = this.staff(caller, now, false);
     if ("status" in staff) return staff;
@@ -1166,7 +1216,8 @@ export class MarketplaceStore {
       ${emails.length ? `OR (email_verified = 1 AND email IN (${emails.map(() => "?").join(",")}))` : ""}`, ...emails).toArray();
     return ok(rows
       .map(r => this.account(r.id)!).filter(a => a.role !== "player" || a.suspended)
-      .sort((a, b) => ROLES.indexOf(b.role) - ROLES.indexOf(a.role) || (a.username ?? "Cinnabar player").localeCompare(b.username ?? "Cinnabar player")));
+      .sort((a, b) => ROLES.indexOf(b.role) - ROLES.indexOf(a.role) || (a.username ?? "Cinnabar player").localeCompare(b.username ?? "Cinnabar player"))
+      .map(({ email, email_verified, ...person }) => managesStaff(staff) ? { ...person, email, email_verified } : person));
   }
 
   /** Changes a signed-in player's role; needs a fresh sign-in and a reason. */
@@ -1182,7 +1233,8 @@ export class MarketplaceStore {
     if (!ROLES.includes(role)) return fail(400, "Choose a role.");
     const allowed = canSetRole(session.account, target, role);
     if (!allowed.ok) return fail(403, allowed.reason);
-    if (session.created_at + ROLE_CHANGE_SIGN_IN_MS <= now) return fail(401, "For safety, sign out and sign in again before changing roles.");
+    const stale = staleSignIn(session, "changing roles", now);
+    if (stale) return stale;
     if (malformedText(body.reason)) return fail(422, MALFORMED_TEXT);
     const reason = trimmed(body.reason);
     if (!reason) return fail(400, "Note why, for the audit log.");
@@ -1201,6 +1253,8 @@ export class MarketplaceStore {
     const target = this.accountNamed(body);
     if ("status" in target) return target;
     if (target.id === staff.id || atLeast(target, "admin") && !atLeast(staff, "owner")) return fail(403, "You can't suspend this account.");
+    const stale = staleSignIn(staff, "suspending accounts", now);
+    if (stale) return stale;
     if (malformedText(body.reason)) return fail(422, MALFORMED_TEXT);
     const reason = trimmed(body.reason);
     if (!reason) return fail(400, "Note why, for the audit log.");
@@ -1223,23 +1277,24 @@ export class MarketplaceStore {
       .map((e) => ({ ...e, actor_name: e.actor === "system" ? "Cinnabar" : this.name(e.actor), target_name: this.targetName(e.target) })));
   }
 
-  /** Recover interrupted publications using the same gate used by immediate publication. */
-  pendingPublications(): number[] {
-    return this.sql.exec<{ id: number }>(`SELECT v.id FROM mod_versions v JOIN mod_pipeline p ON p.version_id = v.id
-      WHERE v.status = 'submitted' AND p.publish_mode IS NOT NULL ORDER BY p.promotion_attempt_at, v.id LIMIT 10`).toArray().map(v => v.id);
+  /** Decided versions due to publish at `now`, longest overdue first, for the same gate immediate publication uses. */
+  pendingPublications(now: number): number[] {
+    return this.sql.exec<{ id: number }>(`SELECT version_id AS id FROM mod_pipeline WHERE next_attempt_at <= ?
+      ORDER BY next_attempt_at LIMIT 10`, now).toArray().map(v => v.id);
   }
 
-  /** Failed or no-longer-eligible candidates move behind other recoverable releases. */
+  /** Schedules the retry an attempt needs unless it publishes: the first on the next cron run, then ever further apart. */
   publicationAttempt(id: number, now: number): void {
-    this.sql.exec("UPDATE mod_pipeline SET promotion_attempt_at = ? WHERE version_id = ?", now, id);
+    const decided = this.versionRow(id)?.decided_at ?? now;
+    this.sql.exec("UPDATE mod_pipeline SET next_attempt_at = ? WHERE version_id = ? AND next_attempt_at IS NOT NULL",
+      now + Math.min(PUBLISH_RETRY_MAX_MS, Math.max(0, now - decided)), id);
   }
 }
 
 /** One marketplace request from the Worker, carrying the caller's session hash and CSRF header. */
 export type MarketCall = Caller & (
   | { op: "release"; slug: string; version: string; sha256: string }
-  | { op: "update"; slug: string; query: MarketplaceUpdateQuery }
-  | { op: "me" } | { op: "mods" } | { op: "mod"; slug: string } | { op: "mine" } | { op: "queue" } | { op: "reports" }
+  | { op: "me" } | { op: "mine" } | { op: "queue" } | { op: "reports" }
   | { op: "roles" } | { op: "role-audit" } | { op: "contributor"; body: unknown; player?: XboxPlayer | null }
   | { op: "people" } | { op: "audit" } | { op: "signout" }
   | { op: "send"; slug: string } | { op: "remove"; slug: string; body: unknown } | { op: "report"; slug: string; body: unknown }
@@ -1279,10 +1334,7 @@ export function handle(store: MarketplaceStore, call: MarketCall, now: number): 
     case "username": return store.setUsername(call, call.body, now);
     case "link-code": return store.issueLinkCode(call, call.codeHash, now);
     case "unlink": return store.unlinkXbox(call, now);
-    case "mods": return store.mods();
-    case "mod": return store.mod(call.slug);
     case "release": return store.release(call.slug, call.version, call.sha256);
-    case "update": return store.update(call.slug, call.query);
     case "mine": return store.mine(call, now);
     case "queue": return store.queue(call, now);
     case "reports": return store.reports(call, now);

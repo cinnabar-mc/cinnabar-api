@@ -115,6 +115,7 @@ export interface ModHostRevisionsRequest {
 }
 
 export type ServerMessage =
+  | { type: "servers_changed"; revision: number }
   | ({ xuid: string; uuid: string } & LoadoutState)
   | { type: "challenge"; nonce: string }
   | { type: "cosmetic_ownership"; owned_cosmetics: string[] }
@@ -130,6 +131,7 @@ export type ServerMessage =
   | { type: "emote"; xuid: string; uuid: string; emote_id: string | null; elapsed_ms: number; valid_for_ms: number };
 
 interface ClientMessages {
+  server_play: { type: "server_play"; server: string | null; placed: boolean };
   account_link: { type: "account_link"; code: string };
   mod_library_remove: { type: "mod_library_remove"; slug: string; sha256: string; sent_at: string };
   hello: Hello;
@@ -141,10 +143,10 @@ interface ClientMessages {
 }
 export type ClientMessage = ClientMessages[keyof ClientMessages];
 
-const defNames = { account_link: "AccountLink", hello: "Hello", proof: "Proof", visibility: "Visibility", lookup: "Lookup", emote_state: "EmoteState", loadout: "LoadoutState", mod_library_remove: "ModLibraryRemove" } as const;
+const defNames = { server_play: "ServerPlay", account_link: "AccountLink", hello: "Hello", proof: "Proof", visibility: "Visibility", lookup: "Lookup", emote_state: "EmoteState", loadout: "LoadoutState", mod_library_remove: "ModLibraryRemove" } as const;
 
 /** Returns a validator for one `$defs` entry of schema/v1.json, so the schema stays the single source of limits. */
-function validatorFor(def: string): Validator {
+export function validatorFor(def: string): Validator {
   const validator = new Validator({ $ref: `${schema.$id}#/$defs/${def}` }, "2020-12");
   validator.addSchema(schema);
   return validator;

@@ -189,3 +189,82 @@ it("does not disable the in-memory window when the revocation transaction rolls 
     } finally { state.storage.sql.exec("DROP TRIGGER reject_reward_revoke"); }
   });
 });
+
+it("stops only reward-only ownership, including when a manual grant came before or after the claim", async () => {
+  await publish();
+  await hub().setCosmeticEntitlements("801", [rewardItem.id], true);
+  await hub().startLoginReward(rewardItem.id);
+  for (const xuid of ["801", "802", "803"]) {
+    const { client, welcome } = await login({ xuid });
+    expect(welcome.owned_cosmetics).toContain(rewardItem.id);
+    client.close(); await client.closed;
+  }
+  await hub().setCosmeticEntitlements("802", [rewardItem.id], true);
+  expect(await hub().stopLoginReward(rewardItem.id)).toEqual({ item_id: rewardItem.id, revoked_accounts: 1 });
+  for (const xuid of ["801", "802", "803"]) {
+    const { client, welcome } = await login({ xuid }); clients.push(client);
+    expect((welcome.owned_cosmetics as string[]).includes(rewardItem.id)).toBe(xuid !== "803");
+  }
+});
+
+it("never removes an independent purchase or founder grant when stopping a campaign", async () => {
+  await runInDurableObject(hub(), (_, state) => {
+    const rewards = new LoginRewards(state.storage);
+    rewards.start(rewardItem.id, 1_000);
+    for (const kind of ["purchase", "founder"]) {
+      rewards.claim(kind, 1_000);
+      state.storage.sql.exec("INSERT INTO cosmetic_entitlement_sources VALUES (?, ?, ?, 'fixture', 1001)", kind, rewardItem.id, kind);
+    }
+    expect(rewards.stop(rewardItem.id)).toEqual([]);
+    expect(state.storage.sql.exec("SELECT xuid FROM cosmetic_entitlements WHERE item_id = ? ORDER BY xuid", rewardItem.id)
+      .toArray()).toEqual([{ xuid: "founder" }, { xuid: "purchase" }]);
+  });
+});
+
+it("preserves ambiguous historical grants and never backfills new claims on a second wake", async () => {
+  const stub = env.HUB.get(env.HUB.idFromName("legacy-grants"));
+  await runInDurableObject(stub, (_, state) => {
+    const sql = state.storage.sql;
+    sql.exec("DROP TRIGGER IF EXISTS legacy_entitlement_grant");
+    sql.exec("DROP TRIGGER IF EXISTS legacy_entitlement_revoke");
+    sql.exec("DROP TABLE IF EXISTS cosmetic_entitlement_sources");
+    sql.exec("INSERT INTO cosmetic_entitlements VALUES ('legacy', ?)", rewardItem.id);
+    sql.exec("INSERT INTO cosmetic_login_reward_claims VALUES ('legacy', ?)", rewardItem.id);
+    sql.exec("INSERT INTO cosmetic_login_rewards VALUES (?, 1000, 2000)", rewardItem.id);
+    const rewards = new LoginRewards(state.storage);
+    expect(rewards.claim("new", 1000)).toBe(true);
+    expect(new LoginRewards(state.storage).stop(rewardItem.id)).toEqual(["new"]);
+    expect(sql.exec("SELECT xuid FROM cosmetic_entitlements WHERE item_id = ?", rewardItem.id).toArray()).toEqual([{ xuid: "legacy" }]);
+  });
+});
+
+it("lets an admin revoke a direct grant made by a rolled-back Worker", async () => {
+  await publish();
+  await runInDurableObject(hub(), async (_, state) => {
+    state.storage.sql.exec("INSERT OR IGNORE INTO cosmetic_entitlements VALUES ('901', ?)", rewardItem.id);
+    const restored = new Hub(state, env);
+    expect(await restored.setCosmeticEntitlements("901", [rewardItem.id], false)).toEqual([]);
+  });
+});
+
+it("lets an admin re-grant after a rolled-back Worker deletes ownership directly", async () => {
+  await publish();
+  await hub().setCosmeticEntitlements("902", [rewardItem.id], true);
+  await runInDurableObject(hub(), async (_, state) => {
+    state.storage.sql.exec("DELETE FROM cosmetic_entitlements WHERE xuid = '902' AND item_id = ?", rewardItem.id);
+    const restored = new Hub(state, env);
+    expect(await restored.setCosmeticEntitlements("902", [rewardItem.id], true)).toContain(rewardItem.id);
+  });
+});
+
+it("keeps a rolled-back Worker's manual grant when a later login campaign stops", async () => {
+  await runInDurableObject(hub(), (_, state) => {
+    const sql = state.storage.sql;
+    sql.exec("INSERT OR IGNORE INTO cosmetic_entitlements VALUES ('903', ?)", rewardItem.id);
+    const rewards = new LoginRewards(state.storage);
+    rewards.start(rewardItem.id, 1000);
+    expect(rewards.claim("903", 1000)).toBe(true);
+    expect(rewards.stop(rewardItem.id)).toEqual([]);
+    expect(sql.exec("SELECT xuid FROM cosmetic_entitlements WHERE item_id = ?", rewardItem.id).toArray()).toEqual([{ xuid: "903" }]);
+  });
+});
