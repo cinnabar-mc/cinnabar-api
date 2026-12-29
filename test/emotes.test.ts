@@ -4,6 +4,7 @@ import { Hub } from "../src/hub";
 import { afterEach, beforeAll, expect, it } from "vitest";
 import { hub, installFakeIssuer, login, type Client } from "./helpers";
 import { identityUuid } from "../src/identity";
+import schema from "../schema/v1.json";
 
 const open: Client[] = [];
 const A = "2535400000000311";
@@ -191,4 +192,34 @@ it("replays a live dance to new watchers and refuses expired leases", async () =
     await rebuilt.webSocketMessage(receiver, JSON.stringify({ type: "emote_state", xuids: [A], emote_id: null, elapsed_ms: 0 }));
   });
   await flush(b);
+});
+
+it("holds a full 128-player watch list well inside the socket attachment limit", async () => {
+  const a = await player(A), b = await player(B);
+  const lobby = (known: string) => [known, ...Array.from({ length: 127 }, () => crypto.randomUUID())];
+  a.send({ type: "emote_state", uuids: lobby(await identityUuid(B)), emote_id: null, elapsed_ms: 0 });
+  b.send({ type: "emote_state", uuids: lobby(await identityUuid(A)), emote_id: null, elapsed_ms: 0 });
+  a.send({ type: "emote_state", emote_id: CLIP, elapsed_ms: 10 });
+  // An attachment over the limit closes the socket with 1011 instead of answering.
+  const closed = Promise.race([a.closed, b.closed]).then(({ code }) => { throw new Error(`closed ${code}`); });
+  expect(await Promise.race([b.next(), closed])).toMatchObject({ type: "emote", xuid: A, emote_id: CLIP });
+  await Promise.race([Promise.all([flush(a), flush(b)]), closed]);
+
+  await runInDurableObject(hub(), (_, state) => {
+    const ws = state.getWebSockets().find((socket) => socket.deserializeAttachment()?.xuid === A)!;
+    const attachment = ws.deserializeAttachment();
+    expect(attachment.watching).toHaveLength(128);
+    const slots = Object.fromEntries(schema.$defs.CosmeticSlot["x-known-slots"].map((slot) => [slot, "i".repeat(schema.$defs.CosmeticItemId.maxLength)]));
+    const largest = { ...attachment, xuid: "9".repeat(20), displayName: "\u6f22".repeat(64), linkAttempts: 1e9,
+      loadout: { type: "loadout", revision: Number.MAX_SAFE_INTEGER, slots },
+      emote: { id: "e".repeat(schema.$defs.EmoteId.maxLength), elapsed: 0xffffffff, updated: Date.now() },
+      lookupBudget: { tokens: 0.5, updatedAt: Date.now() } };
+    // The runtime reports sizes only when it refuses a value, so pad past the limit and subtract the padding.
+    const limit = 16_384;
+    let refusal = "";
+    try { ws.serializeAttachment({ ...largest, pad: "x".repeat(limit) }); } catch (error) { refusal = String(error); }
+    expect(refusal).toContain(`larger than ${limit} bytes`);
+    expect(Number(/was (\d+) bytes/.exec(refusal)![1]) - limit).toBeLessThan(limit / 2);
+    ws.serializeAttachment(attachment);
+  });
 });

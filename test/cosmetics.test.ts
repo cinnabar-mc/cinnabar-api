@@ -63,7 +63,9 @@ it.each(["visibility", "close", "departure"] as const)("withdraws on %s", async 
   if (reason === "close") { a.close(); await a.closed; }
   else if (reason === "visibility") a.send({ type: "visibility", visible: false });
   else watch(a, []);
-  expect(await b.next()).toMatchObject({ type: "loadout", slots: {} });
+  const withdrawal = await b.next();
+  expect(withdrawal).toMatchObject({ type: "loadout" });
+  expect(withdrawal.slots).toEqual({});
   await flush(b);
 });
 
@@ -84,7 +86,9 @@ it("withdraws once when a player hides and stays silent until they show themselv
   watch(a, [B]); watch(b, [A]); await flush(a); await flush(b);
   equip(a, 1); await b.next();
   a.send({ type: "visibility", visible: false });
-  expect(await b.next()).toMatchObject({ type: "loadout", revision: 1, slots: {} });
+  const withdrawal = await b.next();
+  expect(withdrawal).toMatchObject({ type: "loadout", revision: 1 });
+  expect(withdrawal.slots).toEqual({});
   equip(a, 2); watch(a, []); watch(a, [B]); await flush(a);
   await flush(b);
   a.send({ type: "visibility", visible: true });
