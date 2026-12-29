@@ -9,7 +9,7 @@ messages against it.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /v1/downloads/count` | Public `{"downloads":0}` total of installer and update-package downloads from GitHub client releases. Allows cross-origin reads. |
+| `GET /v1/downloads/count` | Public `{"downloads":0}` total of installer and update-package downloads from GitHub client releases. Serves the last good total when GitHub fails, and 503 only before the first one. Allows cross-origin reads. |
 | `GET /v1/health` | `{"ok":true,"api":"v1"}` |
 | `GET /v1/presence/count` | Public `{"online":0}` count of unique connected, authenticated accounts with visibility on. Allows cross-origin reads and caching for 30 seconds. No identifiers or retained offline presence. |
 | `GET /v1/users/count` | Public `{"unique":0}` total of verified accounts since tracking was deployed. Deduplicates reconnects and devices, includes visibility-off accounts, and persists after disconnects and restarts. Allows cross-origin reads and caching for 60 seconds; no historical backfill. |
@@ -99,7 +99,8 @@ mod pages, files and revocations are public.
   is stored. Failed callbacks redirect with `signin_error=failed|cancelled` and never write to the Hub.
 - Writes need the website `Origin` and the session's `X-Cinnabar-CSRF` from `GET /v1/me`.
   Anonymous session routes are answered by the Worker without reaching the Hub.
-- Sessions last 30 days. A role change needs a sign-in from the last 10 minutes.
+- Sessions last 30 days. Changing a role, approving or pulling a version and suspending an account need a sign-in
+  from the last 10 minutes, or return 401.
 - `GET /v1/me` returns `{account: {id, username: string | null, email, role, suspended, xbox: {xuid, gamertag} | null} | null,
   library, csrf, game_online}`. Marketplace roles, submissions and libraries belong to account IDs.
 - `POST /v1/me/username` (session + CSRF) chooses a username exactly once and returns the updated `/v1/me` body.
@@ -116,7 +117,7 @@ mod pages, files and revocations are public.
 
 **Roles.**
 - Players can submit, send and report.
-- Moderators review and resolve reports.
+- Moderators review and resolve reports. They see staff without their emails and can't hide the Official Mod.
 - Admins also approve Acts and Network mods, pull versions, suspend accounts and manage moderators.
 - Owners come only from verified account emails in `OWNER_EMAILS` and manage admins.
 - Only owners can review their own mods. Nobody changes their own staff role.
@@ -132,14 +133,14 @@ highest reach it touches. Reach sets the review rule:
 
 | Reach | Capabilities | Approval |
 | --- | --- | --- |
-| Looks, Reads, Watches | drawing, reading the session, other players | one staff member |
-| Acts | camera, controls, keys, item use, movement, attack reach, inventory, commands | an admin |
-| Network | packet delay, session packets, WASI | two staff, one an admin |
+| Looks, Reads, Watches | drawing, reading the session and local worlds, other players | one staff member |
+| Acts | camera, controls, keys, item use, movement, attack reach, inventory, commands, chat, local chunk simulation | an admin |
+| Network | session packets, WASI, files outside the client, any capability not yet grouped | two staff, one an admin |
 
 A source link is optional for every listing.
 
 **Files and review.**
-- Components (at most 16 MiB, of which at most the pinned client's 4 MiB may be executable code) and up to four raster images (1 MiB each) enter private
+- Components (at most 16 MiB, of which at most the pinned client's 4 MiB may be executable code) and up to four still images (1 MiB and 4096 pixels a side each) enter private
   `MOD_FILES` storage under server-computed SHA-256 keys. An authenticated,
   byte-bounded multipart request creates an immutable metadata snapshot.
 - Listing summaries and details include `icon: string | null`, a hash-addressed
@@ -158,7 +159,8 @@ A source link is optional for every listing.
   `{approved_at, approvers, bytes, grants, sha256, slug, version, metadata, media, policy, client_revision, publication, api_revision}`,
   returned as `release` on `GET /v1/mods/:slug`. `metadata` is the immutable listing snapshot, `media` the gallery
   and component icon descriptors (icons carry `role: "icon"`), `policy` and `client_revision` the review policy and pinned client revision,
-  and `publication` `manual` or `official` (`automatic` on releases the retired scanner published). Statements signed before the
+  and `publication` `manual` or `automatic`. Clients accept only those two, so Official Mod statements carry `automatic`, as do
+  releases the retired scanner published; API responses still report the Official Mod as `official`. Statements signed before the
   scanner's removal also carry `scan_job` and keep their original bytes. Official statements retain the manifest’s host and API
   revisions and identify their separate authenticated-hook validation policy. For creator uploads, `api_revision`
   is the last (newest) stable API revision in the pinned
@@ -402,6 +404,8 @@ without ownership rejects the whole update with `invalid_loadout`.
 Nearby watchers receive `{type:"loadout",xuid,uuid,revision,slots}` under the existing
 mutual subscriptions. Loadouts survive hibernation without an emote lease. Visibility
 opt-out, departure and the final socket closing withdraw them with empty slots.
+A hidden connection announces nothing: opting out sends that one withdrawal to peers who
+could already see the player, and later changes stay private until visibility returns.
 A visibility or nearby change may repeat the same revision. Emotes keep their own
 lease and no longer carry cosmetic state; `hat_id` and `cosmetic` are removed.
 

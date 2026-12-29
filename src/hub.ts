@@ -723,7 +723,7 @@ export class Hub extends DurableObject<Env> {
 
   /** Cron recovery for committed decisions interrupted by missing files or signing failures. */
   async recoverModPublications(): Promise<void> {
-    for (const id of this.market.pendingPublications()) await this.publishMod(id);
+    for (const id of this.market.pendingPublications(Date.now())) await this.publishMod(id);
   }
 
   /** The signed list of pulled versions, briefly reused until a pull; the signature is null without a signing key. */

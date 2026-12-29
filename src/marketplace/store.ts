@@ -5,7 +5,7 @@ import { canonicalRelease, type ModRelease } from "../mod-releases";
 import { OFFICIAL_CREATOR, OFFICIAL_POLICY, OFFICIAL_SLUG } from "./official";
 import {
   ROLES, STAFF_MANAGERS_ONLY, approvalRule, approvalsComplete, atLeast, canApprove, canReview, canSetRole, clip, fieldsOf, grantDiff,
-  malformedText, managesStaff, reachOf, requestedCapabilities, trimmed, validateListing, type Actor, type Grants, type ListingFields,
+  heldCapabilities, malformedText, managesStaff, reachOf, trimmed, validateListing, type Actor, type Grants, type ListingFields,
   type Reach, type ReviewState, type Role,
 } from "./policy";
 import { revocationBody, withinRevocationBudget, type RevokedRow } from "./revocations";
@@ -13,8 +13,10 @@ import { API_REVISION, CLIENT_REVISION, REVIEW_POLICY } from "./review";
 import { parseGamertag, type XboxPlayer } from "../xbox-profiles";
 
 export const SESSION_MS = 30 * 24 * 3_600_000;
-/** Role changes need a sign-in this recent. */
-const ROLE_CHANGE_SIGN_IN_MS = 10 * 60_000;
+/** Role changes, approvals, pulls and suspensions need a sign-in this recent. */
+const SENSITIVE_SIGN_IN_MS = 10 * 60_000;
+/** A failed publication waits as long again as it has already been pending, up to this long. */
+const PUBLISH_RETRY_MAX_MS = 15 * 60_000;
 const MAX_PENDING_SUBMISSIONS = 5;
 const MAX_REPORTS_PER_DAY = 10;
 const MAX_LIBRARY = 100;
@@ -99,8 +101,14 @@ export interface SubmittedFile { sha256: string; bytes: number; grants: Grants |
  */
 type PipelineRow = {
   version_id: number; metadata: string; media: string; icon_error: string | null; baseline: number | null;
-  job_id: string; completed_at: number | null; publish_mode: "manual" | "automatic" | "official" | null; promotion_attempt_at: number;
+  job_id: string; completed_at: number | null; publish_mode: "manual" | "automatic" | "official" | null;
+  /** When a decided version is next due to publish; null once nothing is waiting. */
+  next_attempt_at: number | null;
 };
+
+/** Refuses a sensitive staff action from an old sign-in, so a borrowed thirty-day session can't perform it. */
+const staleSignIn = (session: { created_at: number }, action: string, now: number): MarketResult | null =>
+  session.created_at + SENSITIVE_SIGN_IN_MS <= now ? fail(401, `For safety, sign out and sign in again before ${action}.`) : null;
 
 const ok = (body: unknown, extra: Partial<MarketResult> = {}): MarketResult => ({ status: 200, body, ...extra });
 const fail = (status: number, error: string, fields?: Record<string, string>): MarketResult =>
@@ -264,6 +272,20 @@ export class MarketplaceStore {
         FROM contributors_by_account c LEFT JOIN xbox_links x ON x.account_id = c.account_id
         WHERE COALESCE(c.pending_xuid, x.xuid) IS NOT NULL`,
       "DROP TABLE contributors_by_account");
+    // Index the lookups and expiry sweeps that scanned whole tables, and queue publications by when they are next due.
+    migrate(15,
+      "CREATE INDEX IF NOT EXISTS web_sessions_expiry ON web_sessions (created_at)",
+      "CREATE INDEX IF NOT EXISTS web_sessions_account ON web_sessions (account_id)",
+      "CREATE INDEX IF NOT EXISTS mod_upload_attempts_at ON mod_upload_attempts (at)",
+      "CREATE INDEX IF NOT EXISTS username_attempts_at ON username_attempts (at)",
+      "CREATE INDEX IF NOT EXISTS account_link_attempts_at ON account_link_attempts (at)",
+      "CREATE INDEX IF NOT EXISTS mod_library_version ON mod_library (version_id)",
+      "CREATE INDEX IF NOT EXISTS mod_listings_creator ON mod_listings (creator)",
+      "CREATE INDEX IF NOT EXISTS mod_reports_reporter ON mod_reports (reporter, at)",
+      "ALTER TABLE mod_pipeline ADD COLUMN next_attempt_at INTEGER",
+      "CREATE INDEX mod_pipeline_due ON mod_pipeline (next_attempt_at) WHERE next_attempt_at IS NOT NULL",
+      `UPDATE mod_pipeline SET next_attempt_at = 0 WHERE publish_mode IS NOT NULL
+        AND version_id IN (SELECT id FROM mod_versions WHERE status = 'submitted')`);
   }
 
   /** Increases whenever the set of pulled versions changes, so callers can tell a memoized revocation list is stale. */
@@ -293,9 +315,9 @@ export class MarketplaceStore {
     this.sql.exec(`INSERT INTO mod_official_releases (version_id, release, validation) VALUES (?, ?, ?)`, id, encoded,
       JSON.stringify({ policy: OFFICIAL_POLICY, at: now, sha256: m.artifact.sha256, bytes: m.artifact.size,
         checks: ["manifest", "publisher", "sha256", "size", "component-framing", "declarations", "grants", "executable-size"], approval: "authenticated-release-hook" }));
-    this.sql.exec(`INSERT INTO mod_pipeline (version_id, metadata, media, icon_error, job_id, state, completed_at, publish_mode)
-      VALUES (?, ?, ?, ?, ?, 'complete', ?, 'official')`, id, JSON.stringify(metadata), JSON.stringify(presentation.media),
-      presentation.iconError ?? null, crypto.randomUUID(), now);
+    this.sql.exec(`INSERT INTO mod_pipeline (version_id, metadata, media, icon_error, job_id, state, completed_at, publish_mode, next_attempt_at)
+      VALUES (?, ?, ?, ?, ?, 'complete', ?, 'official', ?)`, id, JSON.stringify(metadata), JSON.stringify(presentation.media),
+      presentation.iconError ?? null, crypto.randomUUID(), now, now);
     for (const item of presentation.media) this.sql.exec("INSERT OR IGNORE INTO mod_media (sha256, version_id) VALUES (?, ?)", item.sha256, id);
     this.log(OFFICIAL_CREATOR, "official approval", `${OFFICIAL_SLUG} ${m.version}`, OFFICIAL_POLICY, now);
     return id;
@@ -411,12 +433,12 @@ export class MarketplaceStore {
     return session;
   }
 
-  private staff(caller: Caller, now: number, write: boolean): Account | MarketResult {
+  private staff(caller: Caller, now: number, write: boolean): (Account & { created_at: number }) | MarketResult {
     const session = write ? this.writer(caller, now) : this.session(caller, now);
     if (!session) return fail(401, SIGN_IN_FIRST);
     if ("status" in session) return session;
     if (!atLeast(session.account, "moderator") || session.account.suspended) return fail(403, "Staff only.");
-    return session.account;
+    return { ...session.account, created_at: session.created_at };
   }
 
   private name(id: string): string {
@@ -551,11 +573,11 @@ export class MarketplaceStore {
       .map((a) => ({ id: a.account_id, admin: !!a.admin, at: a.at, username: this.name(a.account_id) }));
   }
 
+  /** The highest published version; approving or replaying an older one later never replaces the catalogue head. */
   private liveVersion(slug: string): VersionRow | undefined {
-    // The hook may replay historical releases; backfilling an older official generation must not replace the catalogue head.
-    if (slug === OFFICIAL_SLUG) return this.versions(`v.slug = ? AND ${PUBLISHED}`, slug)
-      .sort((a, b) => compareVersions(b.version, a.version))[0];
-    return this.versions(`v.slug = ? AND ${PUBLISHED} ORDER BY v.decided_at DESC, v.id DESC LIMIT 1`, slug)[0];
+    const [head] = this.sql.exec<{ id: number; version: string }>(`SELECT v.id, v.version FROM mod_versions v WHERE v.slug = ? AND ${PUBLISHED}`, slug)
+      .toArray().sort((a, b) => compareVersions(b.version, a.version) || b.id - a.id);
+    return head && this.versionRow(head.id);
   }
 
   /** The live version of a listing that is visible with an active creator. */
@@ -578,7 +600,7 @@ export class MarketplaceStore {
       category: metadata.category, license: metadata.license, grants,
       version: live.version, version_id: String(live.id), reach: live.reach,
       status: "approved",
-      capabilities: requestedCapabilities(grants), sha256: live.sha256, bytes: live.bytes,
+      capabilities: heldCapabilities(grants), sha256: live.sha256, bytes: live.bytes,
       updated_at: live.decided_at, reviewed_by: this.approvals(live.id).map((a) => a.username).join(", "),
       publication: p.publish_mode,
       update_pending: this.sql.exec("SELECT 1 FROM mod_versions WHERE slug = ? AND status = 'submitted'", listing.slug)
@@ -623,7 +645,8 @@ export class MarketplaceStore {
       slug: v.slug, version: v.version, metadata: parseWellFormed(p.metadata), media: parseWellFormed(p.media),
       policy: p.publish_mode === "official" ? OFFICIAL_POLICY : REVIEW_POLICY,
       client_revision: p.publish_mode === "official" ? this.officialManifest(versionId)!.manifest.host.revision : CLIENT_REVISION,
-      publication: p.publish_mode,
+      // Clients accept only "manual" and "automatic"; `policy` and `approvers` identify the official pipeline.
+      publication: p.publish_mode === "official" ? "automatic" : p.publish_mode,
       ...(v.api_revision === null ? {} : { api_revision: v.api_revision }) });
   }
 
@@ -654,6 +677,7 @@ export class MarketplaceStore {
   publish(versionId: number, statement: string, signature: string, now: number): boolean {
     if (this.publicationReady(versionId)?.statement !== statement) return false;
     this.sql.exec("UPDATE mod_versions SET status = 'approved', statement = ?, signature = ? WHERE id = ?", statement, signature, versionId);
+    this.sql.exec("UPDATE mod_pipeline SET next_attempt_at = NULL WHERE version_id = ?", versionId);
     const v = this.versionRow(versionId)!;
     this.log("system", "published", `${v.slug} ${v.version}`, this.pipeline(versionId)!.publish_mode!, now);
     return true;
@@ -895,7 +919,7 @@ export class MarketplaceStore {
       name: metadata.name, summary: metadata.summary, description: metadata.description, source: metadata.source, hidden: !!listing.hidden,
       category: metadata.category, license: metadata.license, notes: metadata.notes,
       gallery: this.gallery(v.id), icon: this.iconUrl(v.id, true), icon_error: p.icon_error, publication: p.publish_mode,
-      capabilities: requestedCapabilities(grants), rule: approvalRule(v.reach as Reach), approvals: this.approvals(v.id),
+      capabilities: heldCapabilities(grants), rule: approvalRule(v.reach as Reach), approvals: this.approvals(v.id),
       ...(this.isOfficialVersion(v.id) ? { official_validation: JSON.parse(this.sql.exec<{ validation: string }>(
         "SELECT validation FROM mod_official_releases WHERE version_id = ?", v.id).one().validation),
         file_withdrawn: this.officialDigestPulled(v.sha256) } : {}),
@@ -932,6 +956,8 @@ export class MarketplaceStore {
     if (body.decision === "approve") {
       const allowed = canApprove(staff, state);
       if (!allowed.ok) return fail(403, allowed.reason);
+      const stale = staleSignIn(staff, "approving mods", now);
+      if (stale) return stale;
       if (this.account(v.creator)?.suspended || this.listing(v.slug)?.hidden) return fail(409, "Restore the creator and listing before approving.");
       const admin = atLeast(staff, "admin");
       this.sql.exec("INSERT INTO mod_approvals (version_id, account_id, admin, at) VALUES (?, ?, ?, ?)", v.id, staff.id, admin ? 1 : 0, now);
@@ -939,7 +965,7 @@ export class MarketplaceStore {
       const done = approvalsComplete(state.reach, approvals);
       if (done) {
         this.sql.exec("UPDATE mod_versions SET decided_at = ?, note = ? WHERE id = ?", now, note, v.id);
-        this.sql.exec("UPDATE mod_pipeline SET publish_mode = 'manual' WHERE version_id = ?", v.id);
+        this.sql.exec("UPDATE mod_pipeline SET publish_mode = 'manual', next_attempt_at = ? WHERE version_id = ?", now, v.id);
       }
       this.log(staff.id, done ? "approved" : `approved (${approvals.length} of ${approvalRule(state.reach).count})`, target, note, now);
       return ok(this.versionView(this.versionRow(v.id)!), done ? { approved: v.id } : {});
@@ -950,6 +976,7 @@ export class MarketplaceStore {
     if (!note) return fail(400, "Tell the creator why.");
     const status = body.decision === "reject" ? "rejected" : "changes";
     this.sql.exec("UPDATE mod_versions SET status = ?, decided_at = ?, note = ? WHERE id = ?", status, now, note, v.id);
+    this.sql.exec("UPDATE mod_pipeline SET next_attempt_at = NULL WHERE version_id = ? AND next_attempt_at IS NOT NULL", v.id);
     this.log(staff.id, status === "rejected" ? "rejected" : "requested changes", target, note, now);
     return ok(this.versionView(this.versionRow(v.id)!));
   }
@@ -961,6 +988,8 @@ export class MarketplaceStore {
     if (!atLeast(staff, "admin")) return fail(403, "Only admins can pull a published version.");
     const v = this.versionRow(id);
     if (!v || v.status !== "approved" || v.pulled) return fail(404, "Only published versions can be pulled.");
+    const stale = staleSignIn(staff, "pulling mods", now);
+    if (stale) return stale;
     const rawReason = fieldsOf(input).reason;
     if (malformedText(rawReason)) return fail(422, MALFORMED_TEXT);
     const reason = clip(trimmed(rawReason), 500);
@@ -977,13 +1006,14 @@ export class MarketplaceStore {
     return ok(this.versionView(this.versionRow(v.id)!), { notify: holders });
   }
 
-  /** Hides or restores another creator's listing; restoring needs an admin. */
+  /** Hides or restores another creator's listing; restoring, or touching the Official Mod, needs an admin. */
   hide(caller: Caller, slug: string, input: unknown, now: number): MarketResult {
     const staff = this.staff(caller, now, true);
     if ("status" in staff) return staff;
     const listing = this.listing(slug);
     if (!listing) return fail(404, "No such mod.");
     if (listing.creator === staff.id) return fail(403, "You can't hide or restore your own mod.");
+    if (slug === OFFICIAL_SLUG && !atLeast(staff, "admin")) return fail(403, "Only admins can hide the Official Mod.");
     const body = fieldsOf(input);
     if (malformedText(body.reason)) return fail(422, MALFORMED_TEXT);
     const reason = trimmed(body.reason);
@@ -1088,7 +1118,8 @@ export class MarketplaceStore {
     const session = this.writer(caller, now);
     if ("status" in session) return session;
     if (!managesStaff(session.account)) return fail(403, DASHBOARD_ONLY);
-    if (session.created_at + ROLE_CHANGE_SIGN_IN_MS <= now) return fail(401, "For safety, sign out and sign in again before changing roles.");
+    const stale = staleSignIn(session, "changing roles", now);
+    if (stale) return stale;
     const body = fieldsOf(input);
     if (malformedText(body.reason)) return fail(422, MALFORMED_TEXT);
     const reason = trimmed(body.reason);
@@ -1122,6 +1153,7 @@ export class MarketplaceStore {
     return ok({}, { cosmetics: row.xuid });
   }
 
+  /** Staff, owners and suspended accounts, highest role first; only admins and owners see their emails. */
   people(caller: Caller, now: number): MarketResult {
     const staff = this.staff(caller, now, false);
     if ("status" in staff) return staff;
@@ -1130,7 +1162,8 @@ export class MarketplaceStore {
       ${emails.length ? `OR (email_verified = 1 AND email IN (${emails.map(() => "?").join(",")}))` : ""}`, ...emails).toArray();
     return ok(rows
       .map(r => this.account(r.id)!).filter(a => a.role !== "player" || a.suspended)
-      .sort((a, b) => ROLES.indexOf(b.role) - ROLES.indexOf(a.role) || (a.username ?? "Cinnabar player").localeCompare(b.username ?? "Cinnabar player")));
+      .sort((a, b) => ROLES.indexOf(b.role) - ROLES.indexOf(a.role) || (a.username ?? "Cinnabar player").localeCompare(b.username ?? "Cinnabar player"))
+      .map(({ email, email_verified, ...person }) => managesStaff(staff) ? { ...person, email, email_verified } : person));
   }
 
   /** Changes a signed-in player's role; needs a fresh sign-in and a reason. */
@@ -1146,7 +1179,8 @@ export class MarketplaceStore {
     if (!ROLES.includes(role)) return fail(400, "Choose a role.");
     const allowed = canSetRole(session.account, target, role);
     if (!allowed.ok) return fail(403, allowed.reason);
-    if (session.created_at + ROLE_CHANGE_SIGN_IN_MS <= now) return fail(401, "For safety, sign out and sign in again before changing roles.");
+    const stale = staleSignIn(session, "changing roles", now);
+    if (stale) return stale;
     if (malformedText(body.reason)) return fail(422, MALFORMED_TEXT);
     const reason = trimmed(body.reason);
     if (!reason) return fail(400, "Note why, for the audit log.");
@@ -1165,6 +1199,8 @@ export class MarketplaceStore {
     const target = this.accountNamed(body);
     if ("status" in target) return target;
     if (target.id === staff.id || atLeast(target, "admin") && !atLeast(staff, "owner")) return fail(403, "You can't suspend this account.");
+    const stale = staleSignIn(staff, "suspending accounts", now);
+    if (stale) return stale;
     if (malformedText(body.reason)) return fail(422, MALFORMED_TEXT);
     const reason = trimmed(body.reason);
     if (!reason) return fail(400, "Note why, for the audit log.");
@@ -1187,15 +1223,17 @@ export class MarketplaceStore {
       .map((e) => ({ ...e, actor_name: e.actor === "system" ? "Cinnabar" : this.name(e.actor), target_name: this.targetName(e.target) })));
   }
 
-  /** Recover interrupted publications using the same gate used by immediate publication. */
-  pendingPublications(): number[] {
-    return this.sql.exec<{ id: number }>(`SELECT v.id FROM mod_versions v JOIN mod_pipeline p ON p.version_id = v.id
-      WHERE v.status = 'submitted' AND p.publish_mode IS NOT NULL ORDER BY p.promotion_attempt_at, v.id LIMIT 10`).toArray().map(v => v.id);
+  /** Decided versions due to publish at `now`, longest overdue first, for the same gate immediate publication uses. */
+  pendingPublications(now: number): number[] {
+    return this.sql.exec<{ id: number }>(`SELECT version_id AS id FROM mod_pipeline WHERE next_attempt_at <= ?
+      ORDER BY next_attempt_at LIMIT 10`, now).toArray().map(v => v.id);
   }
 
-  /** Failed or no-longer-eligible candidates move behind other recoverable releases. */
+  /** Schedules the retry an attempt needs unless it publishes: the first on the next cron run, then ever further apart. */
   publicationAttempt(id: number, now: number): void {
-    this.sql.exec("UPDATE mod_pipeline SET promotion_attempt_at = ? WHERE version_id = ?", now, id);
+    const decided = this.versionRow(id)?.decided_at ?? now;
+    this.sql.exec("UPDATE mod_pipeline SET next_attempt_at = ? WHERE version_id = ? AND next_attempt_at IS NOT NULL",
+      now + Math.min(PUBLISH_RETRY_MAX_MS, Math.max(0, now - decided)), id);
   }
 }
 

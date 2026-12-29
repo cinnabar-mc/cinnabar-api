@@ -3,6 +3,7 @@ import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { hub } from "./helpers";
 import type { ModRelease, ModUpdateQuery } from "../src/mod-releases";
+import { OFFICIAL_POLICY } from "../src/marketplace/official";
 import { validateListing } from "../src/marketplace/policy";
 import { MarketplaceStore, type MarketCall, type MarketResult } from "../src/marketplace/store";
 import { sha256Base64Url } from "../src/marketplace/auth";
@@ -145,7 +146,8 @@ describe("revision-aware mod releases", () => {
     expect(listing.creator).toBe("system:official");
     expect(listing).toMatchObject({ icon: null, gallery: [] });
     expect(JSON.parse(listing.release.statement)).toMatchObject({ slug: "cinnabar-mod", version: "1.0.0", api_revision: HOST_A,
-      client_revision: HOST_B, publication: "official", sha256: HASH, approvers: ["system:official"] });
+      client_revision: HOST_B, publication: "automatic", policy: OFFICIAL_POLICY, sha256: HASH, approvers: ["system:official"] });
+    expect(listing).toMatchObject({ publication: "official" });
     const key = await crypto.subtle.importKey("spki", Uint8Array.from(atob("MCowBQYDK2VwAyEAlSb5YEqBeXmlmyc5Xg5zqHKLWklg3zlZbCj4GAVu/TQ="), c => c.charCodeAt(0)), "Ed25519", false, ["verify"]);
     const signature = Uint8Array.from(atob(listing.release.signature.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
     expect(await crypto.subtle.verify("Ed25519", key, signature, new TextEncoder().encode(listing.release.statement))).toBe(true);
