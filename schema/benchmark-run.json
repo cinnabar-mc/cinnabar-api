@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/cinnabar-mc/cinnabar-api/main/schema/benchmark-run.json",
+  "title": "Benchmark publication with a client-benchmarks v1 manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["runId", "rigId", "commit", "driver", "recordedAt", "status", "manifest"],
+  "properties": {
+    "runId": { "$ref": "#/$defs/Id" },
+    "rigId": { "$ref": "#/$defs/Id" },
+    "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "driver": { "type": "string", "pattern": "^[0-9][A-Za-z0-9._+-]{0,63}$" },
+    "recordedAt": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3})?Z$" },
+    "status": { "enum": ["verified", "withheld", "failed"] },
+    "manifest": {
+      "type": "object", "additionalProperties": false,
+      "required": ["plan", "hardware", "provenance", "synthetic", "visits"],
+      "properties": {
+        "plan": { "$ref": "#/$defs/Plan" },
+        "hardware": { "$ref": "#/$defs/HardwareProfile" },
+        "provenance": { "const": "custom" },
+        "synthetic": { "type": "boolean" },
+        "visits": { "type": "array", "minItems": 4, "maxItems": 279, "items": { "$ref": "#/$defs/Visit" } }
+      }
+    }
+  },
+  "$defs": {
+    "Id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+    "Client": { "enum": ["cinnabar", "retail", "perlin"] },
+    "Scene": {
+      "enum": [
+        "vista_12", "vista_32", "vista_96_full", "vista_96_lod", "fly_32", "fly_64", "fly_96",
+        "mobs_500", "armor_200", "items_1024", "particles_4000", "particles_8000", "tnt_1024",
+        "light_redstone", "overdraw", "hud_ui", "cold_join", "warm_join", "block_entities",
+        "cave_surface", "forest_water", "dense_base"
+      ]
+    },
+    "Suite": {
+      "const": {
+        "version": 1, "edition": "bedrock", "server": "unastar", "bedrock_version": "1.26.70",
+        "server_revision": "5713269f69409b988ee4284addf908ae8dc11448",
+        "transport": "nethernet", "endpoint": "127.0.0.1:19132", "warmup_seconds": 30, "window_seconds": 60,
+        "flight_speeds": [32, 64, 128, 256], "detail_chunks": [8, 32, 64, 95],
+        "scenes": [
+          "vista_12", "vista_32", "vista_96_full", "vista_96_lod", "fly_32", "fly_64", "fly_96",
+          "mobs_500", "armor_200", "items_1024", "particles_4000", "particles_8000", "tnt_1024",
+          "light_redstone", "overdraw", "hud_ui", "cold_join", "warm_join", "block_entities",
+          "cave_surface", "forest_water", "dense_base"
+        ]
+      }
+    },
+    "Plan": {
+      "type": "object", "additionalProperties": false,
+      "required": ["suite", "profile", "collector", "clients", "scenes"],
+      "properties": {
+        "suite": { "$ref": "#/$defs/Suite" },
+        "profile": { "enum": ["competitive-1080p-v1", "competitive-1440p-v1"] },
+        "collector": { "enum": ["presentmon", "mangohud", "metal_hud"] },
+        "clients": { "type": "array", "minItems": 2, "maxItems": 3, "uniqueItems": true, "items": { "$ref": "#/$defs/Client" } },
+        "scenes": { "type": "array", "minItems": 1, "maxItems": 22, "uniqueItems": true, "items": { "$ref": "#/$defs/Scene" } }
+      }
+    },
+    "HardwareProfile": {
+      "type": "object", "additionalProperties": false,
+      "required": ["os", "cpu", "gpu", "ram_gib", "refresh_hz"],
+      "properties": {
+        "os": { "enum": ["windows", "linux", "macos"] },
+        "cpu": { "enum": ["ryzen5_3600", "apple_m1", "apple_m2", "apple_m3", "apple_m4", "other"] },
+        "gpu": { "enum": ["radeon_rx570", "apple_m1", "apple_m2", "apple_m3", "apple_m4", "other"] },
+        "ram_gib": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "refresh_hz": { "type": "integer", "minimum": 1, "maximum": 2000 }
+      }
+    },
+    "Visit": {
+      "type": "object", "additionalProperties": false,
+      "required": ["slot", "observation", "frames"],
+      "properties": {
+        "slot": {
+          "type": "object", "additionalProperties": false,
+          "required": ["number", "speed_bps", "client", "scene"],
+          "properties": {
+            "number": { "type": "integer", "minimum": 1, "maximum": 279 },
+            "speed_bps": { "enum": [null, 32, 64, 128, 256] },
+            "client": { "$ref": "#/$defs/Client" }, "scene": { "$ref": "#/$defs/Scene" }
+          }
+        },
+        "frames": {
+          "type": "array", "minItems": 1,
+          "items": { "type": "number", "minimum": 0.000001, "maximum": 3600000 }
+        },
+        "observation": { "$ref": "#/$defs/Observation" },
+        "presentmon": {
+          "type": ["object", "null"], "additionalProperties": false,
+          "required": ["dropped", "modes", "sync_intervals", "frame_type_tracked"],
+          "properties": {
+            "dropped": { "$ref": "#/$defs/OptionalCount" },
+            "modes": {
+              "type": "array", "maxItems": 8, "uniqueItems": true,
+              "items": { "enum": [
+                "Hardware: Legacy Flip", "Hardware: Legacy Copy to front buffer", "Hardware: Independent Flip",
+                "Composed: Flip", "Composed: Copy with GPU GDI", "Composed: Copy with CPU GDI",
+                "Hardware Composed: Independent Flip", "Other"
+              ] }
+            },
+            "sync_intervals": { "type": "array", "maxItems": 6, "uniqueItems": true, "items": { "type": "integer", "minimum": -1, "maximum": 4 } },
+            "frame_type_tracked": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "OptionalCount": { "type": ["integer", "null"], "minimum": 0, "maximum": 4294967295 },
+    "U16": { "type": "integer", "minimum": 0, "maximum": 65535 },
+    "Probes": { "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "boolean" } },
+    "Observation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["wall_ms", "settings", "census", "join_ms", "flight", "generated_frames", "unfocused_frames"],
+      "properties": {
+        "wall_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "settings": { "$ref": "#/$defs/Settings" },
+        "census": { "$ref": "#/$defs/Census" },
+        "join_ms": { "$ref": "#/$defs/OptionalCount" },
+        "generated_frames": { "$ref": "#/$defs/OptionalCount" },
+        "unfocused_frames": { "$ref": "#/$defs/OptionalCount" },
+        "flight": {
+          "type": ["object", "null"], "additionalProperties": false,
+          "required": ["server_columns_per_s", "visible_columns", "min_complete_bp", "p99_visible_ms"],
+          "properties": {
+            "server_columns_per_s": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+            "visible_columns": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+            "min_complete_bp": { "type": "integer", "minimum": 0, "maximum": 10000 },
+            "p99_visible_ms": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+          }
+        }
+      }
+    },
+    "Settings": {
+      "type": ["object", "null"], "additionalProperties": false,
+      "required": [
+        "width", "height", "vertical_fov", "render_scale_percent", "granted_chunks", "entity_cap", "msaa_samples",
+        "vsync", "fps_cap", "dynamic_resolution", "frame_generation", "shaders", "far_terrain", "streaming_memory_guard"
+      ],
+      "properties": {
+        "width": { "$ref": "#/$defs/U16" }, "height": { "$ref": "#/$defs/U16" },
+        "vertical_fov": { "$ref": "#/$defs/U16" }, "render_scale_percent": { "$ref": "#/$defs/U16" },
+        "granted_chunks": { "$ref": "#/$defs/U16" }, "entity_cap": { "$ref": "#/$defs/U16" },
+        "msaa_samples": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "vsync": { "type": "boolean" }, "fps_cap": { "$ref": "#/$defs/U16" },
+        "dynamic_resolution": { "type": "boolean" }, "frame_generation": { "type": "boolean" },
+        "shaders": { "type": "boolean" }, "far_terrain": { "type": "boolean" }, "streaming_memory_guard": { "type": "boolean" }
+      }
+    },
+    "Census": {
+      "type": ["object", "null"], "additionalProperties": false,
+      "required": [
+        "vertical_fov", "render_scale_percent", "visible_actors", "msaa_samples", "visible_nametags",
+        "visible_items", "visible_particles", "distance_probes", "detail_probes", "image_diff_bp"
+      ],
+      "properties": {
+        "vertical_fov": { "$ref": "#/$defs/U16" }, "render_scale_percent": { "$ref": "#/$defs/U16" },
+        "visible_actors": { "$ref": "#/$defs/U16" }, "visible_nametags": { "$ref": "#/$defs/U16" },
+        "visible_items": { "$ref": "#/$defs/U16" }, "visible_particles": { "$ref": "#/$defs/U16" },
+        "msaa_samples": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "distance_probes": { "$ref": "#/$defs/Probes" }, "detail_probes": { "$ref": "#/$defs/Probes" },
+        "image_diff_bp": { "type": ["integer", "null"], "minimum": 0, "maximum": 10000 }
+      }
+    }
+  }
+}
