@@ -74,9 +74,23 @@ it("returns a real zero for an empty release list", async () => {
   expect(await downloadCount(env.API_CACHE)).toBe(0);
 });
 
-it("does not publish a partial total when later pages fail, and retries successfully", async () => {
+it("serves the last good total when GitHub fails, without publishing a partial one, then recovers", async () => {
   const previous = JSON.stringify({downloads: 42, at: 0});
   await env.API_CACHE.put(DOWNLOAD_COUNT_KEY, previous);
+  const upstream = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json(Array.from({length: 100}, () => release("v1.0.0", [["client.apk", 1]]))))
+    .mockResolvedValueOnce(new Response(null, {status: 403}));
+  expect(await downloadCount(env.API_CACHE)).toBe(42);
+  upstream.mockRejectedValueOnce(new DOMException("timeout", "TimeoutError"));
+  const stale = await request();
+  expect(stale.status).toBe(200);
+  expect(await stale.json()).toEqual({downloads: 42});
+  expect(await (await env.API_CACHE.get(DOWNLOAD_COUNT_KEY))!.text()).toBe(previous);
+  upstream.mockResolvedValue(Response.json([release("v1.0.0", [["client.apk", 50]])]));
+  expect(await downloadCount(env.API_CACHE)).toBe(50);
+});
+
+it("reports the source failure when no earlier total exists, and retries successfully", async () => {
   const upstream = vi.spyOn(globalThis, "fetch")
     .mockResolvedValueOnce(Response.json(Array.from({length: 100}, () => release("v1.0.0", [["client.apk", 1]]))))
     .mockResolvedValueOnce(new Response(null, {status: 403}));
@@ -86,7 +100,7 @@ it("does not publish a partial total when later pages fail, and retries successf
   expect(failed.headers.get("Access-Control-Allow-Origin")).toBe("*");
   expect(failed.headers.get("Retry-After")).toBe("60");
   expect(failed.headers.get("Cache-Control")).toBeNull();
-  expect(await (await env.API_CACHE.get(DOWNLOAD_COUNT_KEY))!.text()).toBe(previous);
+  expect(await env.API_CACHE.get(DOWNLOAD_COUNT_KEY)).toBeNull();
   upstream.mockResolvedValue(Response.json([release("v1.0.0", [["client.apk", 50]])]));
   expect(await (await request()).json()).toEqual({downloads: 50});
 });

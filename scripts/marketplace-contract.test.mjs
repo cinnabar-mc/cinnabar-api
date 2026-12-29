@@ -46,6 +46,7 @@ test('derives the executable component ceiling and the asset sections the client
 
 test('derives the newest stable API revision from the ordered compatibility history', () => {
   assert.equal(deriveContract(inputs(), 'a'.repeat(40)).api_revision, '2'.repeat(40));
+  assert.deepEqual(deriveContract(inputs(), 'a'.repeat(40)).api_revisions, ['1'.repeat(40), '2'.repeat(40)]);
   assert.equal(deriveContract({ ...inputs(), compatibilityRevisions: JSON.stringify(['3'.repeat(40)]) }, 'a'.repeat(40)).api_revision, '3'.repeat(40));
 });
 

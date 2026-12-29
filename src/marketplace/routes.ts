@@ -49,7 +49,7 @@ async function call(c: Ctx, request: MarketCall): Promise<MarketResult> {
   return (!request.session && anonymousResult(request.op)) || hubFor(c.env).marketplace(request);
 }
 
-/** Answers with a store's result, uncached unless `cache` says otherwise. */
+/** Keeps staff and account responses out of shared caches. */
 export function reply(c: Ctx, result: MarketResult, cache = "no-store"): Response {
   c.header("Cache-Control", cache);
   return result.status === 204 ? c.body(null, 204) : c.json(result.body as object, result.status as 200);

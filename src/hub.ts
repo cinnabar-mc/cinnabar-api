@@ -12,6 +12,9 @@ import { MarketplaceStore, handle, type MarketCall, type MarketResult, type Role
 import { findPlayer, gamertagOf, sameGamertag, type XboxPlayer } from "./xbox-profiles";
 import { signText } from "./marketplace/signing";
 import { reusableRevocations, type SignedRevocations } from "./marketplace/revocations";
+import { Editorial, type EditorialCall } from "./editorial";
+import { DAY_MS } from "./history-snapshot";
+import type { Dwell } from "./servers/popular";
 import { PresenceHistory } from "./presence-history";
 import { LoginRewards, type LoginReward } from "./login-rewards";
 import { count } from "./metrics";
@@ -63,6 +66,7 @@ type Session =
     }
   | { stage: "ready"; xuid: string; displayName: string; uuid: string; channel: Channel; visible: boolean; lastSeen?: number;
       linkAttempts?: number;
+      play?: Dwell;
       loadout?: LoadoutState;
       watching?: string[]; emote?: { id: string; elapsed: number; updated: number }; lookupBudget?: LookupBudget };
 
@@ -114,6 +118,7 @@ export class Hub extends DurableObject<Env> {
   private cosmeticCatalog: Catalog = catalog;
   private readonly market: MarketplaceStore;
   private readonly clips: ClipStore;
+  private readonly editorial: Editorial;
   /** The last signed revocation list, see `reusableRevocations`. */
   private revocationMemo: SignedRevocations | null = null;
   private readonly entitlements = new Map<string, { catalog: Catalog; items: Set<string> }>();
@@ -125,6 +130,11 @@ export class Hub extends DurableObject<Env> {
     this.market = ctx.storage.transactionSync(() => new MarketplaceStore(ctx.storage.sql,
       new Set((env.OWNER_EMAILS ?? "").split(",").map(email => email.trim().toLowerCase()).filter(Boolean))));
     this.clips = ctx.storage.transactionSync(() => new ClipStore(ctx.storage.sql, this.market));
+    this.editorial = new Editorial(ctx.storage, env.API_CACHE, this.market, revision => {
+      for (const sockets of this.byXuid.values()) {
+        for (const ws of sockets) send(ws, { type: "servers_changed", revision });
+      }
+    });
     this.mods = new ModReleases(ctx.storage.sql);
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS lookup_budgets (
       xuid TEXT PRIMARY KEY, tokens REAL NOT NULL, updated_at INTEGER NOT NULL
@@ -188,6 +198,45 @@ export class Hub extends DurableObject<Env> {
     const now = Date.now();
     this.history.record(now, this.onlineCount());
     await this.history.publish(now);
+  }
+
+  /** Applies website edits through the same account and session store as the marketplace. */
+  editorialRequest(call: EditorialCall): Promise<MarketResult> {
+    return this.editorial.handle(call);
+  }
+
+  /** Samples live sockets and publishes scheduled changes independently of anonymous requests. */
+  async maintainEditorial(): Promise<void> {
+    const now = Date.now();
+    this.editorial.directory.popular.rollover(now);
+    const work = [this.editorial.publish("servers"), this.editorial.publish("news")];
+    for (const [ws, state] of this.sessions) {
+      if (state.stage !== "ready" || !state.play || ws.readyState !== WebSocket.OPEN) continue;
+      if (this.idleDeadline(ws, state) <= now || !state.visible) {
+        this.save(ws, { ...state, play: undefined });
+        continue;
+      }
+      const pending = this.creditPlay(ws, state, now);
+      if (pending) work.push(pending);
+    }
+    const results = await Promise.allSettled(work);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+  }
+
+  /** Stops sampling a credited socket until tomorrow, even across hibernation. */
+  private creditPlay(ws: WebSocket, state: Ready, now: number): Promise<void> | undefined {
+    const { popular } = this.editorial.directory, play = state.play;
+    if (!play || !popular.due(play, now)) return;
+    if (!this.editorial.directory.enabled(play.id)) {
+      this.save(ws, { ...state, play: undefined });
+      return;
+    }
+    return popular.credit(state.xuid, play.id, now).then(() => {
+      const current = this.sessions.get(ws);
+      if (ws.readyState === WebSocket.OPEN && current?.stage === "ready" && current.play === play) {
+        this.save(ws, { ...current, play: { ...play, creditedDay: Math.floor(now / DAY_MS) } });
+      }
+    });
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -261,14 +310,20 @@ export class Hub extends DurableObject<Env> {
     const bytes = new Uint8Array(await object.arrayBuffer());
     const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map(b => b.toString(16).padStart(2, "0")).join("");
     if (hash !== artifact.sha256) return false;
+    // A retry was validated when it was committed; the client may have retired one of its permissions since.
+    const id = this.market.committedOfficial(release) ?? await this.commitOfficial(release, bytes);
+    return id !== null && (this.market.officialSigned(id) || await this.publishMod(id) || this.market.officialSigned(id));
+  }
+
+  /** Validates a new official component's declarations and commits its approval; null when they or its metadata are refused. */
+  private async commitOfficial(release: ModRelease, bytes: Uint8Array): Promise<number | null> {
     let declarations: ReturnType<typeof readComponent>;
-    try { declarations = readComponent(bytes, MAX_MOD_ASSET_BYTES); } catch { return false; }
-    if (declarations.version && declarations.version !== release.manifest.version) return false;
+    try { declarations = readComponent(bytes, MAX_MOD_ASSET_BYTES); } catch { return null; }
+    if (declarations.version && declarations.version !== release.manifest.version) return null;
     const icon = await storeComponentIcon(this.env.MOD_FILES, declarations.icon);
-    const id = this.ctx.storage.transactionSync(() => this.mods.matches(release)
+    return this.ctx.storage.transactionSync(() => this.mods.matches(release)
       ? this.market.officialRelease(release, declarations.grants ?? {}, declarations.licenses, Date.now(),
         { media: icon ? [icon] : [], iconError: declarations.iconError }) : null);
-    return id !== null && (this.market.officialSigned(id) || await this.publishMod(id) || this.market.officialSigned(id));
   }
 
   /** Public original official manifests plus unshadowed legacy rows, excluding revoked bytes. */
@@ -407,6 +462,9 @@ export class Hub extends DurableObject<Env> {
       this.count("overload_closed");
       return this.close(ws, Close.policyViolation, "message budget exceeded");
     }
+    if (attachment.stage === "ready" && attachment.play && this.idleDeadline(ws, attachment) <= now) {
+      attachment = { ...attachment, play: undefined };
+    }
     attachment = attachment.stage === "ready" ? { ...attachment, traffic, lastSeen: now } : { ...attachment, traffic };
     this.save(ws, attachment);
     const decoded = decodeClientMessage(message);
@@ -431,6 +489,16 @@ export class Hub extends DurableObject<Env> {
         if (msg.type === "mod_library_remove") {
           if (this.market.removeXboxLibrary(attachment.xuid, msg.slug, msg.sha256, msg.sent_at)) this.notifyModLibrary(attachment.xuid);
           else send(ws, { type: "mod_library", mods: this.market.libraryForXbox(attachment.xuid) });
+          return;
+        }
+        if (msg.type === "server_play") {
+          const id = attachment.visible && !msg.placed && msg.server && this.editorial.directory.enabled(msg.server) ? msg.server : null;
+          if ((attachment.play?.id ?? null) === id) return;
+          if (!msg.placed && attachment.visible && ws.readyState === WebSocket.OPEN) {
+            const credit = this.creditPlay(ws, attachment, now);
+            if (credit) this.ctx.waitUntil(credit);
+          }
+          this.save(ws, { ...attachment, play: id ? { id, since: now } : undefined });
           return;
         }
         if (msg.type === "visibility") return this.onVisibility(ws, attachment, msg.visible);
@@ -539,10 +607,11 @@ export class Hub extends DurableObject<Env> {
       this.linger.delete(state.uuid);
     }
     if (state.visible !== visible) {
-      const next = { ...state, visible, emote: visible ? state.emote : undefined };
+      const next = { ...state, visible, play: undefined, emote: visible ? state.emote : undefined };
       this.save(ws, next);
       if (!visible && state.emote) this.broadcastEmote(next, Date.now());
-      if (state.loadout) this.broadcastLoadout(next);
+      // Hiding withdraws from peers who could see the player until now, so it is sent as the visible state.
+      if (state.loadout) this.broadcastLoadout(visible ? next : state);
     }
   }
 
@@ -641,6 +710,7 @@ export class Hub extends DurableObject<Env> {
       if (gamertag) call = { ...call, player: this.connectedPlayer(ready => sameGamertag(ready.displayName, gamertag)) ?? await findPlayer(gamertag) };
     }
     const result = this.ctx.storage.transactionSync(() => handle(this.market, call, Date.now()));
+    if (call.op === "audit" && result.status === 200) result.body = this.editorial.visibleAudit(call, result.body, Date.now());
     if (call.op === "roles" && result.status === 200) await this.nameContributors(result.body as RoleRow[]);
     if ((call.op === "me" || call.op === "username") && result.status === 200) {
       const account = (result.body as { account: { xbox: { xuid: string } | null } | null }).account;
@@ -740,7 +810,7 @@ export class Hub extends DurableObject<Env> {
 
   /** Cron recovery for committed decisions interrupted by missing files or signing failures. */
   async recoverModPublications(): Promise<void> {
-    for (const id of this.market.pendingPublications()) await this.publishMod(id);
+    for (const id of this.market.pendingPublications(Date.now())) await this.publishMod(id);
   }
 
   /** The signed list of pulled versions, briefly reused until a pull; the signature is null without a signing key. */
@@ -790,20 +860,12 @@ export class Hub extends DurableObject<Env> {
     return reward;
   }
 
-  /** Stops a restricted item's reward, revokes all its ownership and refreshes connected clients. */
+  /** Refreshes accounts that lost their last direct grant when a reward stopped. */
   async stopLoginReward(itemId: string): Promise<{ item_id: string; revoked_accounts: number } | null> {
     this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS, Date.now(), true);
     if (!this.cosmeticCatalog.items.some((item) => item.id === itemId && !item.free)) return null;
     const revoked = this.loginRewards.stop(itemId);
-    for (const xuid of revoked) {
-      this.entitlements.delete(xuid);
-      const items = this.ownedCosmetics(xuid);
-      for (const ws of this.byXuid.get(xuid) ?? []) {
-        send(ws, { type: "cosmetic_ownership", owned_cosmetics: items });
-        const state = this.sessions.get(ws);
-        if (state?.stage === "ready") this.broadcastLoadout(state);
-      }
-    }
+    for (const xuid of revoked) if (this.byXuid.has(xuid)) this.refreshOwnership(xuid, true);
     return { item_id: itemId, revoked_accounts: revoked.length };
   }
 
@@ -825,8 +887,9 @@ export class Hub extends DurableObject<Env> {
       || ids.some((id) => !this.cosmeticCatalog.items.some((item) => item.id === id && !item.free))) return null;
     this.ctx.storage.transactionSync(() => {
       for (const id of new Set(ids)) {
-        if (owned) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO cosmetic_entitlements (xuid, item_id) VALUES (?, ?)", xuid, id);
-        else this.ctx.storage.sql.exec("DELETE FROM cosmetic_entitlements WHERE xuid = ? AND item_id = ?", xuid, id);
+        if (owned) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO cosmetic_entitlement_sources VALUES (?, ?, 'manual', '', ?)", xuid, id, Date.now());
+        else this.ctx.storage.sql.exec(`DELETE FROM cosmetic_entitlement_sources WHERE xuid = ? AND item_id = ?
+          AND source_kind IN ('manual', 'legacy', 'login_reward')`, xuid, id);
       }
     });
     return this.refreshOwnership(xuid, true);
@@ -840,10 +903,12 @@ export class Hub extends DurableObject<Env> {
     if (!collection.length) return null;
     const linked = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      const direct = new Set(sql.exec<{ item_id: string }>("SELECT item_id FROM cosmetic_entitlements WHERE xuid = ?", xuid)
+      const direct = new Set(sql.exec<{ item_id: string }>(`SELECT item_id FROM cosmetic_entitlement_sources
+        WHERE xuid = ? AND source_kind IN ('manual', 'legacy')`, xuid)
         .toArray().map(row => row.item_id));
       if (!collection.every(item => direct.has(item.id))) return null;
-      for (const item of collection) sql.exec("DELETE FROM cosmetic_entitlements WHERE xuid = ? AND item_id = ?", xuid, item.id);
+      for (const item of collection) sql.exec(`DELETE FROM cosmetic_entitlement_sources
+        WHERE xuid = ? AND item_id = ? AND source_kind IN ('manual', 'legacy')`, xuid, item.id);
       return this.market.importContributor(xuid, Date.now());
     });
     if (linked === null) return null;
@@ -889,17 +954,20 @@ export class Hub extends DurableObject<Env> {
     return admitLoadout(slots, (id) => this.ownedCosmeticIds(xuid).has(id), this.cosmeticCatalog.items);
   }
 
-  /** Recomputes the newest session snapshot for each mutually nearby watcher. */
+  /**
+   * Recomputes the newest session snapshot for each watcher near one of the account's visible sockets. `state` is the
+   * session before the change, so peers it leaves behind are told; a hidden session announces nothing by itself.
+   */
   private broadcastLoadout(state: Ready): void {
+    const visible = [state, ...[...(this.byXuid.get(state.xuid) ?? [])].map((ws) => this.sessions.get(ws))]
+      .filter((sender): sender is Ready => sender?.stage === "ready" && sender.visible);
+    if (!visible.length) return;
     const recipients = new Set([
       ...(this.emoteWatchers.get(state.xuid) ?? []), ...(this.emoteWatchers.get(state.uuid) ?? []),
     ]);
     for (const recipient of recipients) {
       const receiver = this.sessions.get(recipient);
-      if (receiver?.stage === "ready" && receiver.xuid !== state.xuid && (this.watches(state, receiver) || [...(this.byXuid.get(state.xuid) ?? [])].some((source) => {
-        const sender = this.sessions.get(source);
-        return sender?.stage === "ready" && this.watches(sender, receiver);
-      }))) {
+      if (receiver?.stage === "ready" && receiver.xuid !== state.xuid && visible.some((sender) => this.watches(sender, receiver))) {
         send(recipient, this.loadoutMessage(state, receiver));
       }
     }
