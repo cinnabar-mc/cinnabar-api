@@ -2,11 +2,12 @@ import { createScheduledController, env } from "cloudflare:test";
 import { beforeEach, expect, it, vi } from "vitest";
 import worker from "../src/index";
 
-const maintenance = vi.hoisted(() => ({ recordOnlineCount: vi.fn(), recoverModPublications: vi.fn() }));
+const maintenance = vi.hoisted(() => ({ recordOnlineCount: vi.fn(), recoverModPublications: vi.fn(), clipGarbage: vi.fn(), clipsPurged: vi.fn() }));
 vi.mock("../src/routing", () => ({ hubFor: () => maintenance }));
 beforeEach(() => {
   maintenance.recordOnlineCount.mockReset().mockResolvedValue(undefined);
   maintenance.recoverModPublications.mockReset().mockResolvedValue(undefined);
+  maintenance.clipGarbage.mockReset().mockResolvedValue([]);
 });
 
 it("still recovers marketplace publications when the history cache fails", async () => {

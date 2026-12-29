@@ -37,6 +37,7 @@ Public GET responses use the Cloudflare Cache API with lifetimes declared beside
 | `/v1/cosmetics/assets/:hash` | One year, immutable; static files when mirrored |
 | `/v1/mods`, `/v1/mods/:slug` | 30 seconds; 10 seconds for a missing listing. Official detail pages and catalogue responses after official publication use `no-store`. |
 | `/v1/mods/revocations` | 60 seconds |
+| `/v1/clips/:id`, `/v1/clips?owner=` | 30 seconds; 10 seconds for a missing clip |
 
 The cache is local to each Cloudflare location. Public routes ignore unrelated query parameters and
 reuse the same anonymous response when an Authorization header is present. Private routes, writes
@@ -216,6 +217,34 @@ Then set the `MARKETPLACE_ORIGIN`, `GOOGLE_CLIENT_ID` and `OWNER_EMAILS` variabl
 - Keep the marketplace R2 bucket private with no public domains. Provisioning and website HTTP enablement
   are separate from merging the API code.
   See [deployment and recovery](docs/marketplace.md#deployment-and-recovery).
+
+## Clips
+
+Signed-in players publish short videos exported from their replays; anyone with the link can watch them at
+`cinnabar.gg/clip/<id>`. Accounts, sessions, CSRF and allowed origins are the marketplace's.
+
+| Route | Who |
+| --- | --- |
+| `POST /v1/clips?public=1` with an optional `title` (80 characters) and `show_owner=1`; the MP4 is the body | signed in |
+| `GET /v1/clips/:id` | public; `{id, title, owner, seconds, width, height, bytes, created_at}` |
+| `GET /v1/clips/:id/video` | public MP4 with byte ranges; browsers keep it for five minutes |
+| `GET /v1/clips?owner=<username>` | public `{clips}`, newest first: only the clips that player chose to show their name on |
+| `GET /v1/clips/mine` | signed in; `{clips, limit}` |
+| `POST /v1/clips/:id/delete` | the uploader |
+| `POST /v1/clips/:id/reports` `{reason: private, harassment, sexual, violent, stolen or other, details}` | signed in |
+| `GET /v1/clips/reports`, `POST /v1/clips/:id/remove` `{reason}` | staff; removals enter the staff audit log |
+
+- `public=1` states that the uploader confirmed the clip becomes public. `owner` is null unless they sent `show_owner=1`.
+- A video holds one H.264 picture of at most 1920 pixels a side and at most one AAC sound, lasts at most 120 seconds and
+  is at most 50 MiB. The Worker reads its header before storing anything, refuses embedded metadata and trailing data,
+  and needs a `Content-Length`. Media samples aren't decoded.
+- An account can start 10 uploads and send 10 reports a day, and keep 20 clips. All clips together stop at 20 GiB.
+- Deleting or removing a clip withdraws its page within the cache lifetime and its file at the next minute's maintenance,
+  which retries until the file is gone. It also withdraws uploads left unfinished for an hour.
+- Suspending an account hides its clip pages and list; remove a clip to withdraw its video too.
+
+Uploads answer 503 until the `CLIP_UPLOADS` variable is `on`. Before deploying, create the private bucket, because the
+deploy fails without it: `pnpm exec wrangler r2 bucket create cinnabar-clips`.
 
 ## Privacy
 

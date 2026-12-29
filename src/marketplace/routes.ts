@@ -39,7 +39,7 @@ function siteOrigin(env: Env): string | null {
 }
 
 /** The caller's session hash and CSRF header, read from the request. */
-async function caller(c: Ctx): Promise<Caller> {
+export async function caller(c: Ctx): Promise<Caller> {
   const token = getCookie(c, SESSION_COOKIE, "host");
   return { session: token ? await sha256Base64Url(token) : undefined, csrf: c.req.header(CSRF_HEADER) };
 }
@@ -49,7 +49,8 @@ async function call(c: Ctx, request: MarketCall): Promise<MarketResult> {
   return (!request.session && anonymousResult(request.op)) || hubFor(c.env).marketplace(request);
 }
 
-function reply(c: Ctx, result: MarketResult, cache = "no-store"): Response {
+/** Answers with a store's result, uncached unless `cache` says otherwise. */
+export function reply(c: Ctx, result: MarketResult, cache = "no-store"): Response {
   c.header("Cache-Control", cache);
   return result.status === 204 ? c.body(null, 204) : c.json(result.body as object, result.status as 200);
 }
@@ -78,7 +79,7 @@ async function stream(c: Ctx, key: string, headers: Record<string, string>): Pro
 }
 
 /** Parses a small JSON body, or returns null when it's oversized or not JSON. */
-async function readJson(c: Ctx): Promise<unknown | null> {
+export async function readJson(c: Ctx): Promise<unknown | null> {
   try {
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(await readLimited(c.req.raw, MAX_JSON_BYTES));
     if (!text) return {};
@@ -94,8 +95,8 @@ const callbackUrl = (c: Ctx) => new URL("/v1/auth/google/callback", c.req.url).t
 /** Marketplace and web sign-in routes, mounted under `/v1`. */
 export const marketplaceRoutes = new Hono<{ Bindings: Env }>();
 
-/** Credentialed CORS for the configured website; anyone may read the public catalogue without credentials. */
-const cors = async (c: Ctx, next: () => Promise<void>) => {
+/** Credentialed CORS for the configured website; anyone may read the public catalogue and clips without credentials. */
+export const cors = async (c: Ctx, next: () => Promise<void>) => {
   const origin = c.req.header("Origin");
   const site = siteOrigin(c.env);
   const trusted = !!origin && origin === site;
@@ -114,7 +115,7 @@ const cors = async (c: Ctx, next: () => Promise<void>) => {
   if (trusted) {
     c.res.headers.set("Access-Control-Allow-Origin", origin);
     c.res.headers.set("Access-Control-Allow-Credentials", "true");
-  } else if (c.req.method === "GET" && c.req.path.startsWith("/v1/mods")) {
+  } else if (c.req.method === "GET" && /^\/v1\/(?:mods|clips)/.test(c.req.path)) {
     c.res.headers.set("Access-Control-Allow-Origin", "*");
   }
   // Browsers hide custom headers cross-origin unless they are exposed, and the signature is needed to verify the body.

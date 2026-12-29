@@ -372,7 +372,8 @@ export class MarketplaceStore {
     return ok({});
   }
 
-  private account(id: string): Account | null {
+  /** An account with its effective role, or null when it doesn't exist. */
+  account(id: string): Account | null {
     const row = this.sql.exec<{ id: string; username: string | null; email: string; email_verified: number; role: string; suspended: number }>(
       "SELECT id, username, email, email_verified, role, suspended FROM accounts WHERE id = ?", id).toArray()[0];
     if (!row) return null;
@@ -390,7 +391,7 @@ export class MarketplaceStore {
   }
 
   /** Resolves a live session; sessions expire thirty days after sign-in. */
-  private session(caller: Caller, now: number): (SessionRow & { account: Account }) | null {
+  session(caller: Caller, now: number): (SessionRow & { account: Account }) | null {
     if (!caller.session) return null;
     const row = this.sql.exec<SessionRow>("SELECT account_id, csrf, created_at FROM web_sessions WHERE id_hash = ?",
       caller.session).toArray()[0];
@@ -404,14 +405,15 @@ export class MarketplaceStore {
   }
 
   /** Resolves the caller for a write, checking the CSRF token bound to their session. */
-  private writer(caller: Caller, now: number): { account: Account; created_at: number } | MarketResult {
+  writer(caller: Caller, now: number): { account: Account; created_at: number } | MarketResult {
     const session = this.session(caller, now);
     if (!session) return fail(401, SIGN_IN_FIRST);
     if (!caller.csrf || caller.csrf !== session.csrf) return fail(403, "Refresh the page and try again.");
     return session;
   }
 
-  private staff(caller: Caller, now: number, write: boolean): Account | MarketResult {
+  /** Resolves a moderator, admin or owner, checking the CSRF token when they are about to `write`. */
+  staff(caller: Caller, now: number, write: boolean): Account | MarketResult {
     const session = write ? this.writer(caller, now) : this.session(caller, now);
     if (!session) return fail(401, SIGN_IN_FIRST);
     if ("status" in session) return session;
@@ -419,13 +421,14 @@ export class MarketplaceStore {
     return session.account;
   }
 
-  private name(id: string): string {
+  /** The public name of an account. */
+  name(id: string): string {
     return this.sql.exec<{ username: string | null }>("SELECT username FROM accounts WHERE id = ?", id)
       .toArray()[0]?.username ?? "Cinnabar player";
   }
 
   /** Appends to the staff audit log. `restricted` rows, about contributors and admins, are shown only to admins and owners. */
-  private log(actor: string, action: string, target: string, note: string, now: number, restricted = false): void {
+  log(actor: string, action: string, target: string, note: string, now: number, restricted = false): void {
     this.sql.exec("INSERT INTO staff_audit (at, actor, action, target, note, owner_only) VALUES (?, ?, ?, ?, ?, ?)",
       now, actor, action, target, clip(note, 500), Number(restricted));
   }
