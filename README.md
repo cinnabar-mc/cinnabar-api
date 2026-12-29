@@ -406,7 +406,11 @@ A visibility or nearby change may repeat the same revision. Emotes keep their ow
 lease and no longer carry cosmetic state; `hat_id` and `cosmetic` are removed.
 
 Free catalog items are owned by everyone. The Hub SQL `cosmetic_entitlements`
-table holds direct `(xuid,item_id)` grants. On the currently linked Xbox identity, admins and owners
+table holds direct `(xuid,item_id)` grants. Each grant in `cosmetic_entitlement_sources`
+names its kind and reference, such as a login window's start time or an order ID.
+Insert and delete sources to update ownership. A grant lasts until its last source
+is removed. Historical rows retain a legacy source with unknown grant time because
+old claims cannot distinguish overlapping grants. On the currently linked Xbox identity, admins and owners
 also get restricted items tagged `founder`; unlinking or losing the role drops them. Contributor membership adds
 restricted items tagged `contributor` to its Xbox account, linked or not. Direct grants are never affected.
 The same authenticated workflow can convert an existing complete Contributor grant once with
@@ -460,10 +464,9 @@ Claims survive hibernation and reconnects, and manual revocations are not undone
 by another sign-in. No window is started by deploying the API alone.
 
 The same administrative identity can DELETE `{ "item_id": "namespace:item" }`
-at `/v1/cosmetics/login-rewards` to stop a reward and revoke every ownership grant
-for that item atomically. Connected clients receive updated ownership. Its claim
-history is cleared, so an explicit later POST starts a fresh seven-day window.
-Other items and their ownership are preserved.
+at `/v1/cosmetics/login-rewards` to remove only that campaign's grants and claims
+atomically. Manual, purchase, legacy and collection ownership survives. Connected
+clients receive updated ownership. A later POST starts a fresh seven-day window.
 
 Cinnabar owns downloading, validation, caching, rendering and focused regression
 fixtures. Full catalog compatibility runs against the private checkout with

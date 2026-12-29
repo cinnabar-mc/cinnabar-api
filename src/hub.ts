@@ -772,20 +772,12 @@ export class Hub extends DurableObject<Env> {
     return reward;
   }
 
-  /** Stops a restricted item's reward, revokes all its ownership and refreshes connected clients. */
+  /** Refreshes accounts that lost their last direct grant when a reward stopped. */
   async stopLoginReward(itemId: string): Promise<{ item_id: string; revoked_accounts: number } | null> {
     this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS, Date.now(), true);
     if (!this.cosmeticCatalog.items.some((item) => item.id === itemId && !item.free)) return null;
     const revoked = this.loginRewards.stop(itemId);
-    for (const xuid of revoked) {
-      this.entitlements.delete(xuid);
-      const items = this.ownedCosmetics(xuid);
-      for (const ws of this.byXuid.get(xuid) ?? []) {
-        send(ws, { type: "cosmetic_ownership", owned_cosmetics: items });
-        const state = this.sessions.get(ws);
-        if (state?.stage === "ready") this.broadcastLoadout(state);
-      }
-    }
+    for (const xuid of revoked) if (this.byXuid.has(xuid)) this.refreshOwnership(xuid, true);
     return { item_id: itemId, revoked_accounts: revoked.length };
   }
 
@@ -807,8 +799,9 @@ export class Hub extends DurableObject<Env> {
       || ids.some((id) => !this.cosmeticCatalog.items.some((item) => item.id === id && !item.free))) return null;
     this.ctx.storage.transactionSync(() => {
       for (const id of new Set(ids)) {
-        if (owned) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO cosmetic_entitlements (xuid, item_id) VALUES (?, ?)", xuid, id);
-        else this.ctx.storage.sql.exec("DELETE FROM cosmetic_entitlements WHERE xuid = ? AND item_id = ?", xuid, id);
+        if (owned) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO cosmetic_entitlement_sources VALUES (?, ?, 'manual', '', ?)", xuid, id, Date.now());
+        else this.ctx.storage.sql.exec(`DELETE FROM cosmetic_entitlement_sources WHERE xuid = ? AND item_id = ?
+          AND source_kind IN ('manual', 'legacy', 'login_reward')`, xuid, id);
       }
     });
     return this.refreshOwnership(xuid, true);
@@ -822,10 +815,12 @@ export class Hub extends DurableObject<Env> {
     if (!collection.length) return null;
     const linked = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      const direct = new Set(sql.exec<{ item_id: string }>("SELECT item_id FROM cosmetic_entitlements WHERE xuid = ?", xuid)
+      const direct = new Set(sql.exec<{ item_id: string }>(`SELECT item_id FROM cosmetic_entitlement_sources
+        WHERE xuid = ? AND source_kind IN ('manual', 'legacy')`, xuid)
         .toArray().map(row => row.item_id));
       if (!collection.every(item => direct.has(item.id))) return null;
-      for (const item of collection) sql.exec("DELETE FROM cosmetic_entitlements WHERE xuid = ? AND item_id = ?", xuid, item.id);
+      for (const item of collection) sql.exec(`DELETE FROM cosmetic_entitlement_sources
+        WHERE xuid = ? AND item_id = ? AND source_kind IN ('manual', 'legacy')`, xuid, item.id);
       return this.market.importContributor(xuid, Date.now());
     });
     if (linked === null) return null;
