@@ -16,8 +16,8 @@ beforeAll(installFakeIssuer);
 afterEach(() => Promise.all(open.splice(0).map((client) => (client.close(), client.closed))));
 
 /** Authenticates a fixture account and owns its cleanup. */
-async function player(xuid: string) {
-  const { client } = await login({ xuid });
+async function player(xuid: string, visible = true) {
+  const { client } = await login({ xuid, visible });
   open.push(client);
   return client;
 }
@@ -65,6 +65,39 @@ it.each(["visibility", "close", "departure"] as const)("withdraws on %s", async 
   else watch(a, []);
   expect(await b.next()).toMatchObject({ type: "loadout", slots: {} });
   await flush(b);
+});
+
+it("never announces a hidden player through loadouts, emotes or lookups", async () => {
+  const a = await player(A, false), b = await player(B);
+  watch(b, [A]); await flush(b);
+  watch(a, [B]); equip(a, 1); await flush(a);
+  a.send({ type: "emote_state", emote_id: "cinnabar:wave", elapsed_ms: 0 });
+  equip(a, 2, { head: null });
+  watch(a, []); watch(a, [B]); await flush(a);
+  expect(await b.lookup([A], 778)).toMatchObject({ id: 778, cinnabar: [] });
+  a.close(); await a.closed;
+  await flush(b);
+});
+
+it("withdraws once when a player hides and stays silent until they show themselves", async () => {
+  const a = await player(A), b = await player(B);
+  watch(a, [B]); watch(b, [A]); await flush(a); await flush(b);
+  equip(a, 1); await b.next();
+  a.send({ type: "visibility", visible: false });
+  expect(await b.next()).toMatchObject({ type: "loadout", revision: 1, slots: {} });
+  equip(a, 2); watch(a, []); watch(a, [B]); await flush(a);
+  await flush(b);
+  a.send({ type: "visibility", visible: true });
+  expect(await b.next()).toMatchObject({ type: "loadout", revision: 2, slots: { [item.slot]: item.id } });
+});
+
+it("announces an account only near its visible sockets", async () => {
+  const shown = await player(A), hidden = await player(A, false), near = await player(B), other = await player("2535400000000414");
+  watch(shown, [B]); watch(hidden, ["2535400000000414"]); watch(near, [A]); watch(other, [A]);
+  for (const client of [shown, hidden, near, other]) await flush(client);
+  equip(hidden, 1);
+  expect(await near.next()).toMatchObject({ type: "loadout", revision: 1, slots: { [item.slot]: item.id } });
+  await flush(other);
 });
 
 it("restores session loadouts through hibernation without an emote lease", async () => {

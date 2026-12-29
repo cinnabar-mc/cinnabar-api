@@ -539,7 +539,8 @@ export class Hub extends DurableObject<Env> {
       const next = { ...state, visible, emote: visible ? state.emote : undefined };
       this.save(ws, next);
       if (!visible && state.emote) this.broadcastEmote(next, Date.now());
-      if (state.loadout) this.broadcastLoadout(next);
+      // Hiding withdraws from peers who could see the player until now, so it is sent as the visible state.
+      if (state.loadout) this.broadcastLoadout(visible ? next : state);
     }
   }
 
@@ -871,17 +872,20 @@ export class Hub extends DurableObject<Env> {
     return admitLoadout(slots, (id) => this.ownedCosmeticIds(xuid).has(id), this.cosmeticCatalog.items);
   }
 
-  /** Recomputes the newest session snapshot for each mutually nearby watcher. */
+  /**
+   * Recomputes the newest session snapshot for each watcher near one of the account's visible sockets. `state` is the
+   * session before the change, so peers it leaves behind are told; a hidden session announces nothing by itself.
+   */
   private broadcastLoadout(state: Ready): void {
+    const visible = [state, ...[...(this.byXuid.get(state.xuid) ?? [])].map((ws) => this.sessions.get(ws))]
+      .filter((sender): sender is Ready => sender?.stage === "ready" && sender.visible);
+    if (!visible.length) return;
     const recipients = new Set([
       ...(this.emoteWatchers.get(state.xuid) ?? []), ...(this.emoteWatchers.get(state.uuid) ?? []),
     ]);
     for (const recipient of recipients) {
       const receiver = this.sessions.get(recipient);
-      if (receiver?.stage === "ready" && receiver.xuid !== state.xuid && (this.watches(state, receiver) || [...(this.byXuid.get(state.xuid) ?? [])].some((source) => {
-        const sender = this.sessions.get(source);
-        return sender?.stage === "ready" && this.watches(sender, receiver);
-      }))) {
+      if (receiver?.stage === "ready" && receiver.xuid !== state.xuid && visible.some((sender) => this.watches(sender, receiver))) {
         send(recipient, this.loadoutMessage(state, receiver));
       }
     }
