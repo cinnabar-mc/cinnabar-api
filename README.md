@@ -10,14 +10,14 @@ messages against it.
 | Route | Purpose |
 | --- | --- |
 | `GET /v1/downloads/count` | Public `{"downloads":0}` total of installer and update-package downloads from GitHub client releases. Allows cross-origin reads. |
-| `GET /v1/servers` | Reviewed destinations, up to three active placements, Popular IDs and a revision. |
-| `GET /v1/servers/assets/:sha256` | Server icon or banner by lowercase SHA-256. |
-| `GET /v1/news` | Launcher news as `{items}`, newest first, at most 20 stories. |
 | `GET /v1/health` | `{"ok":true,"api":"v1"}` |
 | `GET /v1/presence/count` | Public `{"online":0}` count of unique connected, authenticated accounts with visibility on. Allows cross-origin reads and caching for 30 seconds. No identifiers or retained offline presence. |
 | `GET /v1/users/count` | Public `{"unique":0}` total of verified accounts since tracking was deployed. Deduplicates reconnects and devices, includes visibility-off accounts, and persists after disconnects and restarts. Allows cross-origin reads and caching for 60 seconds; no historical backfill. |
 | `GET /v1/presence/players` | Private `{"names":[]}` list of verified names for those same online accounts. Requires a bearer token matching the `PRESENCE_READ_SECRET` Worker secret; never cached or exposed through CORS. |
 | `GET /v1/presence/history?range=24h` | Public anonymous player-count history. Ranges: `24h` (one minute), `7d` (ten minutes), `30d` (one hour). Allows cross-origin reads and caching for 60 seconds. |
+| `GET /v1/servers` | Reviewed destinations, up to three active placements, Popular IDs and a revision. |
+| `GET /v1/servers/assets/:sha256` | Server icon or banner by lowercase SHA-256. |
+| `GET /v1/news` | Launcher news as `{items}`, newest first, at most 20 stories. |
 | `POST /v1/releases` | Release hook. `Authorization: Bearer <RELEASE_HOOK_SECRET>`, body `{"channel","version","build"}`; records and broadcasts only a newer (version, build) pair. Repeats and older records are no-ops. Omitted v1 builds mean zero. |
 | `POST /v1/mod/host-revisions` | Requires `RELEASE_HOOK_SECRET`. Body `{"channel","mod_api_revisions"}`, sent after each published host build, replaces that channel's supported mod API revisions, even for a re-run of an older build. |
 | `POST /v1/mod/releases` | Requires a dedicated `MOD_RELEASE_HOOK_SECRET` bearer credential; the native release-hook credential is rejected. Publishes `{manifest, download_url}` for an immutable stable mod version. Identical retries return 204; changed metadata for that package/version returns 409. |
