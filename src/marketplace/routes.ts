@@ -108,8 +108,10 @@ export const cors = async (c: Ctx, next: () => Promise<void>) => {
       "Access-Control-Max-Age": "600", Vary: "Origin",
     });
   }
-  // Writes from any other browser origin are refused outright; the CSRF token is the second check.
-  if (c.req.method !== "GET" && origin && !trusted) return c.json({ error: "Unknown origin." }, 403);
+  // Cookie-authenticated writes require the website Origin as well as the session's CSRF token.
+  if (c.req.method === "POST" && !trusted && (origin || getCookie(c, SESSION_COOKIE, "host"))) {
+    return c.json({ error: "Unknown origin." }, 403, { "Cache-Control": "no-store" });
+  }
   await next();
   c.res.headers.append("Vary", "Origin");
   if (trusted) {

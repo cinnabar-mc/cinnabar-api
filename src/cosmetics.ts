@@ -70,7 +70,7 @@ export function admitLoadout(
 /** Serves a versioned catalog whose ETag binds every item and asset digest. */
 export async function catalogResponse(bucket?: R2Bucket): Promise<Response> {
   const { body, etag } = await encodedCatalog(bucket ? await loadCatalog(bucket) : catalog);
-  return new Response(body, { headers: { ETag: etag, "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } });
+  return new Response(body, { headers: { ETag: etag, "Content-Type": "application/json" } });
 }
 
 /** Applies conditional GETs after cache lookup, so cold and cached catalog responses share ETag behavior. */
@@ -82,10 +82,10 @@ export const revalidateCatalog: MiddlewareHandler = async (c, next) => {
   if (matches) c.res = new Response(null, { status: 304, headers: c.res.headers });
 };
 
-/** Allows cross-origin rendering of successful digest responses, including hits cached without CORS. */
-export const cosmeticAssetCors: MiddlewareHandler = async (c, next) => {
+/** Allows cross-origin reading of public cosmetics, including cached and conditional responses. */
+export const cosmeticCors: MiddlewareHandler = async (c, next) => {
   await next();
-  if (c.res.status === 200) c.res.headers.set("Access-Control-Allow-Origin", "*");
+  if (c.res.status === 200 || c.res.status === 304) c.res.headers.set("Access-Control-Allow-Origin", "*");
 };
 
 /** Serves only reviewed, catalog-addressed R2 objects; clients verify the declared digest and size. */

@@ -157,6 +157,16 @@ describe("publishing", () => {
     expect(reports.filter(row => row.account_id === player.id)).toEqual([
       expect.objectContaining({ status: "open", reason: "spam", handle: "", bio: "", details: "", current_handle: "ReportedDelete" }),
     ]);
+    expect((await player.save({ bio: "New profile text" })).status).toBe(200);
+    for (const details of ["New evidence", "Duplicate evidence"]) {
+      expect((await reporter.post("/profiles/ReportedDelete/reports", { reason: "spam", details })).status).toBe(200);
+    }
+    const fresh = await (await moderator.get("/staff/profiles/reports")).json() as { account_id: string }[];
+    expect(fresh.filter(row => row.account_id === player.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: "open", handle: "", bio: "", details: "" }),
+      expect.objectContaining({ status: "open", handle: "ReportedDelete", bio: "New profile text", details: "New evidence" }),
+    ]));
+    expect(fresh.filter(row => row.account_id === player.id)).toHaveLength(2);
   });
 
   it("requires a session, CSRF, the site's origin and a username", async () => {
@@ -169,7 +179,7 @@ describe("publishing", () => {
   });
 
   it("requires the website Origin on every authenticated profile write", async () => {
-    const player = await account({ handle: "OriginPlayer" }), moderator = await account({ role: "moderator" });
+    const player = await account({ handle: "OriginPlayer" }), moderator = await account({ role: "admin" });
     expect((await player.save()).status).toBe(200);
     expect((await moderator.post("/profiles/OriginPlayer/reports", { reason: "spam" })).status).toBe(200);
     const [report] = await sql<{ id: number }>("SELECT id FROM profile_reports WHERE account_id = ?", player.id);
@@ -177,9 +187,12 @@ describe("publishing", () => {
       [player, "/me/profile", EDIT],
       [player, "/me/profile/username", { username: "OtherOriginName" }],
       [player, "/me/profile/delete", undefined],
+      [moderator, "/me/username", { username: "OriginStaff" }],
+      [moderator, "/me/xbox/link-code", undefined],
       [moderator, "/profiles/OriginPlayer/reports", { reason: "spam" }],
       [moderator, `/staff/profiles/reports/${report!.id}/resolve`, { note: "Checked" }],
       [moderator, "/staff/profiles/hide", { id: player.id, hidden: true, reason: "Checked" }],
+      [moderator, "/staff/people/suspend", { account_id: player.id, suspended: true, reason: "Checked" }],
     ] as const) {
       expect((await actor.post(path, body, { Origin: null })).status, path).toBe(403);
     }
@@ -355,54 +368,51 @@ describe("handles", () => {
     }
   });
 
-  it.each(["detail", "catalogue", "unrelated"] as const)("handles a legacy rename with a pending %s upload after upgrade", async pending => {
-    const previous = `Pre${pending}`;
-    const next = `Post${pending}`;
-    const creator = await account({ handle: previous }), legacy = await account();
-    const slug = `upgraded-${pending}`;
-    const version = pending === "detail" ? 77013 : pending === "catalogue" ? 77014 : 77016;
+  it.each([false, true])("handles a historical reviewer rename when an older catalogue still credits them: %s", async oldCredit => {
+    const creator = await account({ handle: oldCredit ? "StaleCreator" : "HistoryCreator" });
+    const oldName = oldCredit ? "StaleReviewer" : "HistoryReviewer";
+    const newName = oldCredit ? "NewStaleReviewer" : "CurrentReviewer";
+    const reviewer = await account({ handle: oldName });
+    const slug = oldCredit ? "stale-reviewer" : "history-reviewer";
+    const firstVersion = oldCredit ? 77121 : 77021;
     await sql("INSERT INTO mod_listings (slug, creator, name, summary, description, source, created_at) VALUES (?, ?, '', '', '', '', 0)", slug, creator.id);
-    await sql(`INSERT INTO mod_versions (id, slug, version, sha256, bytes, grants, reach, status, submitted_at, decided_at, signature, statement)
-      VALUES (?, ?, '1.0.0', ?, 1, '{}', 0, 'approved', 0, 0, 's', '{}')`, version, slug, version.toString(16).padStart(64, "0"));
-    await sql("INSERT INTO mod_pipeline (version_id, metadata, job_id, publish_mode) VALUES (?, '{}', ?, 'manual')", version, slug);
-    await hub().recoverModPublications();
-    const readAttribution = async (detail: string, catalogue: string) => {
-      expect(await (await exports.default.fetch(`https://api.test/v1/mods/${slug}`)).json()).toMatchObject({ creator_name: detail });
-      expect(await (await exports.default.fetch("https://api.test/v1/mods")).json()).toContainEqual(expect.objectContaining({ slug, creator_name: catalogue }));
-    };
-    await readAttribution(previous, previous);
-    // Reproduce the old durable receipt and account update, plus any detail write committed before upgrading.
-    await sql("CREATE TABLE IF NOT EXISTS profile_attribution_pending (account_id TEXT PRIMARY KEY)");
-    await sql("INSERT INTO profile_attribution_pending VALUES (?)", creator.id);
-    await sql("UPDATE accounts SET username = ? WHERE id = ?", next, creator.id);
-    if (pending === "unrelated") {
-      await hub().recoverModPublications();
-      await sql("UPDATE mod_snapshots SET generation = 1 WHERE slug = ''");
+    for (const [id, version] of [[firstVersion, "1.0.0"], [firstVersion + 1, "2.0.0"]] as const) {
+      if (version === "2.0.0" && oldCredit) await hub().recoverModPublications();
+      await sql(`INSERT INTO mod_versions (id, slug, version, sha256, bytes, grants, reach, status, submitted_at, decided_at, signature, statement)
+        VALUES (?, ?, ?, ?, 1, '{}', 0, 'approved', 0, 0, 's', '{}')`, id, slug, version, id.toString(16).padStart(64, "0"));
+      await sql("INSERT INTO mod_pipeline (version_id, metadata, job_id, publish_mode) VALUES (?, '{}', ?, 'manual')", id, `${slug}-${version}`);
+      if (version === "1.0.0") await sql("INSERT INTO mod_approvals (version_id, account_id, admin, at) VALUES (?, ?, 0, 0)", id, reviewer.id);
     }
-    const key = pending === "detail" ? listingKey(slug) : CATALOGUE_KEY;
+    if (!oldCredit) await hub().recoverModPublications();
+    // A publication attempt will include the update_pending transition for this same slug.
+    await sql(`INSERT INTO mod_versions (slug, version, sha256, bytes, grants, reach, status, submitted_at)
+      VALUES (?, '3.0.0', ?, 1, '{}', 0, 'submitted', 1)`, slug, "e".repeat(64));
     const write = env.API_CACHE.put.bind(env.API_CACHE);
-    const put = vi.spyOn(env.API_CACHE, "put").mockImplementation(async (object, value, options) => {
-      if (object === key) throw new Error("Snapshot unavailable");
-      return write(object, value, options);
+    const put = vi.spyOn(env.API_CACHE, "put").mockImplementation(async (key, value, options) => {
+      if (key === CATALOGUE_KEY) throw new Error("Catalogue unavailable");
+      return write(key, value, options);
     });
     try {
-      expect((await legacy.post("/me/username", { username: `Other${pending}` })).status).toBe(503);
-      await readAttribution(pending === "detail" ? previous : next, pending === "unrelated" ? next : previous);
-      await runInDurableObject(hub(), (_, state) => state.storage.transactionSync(() => {
-        const storage = state.storage.sql;
-        storage.exec("DROP TRIGGER IF EXISTS mod_attribution_catalogue");
-        storage.exec("DROP TRIGGER IF EXISTS mod_attribution_detail");
-        storage.exec("DROP TABLE IF EXISTS mod_attribution_pending");
-        storage.exec("DELETE FROM market_schema WHERE version > 16");
-        new MarketplaceStore(storage, new Set());
-      }));
-      expect((await creator.post("/me/profile/username", { username: next })).status).toBe(pending === "detail" ? 503 : 200);
+      if (oldCredit) {
+        const legacy = await account();
+        expect((await legacy.post("/me/username", { username: "MarketFallback" })).status).toBe(503);
+        const detail = await (await exports.default.fetch(`https://api.test/v1/mods/${slug}`)).json();
+        expect(detail).toMatchObject({ version: "2.0.0" });
+      }
+      const renamed = await reviewer.post("/me/profile/username", { username: newName });
+      const detail = await (await exports.default.fetch(`https://api.test/v1/mods/${slug}`)).json<{ history: unknown[] }>();
+      expect(detail.history).toContainEqual(expect.objectContaining({ version: "1.0.0", reviewers: [newName] }));
+      const catalogue = await (await exports.default.fetch("https://api.test/v1/mods")).json();
+      expect(catalogue).toContainEqual(expect.objectContaining({ slug, reviewed_by: oldCredit ? oldName : "", update_pending: false }));
+      const expected = oldCredit ? 503 : 200;
+      expect((await reviewer.post("/me/profile/username", { username: newName })).status).toBe(expected);
+      expect(renamed.status).toBe(expected);
     } finally {
       put.mockRestore();
     }
-    expect((await creator.post("/me/profile/username", { username: next })).status).toBe(200);
-    if (pending === "catalogue") await hub().recoverModPublications();
-    await readAttribution(next, next);
+    expect((await reviewer.post("/me/profile/username", { username: newName })).status).toBe(200);
+    const catalogue = await (await exports.default.fetch("https://api.test/v1/mods")).json();
+    expect(catalogue).toContainEqual(expect.objectContaining({ slug, version: "2.0.0", reviewed_by: "" }));
   });
 
   it("finishes a queued withdrawal before acknowledging a rename of its still-public creator", async () => {
@@ -497,6 +507,8 @@ describe("outfits", () => {
     };
     await link(visible);
     expect(await character()).toEqual({ head: bunny.id });
+    expect((await player.post("/me/xbox/unlink", undefined, { Origin: null })).status).toBe(403);
+    expect(await character()).toEqual({ head: bunny.id });
     expect((await player.post("/me/xbox/unlink")).status).toBe(204);
     expect(await character()).toEqual({});
     expect(await sql("SELECT outfit FROM profiles WHERE account_id = ?", player.id)).toEqual([{ outfit: "{}" }]);
@@ -557,12 +569,31 @@ describe("outfits", () => {
   it("drops showcased and worn items the player no longer owns", async () => {
     const xuid = "2535400000071202", item = "cinnabar:gone";
     const player = await account({ handle: "Lapsed", xuid });
+    const client = await game(xuid);
+    client.send({ type: "loadout", revision: 1, slots: { back: wings.id } });
+    await settled(client);
     await player.save();
     await sql("UPDATE profiles SET showcase = ?, outfit = ? WHERE account_id = ?", JSON.stringify([item, bunny.id]), JSON.stringify({ head: item, back: wings.id }), player.id);
     expect(await (await publicRead("Lapsed")).json()).toMatchObject({ showcase: [bunny.id], character: { back: wings.id } });
     expect(Object.keys((await (await publicRead("Lapsed")).json() as { character: object }).character)).toEqual(["back"]);
     // Saving again with the withdrawn item still listed must not lock the editor.
     expect((await player.save({ showcase: [item, bunny.id] })).status).toBe(200);
+  });
+
+  it("never exposes an older outfit without provenance from the currently linked Xbox account", async () => {
+    const xuid = "2535400000071206";
+    const player = await account({ handle: "OldWardrobe", xuid });
+    await player.save();
+    // Pre-upgrade rows carry only the outfit, even when its items are free and the player has another Xbox linked.
+    await sql("UPDATE profiles SET outfit = ? WHERE account_id = ?", JSON.stringify({ head: bunny.id }), player.id);
+    const character = async () => (await (await publicRead("OldWardrobe")).json() as { character: object }).character;
+    expect(await character()).toEqual({});
+    const client = await game(xuid);
+    client.send({ type: "loadout", revision: 1, slots: { head: bunny.id } });
+    await settled(client);
+    expect(await character()).toEqual({ head: bunny.id });
+    await sql("UPDATE xbox_links SET xuid = ? WHERE account_id = ?", "2535400000071207", player.id);
+    expect(await character()).toEqual({});
   });
 });
 

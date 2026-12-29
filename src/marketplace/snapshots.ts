@@ -81,6 +81,9 @@ export class MarketplaceSnapshots {
       try {
         if (!first.slug) {
           await writeSnapshot(withdrawal, () => this.catalogue());
+          this.sql.exec(`UPDATE mod_snapshots
+            SET catalogue_version = COALESCE(CAST(json_extract(summary, '$.version_id') AS INTEGER), 0)
+            WHERE slug != '' AND catalogue_version IS NOT COALESCE(CAST(json_extract(summary, '$.version_id') AS INTEGER), 0)`);
           this.sql.exec("UPDATE mod_snapshots SET generation = 0, withdrawal = 0 WHERE slug = ''");
           continue;
         }

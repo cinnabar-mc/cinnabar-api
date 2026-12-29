@@ -327,32 +327,26 @@ export class MarketplaceStore {
         WHERE a.account_id = NEW.id ${dirty} END`,
       `CREATE TRIGGER IF NOT EXISTS mod_snapshot_summary AFTER UPDATE OF summary ON mod_snapshots WHEN OLD.summary IS NOT NEW.summary BEGIN
         UPDATE mod_snapshots SET generation = 1, withdrawal = MAX(withdrawal, OLD.withdrawal) WHERE slug = ''; END`);
+    const hasCatalogueVersion = sql.exec("SELECT 1 FROM pragma_table_info('mod_snapshots') WHERE name = 'catalogue_version'").toArray().length > 0;
     migrate(17,
+      ...(hasCatalogueVersion ? [] : ["ALTER TABLE mod_snapshots ADD COLUMN catalogue_version INTEGER"]),
+      `UPDATE mod_snapshots SET catalogue_version = COALESCE(CAST(json_extract(summary, '$.version_id') AS INTEGER), 0)
+        WHERE slug != '' AND catalogue_version IS NULL
+          AND EXISTS (SELECT 1 FROM mod_snapshots WHERE slug = '' AND generation = 0)`,
       `CREATE TABLE IF NOT EXISTS mod_attribution_pending (account_id TEXT NOT NULL, slug TEXT NOT NULL,
-        catalogue_pending INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, slug))`,
+        catalogue_credit INTEGER NOT NULL, catalogue_pending INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, slug))`,
       "CREATE INDEX IF NOT EXISTS mod_attribution_pending_slug ON mod_attribution_pending (slug)",
       // A committed detail satisfies the rename on that slug. A changed summary also needs the catalogue write.
       `CREATE TRIGGER IF NOT EXISTS mod_attribution_detail AFTER UPDATE OF summary ON mod_snapshots WHEN NEW.generation = 0 BEGIN
-        DELETE FROM mod_attribution_pending WHERE slug = NEW.slug AND catalogue_pending = 0 AND OLD.summary IS NEW.summary;
-        UPDATE mod_attribution_pending SET catalogue_pending = 1 WHERE slug = NEW.slug AND OLD.summary IS NOT NEW.summary;
+        UPDATE mod_attribution_pending SET catalogue_pending = 1 WHERE slug = NEW.slug AND catalogue_credit = 1
+          AND (OLD.summary IS NOT NEW.summary OR NEW.catalogue_version IS NOT COALESCE(
+            CAST(json_extract(NEW.summary, '$.version_id') AS INTEGER), 0));
+        DELETE FROM mod_attribution_pending WHERE slug = NEW.slug AND catalogue_pending = 0
+          AND (catalogue_credit = 0 OR OLD.summary IS NEW.summary);
       END`,
       `CREATE TRIGGER IF NOT EXISTS mod_attribution_catalogue AFTER UPDATE OF generation ON mod_snapshots WHEN NEW.slug = '' AND NEW.generation = 0 BEGIN
         DELETE FROM mod_attribution_pending WHERE catalogue_pending = 1;
       END`);
-    // Old receipts did not identify catalogue writes. Transfer only dirty details tied to each account's credits.
-    migrate(18,
-      "CREATE TABLE IF NOT EXISTS profile_attribution_pending (account_id TEXT PRIMARY KEY)",
-      `WITH credits AS (
-        SELECT receipt.account_id, l.slug FROM profile_attribution_pending receipt JOIN mod_listings l ON l.creator = receipt.account_id
-        UNION SELECT receipt.account_id, v.slug FROM profile_attribution_pending receipt JOIN mod_approvals a ON a.account_id = receipt.account_id
-          JOIN mod_versions v ON v.id = a.version_id JOIN mod_pipeline p ON p.version_id = v.id WHERE v.status = 'approved'
-      )
-      INSERT OR IGNORE INTO mod_attribution_pending (account_id, slug, catalogue_pending)
-        SELECT credits.account_id, s.slug, 0 FROM credits JOIN mod_snapshots s ON s.slug = credits.slug
-        WHERE s.generation > 0 AND (s.summary IS NOT NULL OR EXISTS (
-          SELECT 1 FROM mod_versions v WHERE v.slug = s.slug AND ${PUBLISHED}
-        ))`,
-      "DELETE FROM profile_attribution_pending");
   }
 
   /** The version already committed from exactly this official release, or null. */
@@ -828,10 +822,22 @@ export class MarketplaceStore {
       UNION SELECT v.slug
       FROM mod_approvals a JOIN mod_versions v ON v.id = a.version_id JOIN mod_pipeline p ON p.version_id = v.id
       WHERE a.account_id = ? AND v.status = 'approved'`, accountId, accountId).toArray();
+    const catalogueDirty = this.sql.exec("SELECT 1 FROM mod_snapshots WHERE slug = '' AND generation > 0").toArray().length > 0;
     for (const { slug } of listings) {
-      if (this.publicVersion(this.listing(slug)) || this.sql.exec(
-        "SELECT 1 FROM mod_snapshots WHERE slug = ? AND summary IS NOT NULL", slug).toArray().length) this.sql.exec(
-        "INSERT OR REPLACE INTO mod_attribution_pending (account_id, slug) VALUES (?, ?)", accountId, slug);
+      const listing = this.listing(slug);
+      const live = this.publicVersion(listing);
+      const snapshot = this.sql.exec<{ catalogue_version: number | null; has_summary: number }>(
+        "SELECT catalogue_version, summary IS NOT NULL AS has_summary FROM mod_snapshots WHERE slug = ?", slug).toArray()[0];
+      const unknownCredit = snapshot?.catalogue_version === null && catalogueDirty && (!!live || snapshot.has_summary > 0
+        || this.sql.exec(`SELECT 1 FROM mod_versions v JOIN mod_pipeline p ON p.version_id = v.id
+          WHERE v.slug = ? AND v.status = 'approved' AND v.signature IS NOT NULL AND v.statement IS NOT NULL LIMIT 1`,
+        slug).toArray().length > 0);
+      if (!live && !snapshot?.has_summary && !snapshot?.catalogue_version && !unknownCredit) continue;
+      const catalogueCredit = unknownCredit || listing?.creator === accountId || this.sql.exec(
+        "SELECT 1 FROM mod_approvals WHERE account_id = ? AND version_id IN (?, ?) LIMIT 1",
+        accountId, live?.id ?? null, snapshot?.catalogue_version ?? null).toArray().length > 0;
+      this.sql.exec("INSERT OR REPLACE INTO mod_attribution_pending (account_id, slug, catalogue_credit) VALUES (?, ?, ?)",
+        accountId, slug, Number(catalogueCredit));
     }
   }
 

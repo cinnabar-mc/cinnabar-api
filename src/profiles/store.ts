@@ -19,7 +19,8 @@ export interface Wardrobe {
   wearing(xuid: string): Slots | null;
 }
 
-type ProfileRow = { account_id: string; published: number; bio: string; banner: string; color: string; showcase: string; visible: string; outfit: string };
+type ProfileRow = { account_id: string; published: number; bio: string; banner: string; color: string; showcase: string; visible: string; outfit: string;
+  outfit_xuid: string | null };
 type ReportRow = { id: number; account_id: string; reporter: string; reason: string; details: string; handle: string; bio: string; at: number; status: string; resolution: string };
 
 const ok = (body: unknown): MarketResult => ({ status: 200, body });
@@ -38,7 +39,8 @@ export class ProfileStore {
     private readonly publicByDefault: boolean) {
     for (const statement of [
       `CREATE TABLE IF NOT EXISTS profiles (account_id TEXT PRIMARY KEY, published INTEGER NOT NULL, bio TEXT NOT NULL,
-        banner TEXT NOT NULL, color TEXT NOT NULL, showcase TEXT NOT NULL, visible TEXT NOT NULL, outfit TEXT NOT NULL DEFAULT '{}')`,
+        banner TEXT NOT NULL, color TEXT NOT NULL, showcase TEXT NOT NULL, visible TEXT NOT NULL, outfit TEXT NOT NULL DEFAULT '{}',
+        outfit_xuid TEXT)`,
       `CREATE TABLE IF NOT EXISTS profile_deletions (account_id TEXT PRIMARY KEY)`,
       // Outlives the profile, so deleting and starting again can't undo a staff decision.
       `CREATE TABLE IF NOT EXISTS profile_blocks (account_id TEXT PRIMARY KEY, reason TEXT NOT NULL, at INTEGER NOT NULL)`,
@@ -73,7 +75,7 @@ export class ProfileStore {
     if (!stored && this.sql.exec("SELECT 1 FROM profile_deletions WHERE account_id = ?", accountId).toArray().length) return null;
     return { handle: account.username, profile: stored ?? {
       account_id: accountId, published: 1, bio: NEW_PROFILE.bio, banner: NEW_PROFILE.banner, color: NEW_PROFILE.color,
-      showcase: "[]", visible: "[]", outfit: "{}",
+      showcase: "[]", visible: "[]", outfit: "{}", outfit_xuid: null,
     } };
   }
 
@@ -115,7 +117,9 @@ export class ProfileStore {
       id, handle, bio: profile.bio, banner: profile.banner, color: profile.color,
       ...(shown.has("member_since") ? { member_since: new Date(this.createdAt(id)).toISOString().slice(0, 10) } : {}),
       ...(shown.has("badges") ? { badges: this.badges(id) } : {}),
-      ...(shown.has("character") ? { character: xuid ? this.wardrobe.admit(xuid, JSON.parse(profile.outfit) as Slots) : {} } : {}),
+      ...(shown.has("character") ? {
+        character: xuid && xuid === profile.outfit_xuid ? this.wardrobe.admit(xuid, JSON.parse(profile.outfit) as Slots) : {},
+      } : {}),
       ...(wearable ? { showcase: (JSON.parse(profile.showcase) as string[]).filter(item => wearable.has(item)) } : {}),
     };
   }
@@ -126,13 +130,15 @@ export class ProfileStore {
     const profile = id && this.row(id);
     const outfit = profile && sections(profile).has("character") ? this.wardrobe.wearing(xuid) : null;
     if (!profile || (!outfit && !freshLink)) return;
-    const encoded = JSON.stringify(outfit ?? {});
-    if (encoded !== profile.outfit) this.sql.exec("UPDATE profiles SET outfit = ? WHERE account_id = ?", encoded, id);
+    const encoded = JSON.stringify(outfit ?? {}), source = outfit ? xuid : null;
+    if (encoded !== profile.outfit || source !== profile.outfit_xuid) {
+      this.sql.exec("UPDATE profiles SET outfit = ?, outfit_xuid = ? WHERE account_id = ?", encoded, source, id);
+    }
   }
 
   /** Erases the character snapshot when the Xbox account that supplied it is unlinked. */
   clearOutfit(accountId: string): void {
-    this.sql.exec("UPDATE profiles SET outfit = '{}' WHERE account_id = ? AND outfit != '{}'", accountId);
+    this.sql.exec("UPDATE profiles SET outfit = '{}', outfit_xuid = NULL WHERE account_id = ?", accountId);
   }
 
   /** The public page of a handle. */
@@ -185,7 +191,7 @@ export class ProfileStore {
         showcase = excluded.showcase, visible = excluded.visible`,
       id, Number(edit.published), edit.bio, edit.banner, edit.color, JSON.stringify(edit.showcase), JSON.stringify(edit.visible));
     this.sql.exec("DELETE FROM profile_deletions WHERE account_id = ?", id);
-    if (!edit.visible.includes("character")) this.sql.exec("UPDATE profiles SET outfit = '{}' WHERE account_id = ?", id);
+    if (!edit.visible.includes("character")) this.clearOutfit(id);
     else if (xuid) this.recordOutfit(xuid);
     return this.mine(caller, now);
   }
@@ -214,7 +220,7 @@ export class ProfileStore {
     return this.mine(caller, now);
   }
 
-  /** Reports a public profile, keeping the text it showed; a second open report from the same player changes nothing. */
+  /** Keeps the reported profile text and deduplicates open reports that still contain evidence. */
   report(caller: Caller, handle: string, input: unknown, now: number): MarketResult {
     const session = this.market.writer(caller, now);
     if ("status" in session) return session;
@@ -226,7 +232,7 @@ export class ProfileStore {
     const body = fieldsOf(input);
     if (typeof body.reason !== "string" || !PROFILE_REPORT_REASONS.includes(body.reason)) return fail(400, "Choose a reason.");
     if (malformedText(body.details)) return fail(400, "Use valid Unicode text.");
-    if (this.sql.exec("SELECT 1 FROM profile_reports WHERE reporter = ? AND account_id = ? AND status = 'open'", reporter, target).toArray().length) {
+    if (this.sql.exec("SELECT 1 FROM profile_reports WHERE reporter = ? AND account_id = ? AND status = 'open' AND handle != ''", reporter, target).toArray().length) {
       return ok({ received: true });
     }
     if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM profile_reports WHERE reporter = ? AND at > ?", reporter, now - DAY_MS).one().n

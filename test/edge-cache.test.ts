@@ -105,6 +105,28 @@ it("adds CORS to immutable cosmetic assets cached before cross-origin access was
   expect(r2).not.toHaveBeenCalled();
 });
 
+it("adds CORS to cosmetic catalogue cache hits, including conditional hits from before deployment", async () => {
+  const path = "/v1/cosmetics/catalog";
+  const headers = { Origin: "https://site.test" };
+  const cold = await request(path, { headers });
+  expect(cold.headers.get("Access-Control-Allow-Origin")).toBe("*");
+  const etag = cold.headers.get("ETag")!;
+  const body = await cold.text();
+  await edge.delete(`${origin}${path}`);
+  await edge.put(`${origin}${path}`, new Response(body, { headers: {
+    "Cache-Control": "public, max-age=300", "Content-Type": "application/json", ETag: etag,
+  } }));
+  const get = vi.spyOn(env.COSMETIC_ASSETS, "get");
+  const cached = await request(path, { headers });
+  expect(cached.headers.get("Access-Control-Allow-Origin")).toBe("*");
+  expect(await cached.text()).toBe(body);
+  const unchanged = await request(path, { headers: { ...headers, "If-None-Match": etag } });
+  expect(unchanged.status).toBe(304);
+  expect(unchanged.headers.get("Access-Control-Allow-Origin")).toBe("*");
+  expect(unchanged.headers.get("ETag")).toBe(etag);
+  expect(get).not.toHaveBeenCalled();
+});
+
 it("keeps history ranges in distinct cache entries", async () => {
   const r2 = vi.spyOn(env.API_CACHE, "get");
   for (let repeat = 0; repeat < 2; repeat++) {

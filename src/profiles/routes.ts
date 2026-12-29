@@ -5,11 +5,10 @@ import type { ProfileCall } from "./store";
 
 const HANDLE = /^[A-Za-z0-9_]{3,16}$/;
 
-/** Sends a signed-in request to the Hub after CORS has checked any supplied Origin. Writes require one. */
+/** Sends a signed-in request to the Hub after the shared browser Origin check. */
 async function forward(c: Ctx, call: ProfileCall): Promise<Response> {
   const who = await caller(c);
   if (!who.session) return c.json({ error: "Sign in to Cinnabar first." }, 401, { "Cache-Control": "no-store" });
-  if (c.req.method === "POST" && !c.req.header("Origin")) return c.json({ error: "Unknown origin." }, 403, { "Cache-Control": "no-store" });
   return reply(c, await hubFor(c.env).profile({ ...call, ...who }));
 }
 
