@@ -133,6 +133,9 @@ const PUBLISHED = `v.status = 'approved' AND v.signature IS NOT NULL AND v.state
  * approvals, reports, players' libraries and the staff audit log. Every rule the website shows is enforced here.
  */
 export class MarketplaceStore {
+  /** Every contributor's XUID, read on first use after a change so roster lookups cost no storage reads. */
+  private contributors?: Set<string>;
+
   constructor(private readonly sql: SqlStorage, private readonly owners: ReadonlySet<string>) {
     for (const statement of [
       `CREATE TABLE IF NOT EXISTS market_accounts (xuid TEXT PRIMARY KEY, gamertag TEXT NOT NULL,
@@ -1118,14 +1121,22 @@ export class MarketplaceStore {
     const account = id && this.account(id);
     const tags: string[] = [];
     if (account && atLeast(account, "admin")) tags.push("founder");
-    if (this.sql.exec("SELECT 1 FROM contributors WHERE xuid = ?", xuid).toArray().length) tags.push("contributor");
+    if (this.isContributor(xuid)) tags.push("contributor");
     return tags;
+  }
+
+  /** Whether an Xbox account is a contributor; answered from memory between changes. */
+  isContributor(xuid: string): boolean {
+    this.contributors ??= new Set(this.sql.exec<{ xuid: string }>("SELECT xuid FROM contributors").toArray().map(row => row.xuid));
+    return this.contributors.has(xuid);
   }
 
   /** Convert a verified existing collection grant without conferring any staff privilege; true when a website account is linked. */
   importContributor(xuid: string, now: number): boolean {
     const id = this.accountForXbox(xuid);
-    this.sql.exec("INSERT OR IGNORE INTO contributors (xuid, gamertag) VALUES (?, ?)", xuid, id ? this.xbox(id)!.gamertag : null);
+    const inserted = this.sql.exec("INSERT OR IGNORE INTO contributors (xuid, gamertag) VALUES (?, ?) RETURNING id",
+      xuid, id ? this.xbox(id)!.gamertag : null);
+    if (inserted.toArray().length) this.contributors = undefined;
     this.log("system", "imported contributor", xuid, "Converted direct collection grants", now, true);
     return !!id;
   }
@@ -1196,6 +1207,7 @@ export class MarketplaceStore {
       if (!player) return fail(404, "Couldn't find that gamertag. Check the spelling, or try again while they're playing Cinnabar.");
       const inserted = this.sql.exec("INSERT OR IGNORE INTO contributors (xuid, gamertag) VALUES (?, ?) RETURNING id", player.xuid, player.gamertag);
       if (!inserted.toArray().length) return fail(409, `${player.gamertag} is already a contributor.`);
+      this.contributors = undefined;
       this.log(actor, "added contributor", `${player.gamertag} (${player.xuid})`, reason, now, true);
       return ok({ gamertag: player.gamertag }, { cosmetics: player.xuid });
     }
@@ -1203,6 +1215,7 @@ export class MarketplaceStore {
     const row = this.sql.exec<{ xuid: string; gamertag: string | null }>(
       "DELETE FROM contributors WHERE id = ? RETURNING xuid, gamertag", body.id).toArray()[0];
     if (!row) return fail(404, "Contributor no longer assigned.");
+    this.contributors = undefined;
     this.log(actor, "removed contributor", row.gamertag ? `${row.gamertag} (${row.xuid})` : row.xuid, reason, now, true);
     return ok({}, { cosmetics: row.xuid });
   }

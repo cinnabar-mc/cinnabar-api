@@ -441,7 +441,7 @@
       }
     },
     "LookupResult": {
-      "description": "Each array contains only matches from the corresponding request array. cinnabar_uuids may be omitted when no UUID array was requested. profiles names the published profiles of matches whose owner shows theirs in player lists, and is omitted when there are none.",
+      "description": "Each array contains only matches from the corresponding request array. cinnabar_uuids may be omitted when no UUID array was requested. contributors repeats the matches that belong to contributors. profiles names the matches whose public profiles can be opened from the player list. Each optional array can be omitted when empty.",
       "type": "object",
       "required": [
         "type",
@@ -469,9 +469,23 @@
             "$ref": "#/$defs/Uuid"
           }
         },
+        "contributors": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Xuid"
+              },
+              {
+                "$ref": "#/$defs/Uuid"
+              }
+            ]
+          }
+        },
         "profiles": {
           "type": "array",
-          "maxItems": 128,
+          "maxItems": 256,
           "items": {
             "type": "object",
             "additionalProperties": false,
@@ -1153,6 +1167,16 @@
               "$ref": "#/$defs/EmoteId"
             }
           ]
+        },
+        "tags": {
+          "type": "array",
+          "maxItems": 16,
+          "description": "Collections that grant a restricted emote, such as contributor. Absent means none.",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
         },
         "display_name": {
           "type": "string",

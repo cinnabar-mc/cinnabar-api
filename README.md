@@ -76,6 +76,8 @@ so reconnecting clients supply their signed identity again.
   Reconnecting or opening another socket does not reset the bucket.
   Results contain `cinnabar` XUID matches and, when UUIDs were requested, `cinnabar_uuids` UUID
   matches. Each result array contains only identifiers from its corresponding request array.
+  When any match is a contributor, `contributors` repeats those identifiers from both arrays, so the
+  client can mark their badge. It never names a player the result doesn't already report.
   `profiles` names the public profiles among those matches, and is absent when there are none.
 - Welcome advertises `lookup_batch_max`, `lookup_bucket_capacity`, `lookup_refill_per_min`,
   `cache_ttl_ms` (120,000), `ping_interval_ms` (30,000), and `reconnect_max_ms` (300,000).
@@ -488,7 +490,8 @@ create legacy sources and direct deletes remove all sources for that grant.
 
 On the currently linked Xbox identity, admins and owners
 also get restricted items tagged `founder`; unlinking or losing the role drops them. Contributor membership adds
-restricted items tagged `contributor` to its Xbox account, linked or not. Direct grants are never affected.
+restricted items tagged `contributor` to its Xbox account, linked or not. Restricted emotes use the same tags, and the
+Hub does not relay one its player does not own. Direct grants are never affected.
 The same authenticated workflow can convert an existing complete Contributor grant once with
 `{operation: "import-contributor", xuid}`. Import never changes staff permissions.
 
