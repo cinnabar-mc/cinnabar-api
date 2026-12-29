@@ -4,6 +4,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Hub } from "../src/hub";
+import { identityUuid } from "../src/identity";
 import contract from "../.generated/contract.json";
 import { MAX_EXECUTABLE_BYTES, readComponent } from "../src/marketplace/component";
 import { TOKEN_URL, USERINFO_URL } from "../src/marketplace/google";
@@ -1649,6 +1650,14 @@ describe("admin role dashboard", () => {
       expect(welcome.owned_cosmetics).toEqual([other.id, contributor.id]);
       expect(await roster(owner)).toContainEqual(expect.objectContaining({ xuid, gamertag: "Artist Renamed" }));
 
+      // Rosters learn who contributes, by XUID or UUID, only for players the lookup already reports.
+      const plain = await login({ xuid: "99015" });
+      open.push(plain.client);
+      const uuid = await identityUuid(xuid);
+      plain.client.send({ type: "lookup", id: 1, xuids: [xuid, "99015", OWNER], uuids: [uuid] });
+      expect(await plain.client.next()).toEqual({ type: "lookup_result", id: 1, cinnabar: [xuid, "99015"],
+        cinnabar_uuids: [uuid], contributors: [xuid, uuid] });
+
       const player = await signIn(xuid, "ArtistTwo");
       await promote(owner, "ArtistTwo", "admin");
       expect(await next(client, "promoted")).toMatchObject({ owned_cosmetics: [other.id, contributor.id, founder.id] });
@@ -1662,6 +1671,7 @@ describe("admin role dashboard", () => {
       const history = await (await owner.get(path + "/audit")).json() as { target: string; target_name: string }[];
       expect(history.filter(entry => entry.target.includes(xuid)).map(entry => entry.target_name)).toEqual(["Artist Renamed", "Artist Renamed"]);
       expect(await next(client, "removed")).toMatchObject({ owned_cosmetics: [other.id] });
+      expect(await plain.client.lookup([xuid], 2)).toEqual({ type: "lookup_result", id: 2, cinnabar: [xuid] });
     } finally {
       await env.COSMETIC_ASSETS.delete(CATALOG_KEY);
       await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);

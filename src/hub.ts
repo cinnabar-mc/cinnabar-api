@@ -931,10 +931,14 @@ export class Hub extends DurableObject<Env> {
       }
       return;
     }
+    const cinnabar = xuids.filter((xuid) => this.isVisible(xuid));
+    const cinnabarUuids = uuids.filter((uuid) => this.isVisible(uuid));
+    const contributors = [...cinnabar.filter((xuid) => this.market.isContributor(xuid)),
+      ...cinnabarUuids.filter((uuid) => this.isContributorUuid(uuid))];
     send(ws, {
-      type: "lookup_result", id: lookup.id,
-      cinnabar: xuids.filter((xuid) => this.isVisible(xuid)),
-      ...(lookup.uuids !== undefined ? { cinnabar_uuids: uuids.filter((uuid) => this.isVisible(uuid)) } : {}),
+      type: "lookup_result", id: lookup.id, cinnabar,
+      ...(lookup.uuids !== undefined ? { cinnabar_uuids: cinnabarUuids } : {}),
+      ...(contributors.length ? { contributors } : {}),
     });
   }
 
@@ -955,6 +959,15 @@ export class Hub extends DurableObject<Env> {
       this.alarmDeadline = Infinity;
       throw error;
     }
+  }
+
+  /** Whether a connected player's UUID belongs to a contributor; an account that just left is unknown by UUID. */
+  private isContributorUuid(uuid: string): boolean {
+    for (const ws of this.byUuid.get(uuid) ?? []) {
+      const state = this.sessions.get(ws);
+      if (state?.stage === "ready" && this.market.isContributor(state.xuid)) return true;
+    }
+    return false;
   }
 
   /** Checks active and retained visibility for either kind of identifier. */
