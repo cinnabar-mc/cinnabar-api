@@ -6,6 +6,7 @@ import { loadCatalog, refreshCatalogOnMiss, type Catalog } from "./catalog-store
 export const catalog = catalogJson;
 export type Item = typeof catalog.items[number];
 const slots = new Set<string>(schema.$defs.CosmeticSlot["x-known-slots"]);
+const clothCape = schema.$defs.CosmeticSlot["x-cloth-cape"];
 type Asset = Item["assets"]["geometry"];
 type AssetEntry = { kind: string; asset: Asset; license: string };
 const assetIndexes = new WeakMap<Catalog, Map<string, AssetEntry>>();
@@ -47,12 +48,20 @@ export function admitLoadout(
   requested: Record<string, string | null>, owns: (id: string) => boolean, items: readonly Item[] = catalog.items,
 ): Record<string, string | null> | null {
   const result: Record<string, string | null> = {};
+  const occupied = new Set<string>();
   for (const [slot, id] of Object.entries(requested)) {
     if (!slots.has(slot)) continue;
     if (id === null) { result[slot] = null; continue; }
     const item = items.find((item) => item.id === id);
     if (!item) continue;
-    if (item.slot !== slot || (!item.free && !owns(id))) return null;
+    const layered = item.slot === clothCape.legacy_slot && item.tags.includes(clothCape.tag);
+    const equipmentSlot = layered ? clothCape.equipment_slot : item.slot;
+    if (
+      (slot !== equipmentSlot && !(layered && slot === item.slot))
+      || occupied.has(equipmentSlot)
+      || (!item.free && !owns(id))
+    ) return null;
+    occupied.add(equipmentSlot);
     result[slot] = id;
   }
   return result;
