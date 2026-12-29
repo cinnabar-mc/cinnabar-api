@@ -40,8 +40,8 @@ Public GET responses use the Cloudflare Cache API with lifetimes declared beside
 | `/v1/presence/history` | 60 seconds per supported range |
 | `/v1/cosmetics/catalog` | 300 seconds, with `If-None-Match` revalidation on cache hits and misses |
 | `/v1/cosmetics/assets/:hash` | One year, immutable; static files when mirrored |
-| `/v1/mods`, `/v1/mods/:slug` | 30 seconds; 10 seconds for a missing listing. Official detail pages and catalogue responses after official publication use `no-store`. |
-| `/v1/mods/revocations` | 60 seconds |
+| `/v1/mods`, `/v1/mods/:slug`, `/v1/mods/:slug/update` | 30 seconds per R2 snapshot version, with ETag revalidation |
+| `/v1/mods/revocations` | 60 seconds per signed R2 snapshot version, with ETag revalidation |
 
 The cache is local to each Cloudflare location. Public routes ignore unrelated query parameters and
 reuse the same anonymous response when an Authorization header is present. Private routes, writes
@@ -209,18 +209,21 @@ A source link is optional for every listing.
   client's `crates/mod-api/compatibility-revisions.json`, derived by `pnpm source:fetch` and recorded per version
   at submission. Older versions without this stored revision retain their original statements
   and are excluded from automatic update selection.
+- `GET /v1/mods` returns up to 50 summaries. Follow the `Link` header with `rel="next"` until absent.
+  Restart on 409 if the catalogue changed. Fetch `/v1/mods/:slug` for full details.
 - `GET /v1/mods/:slug/update?api_revisions=<comma-separated revisions>&host_revision=<40-hex>&current_version=<version>&current_sha256=<64-hex>`
   anonymously returns `{release: {statement, signature}}` for the highest published version strictly newer than
   the installed stable version, with a different digest and a stored `api_revision` in the supplied list (1–32
   full lowercase 40-hex revisions). The host revision is required identity, not an equality constraint on the API's
   client pin. No match returns 204, malformed queries 400, unknown/hidden listings or suspended creators 404.
-  Pulled or unsigned releases never match. Responses use `Cache-Control: no-store` so pulls
-  and visibility changes apply on the next check; there is no compatibility fallback. The Official Mod is the
+  Pulled or unsigned releases never match. The Worker checks the current R2 version before using cached
+  metadata so pulls and visibility changes apply on the next check. There is no compatibility fallback. The Official Mod is the
   reserved `cinnabar-mod` listing owned by `system:official`. Its existing mod release hook now signs marketplace
   versions; shipped clients keep their existing `/v1/mod/update`, `/v1/mod/download` and digest URLs with their
   original response formats. Legacy catalogue releases remain available for older API generations.
   See [official publication](docs/marketplace.md#official-mod-publication-and-shipped-clients).
 - Pulled versions appear in `GET /v1/mods/revocations`, signed in `X-Cinnabar-Signature`.
+  The minute cron refreshes [marketplace snapshots](docs/marketplace.md#public-snapshots) and retries interrupted publication.
 
 **Send to game.**
 - `POST /v1/mods/:slug/send` adds the current version to the account's library. Without a linked Xbox it returns

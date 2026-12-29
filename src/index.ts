@@ -185,10 +185,11 @@ app.post("/v1/releases", async (c) => {
 });
 
 /** Publishes an official Mod CI manifest as a signed marketplace version of the official listing. */
-async function publishOfficial(body: ModRelease, env: Env): Promise<204 | 403 | 409> {
+async function publishOfficial(body: ModRelease, env: Env): Promise<204 | 403 | 409 | 503> {
   if (!publisherAllows(body, env.MOD_RELEASE_REPOSITORY, env.MOD_RELEASE_PACKAGE, env.MOD_HOST_REPOSITORY)) return 403;
   body.download_url = `${env.MOD_DOWNLOAD_BASE_URL}/v1/mod/assets/${body.manifest.artifact.sha256}`;
-  return await hubFor(env).publishOfficialModRelease(body) ? 204 : 409;
+  try { return await hubFor(env).publishOfficialModRelease(body) ? 204 : 409; }
+  catch { return 503; }
 }
 
 app.route("/v1", marketplaceRoutes);

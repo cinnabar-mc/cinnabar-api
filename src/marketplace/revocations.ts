@@ -1,7 +1,8 @@
+import { signText } from "./signing";
+
+export const REVOCATIONS_KEY = "marketplace/revocations-v1.json";
 /** How long one signed revocation list stays valid for clients. */
 const REVOCATION_LIFETIME_MS = 15 * 60_000;
-/** How long the Hub reuses one signed list, well inside its lifetime, so polling clients don't each cost a signature. */
-export const REVOCATION_MEMO_MS = 30_000;
 /**
  * Largest signed revocation body a pull may produce. Clients refuse bodies over 1 MiB and would then hold every
  * managed mod, so this leaves headroom for timestamps and encoding.
@@ -22,13 +23,9 @@ export function withinRevocationBudget(body: string): boolean {
   return new TextEncoder().encode(body).byteLength <= REVOCATION_BUDGET_BYTES;
 }
 
-/** A signed revocation list, with the time it was signed and the store revision it reflects. */
-export interface SignedRevocations { body: string; signature: string | null; at: number; revision: number }
-
-/**
- * Reuses `memo` while it reflects the current pulled set (`revision`) and is younger than REVOCATION_MEMO_MS;
- * otherwise null, and the caller signs a fresh list.
- */
-export function reusableRevocations(memo: SignedRevocations | null, revision: number, now: number): SignedRevocations | null {
-  return memo && memo.revision === revision && now >= memo.at && now - memo.at < REVOCATION_MEMO_MS ? memo : null;
+/** Publishes the exact signed bytes and their verification metadata in one R2 write. */
+export async function publishRevocations(bucket: R2Bucket, key: string, body: string, now: number): Promise<void> {
+  const signature = await signText(key, body);
+  await bucket.put(REVOCATIONS_KEY, body, { httpMetadata: { contentType: "application/json" },
+    customMetadata: { signature, expires: String(now + REVOCATION_LIFETIME_MS) } });
 }

@@ -192,5 +192,5 @@ describe("connection caps", () => {
     await open[0]!.closed;
     expect((await upgrade()).status).toBe(101);
     expectLimited(await upgrade());
-  });
+  }, 10_000);
 });

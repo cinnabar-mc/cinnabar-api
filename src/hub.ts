@@ -10,7 +10,7 @@ import { DurableObject } from "cloudflare:workers";
 import { MarketplaceStore, handle, type MarketCall, type MarketResult, type RoleRow } from "./marketplace/store";
 import { findPlayer, gamertagOf, sameGamertag, type XboxPlayer } from "./xbox-profiles";
 import { signText } from "./marketplace/signing";
-import { reusableRevocations, type SignedRevocations } from "./marketplace/revocations";
+import { MarketplaceSnapshots } from "./marketplace/snapshots";
 import { Editorial, type EditorialCall } from "./editorial";
 import { DAY_MS } from "./history-snapshot";
 import type { Dwell } from "./servers/popular";
@@ -117,8 +117,7 @@ export class Hub extends DurableObject<Env> {
   private cosmeticCatalog: Catalog = catalog;
   private readonly market: MarketplaceStore;
   private readonly editorial: Editorial;
-  /** The last signed revocation list, see `reusableRevocations`. */
-  private revocationMemo: SignedRevocations | null = null;
+  private readonly marketSnapshots: MarketplaceSnapshots;
   private readonly entitlements = new Map<string, { catalog: Catalog; items: Set<string> }>();
   private readonly loginRewards: LoginRewards;
 
@@ -127,6 +126,7 @@ export class Hub extends DurableObject<Env> {
     this.history = new PresenceHistory(ctx.storage.sql, env.API_CACHE, env.METRICS);
     this.market = ctx.storage.transactionSync(() => new MarketplaceStore(ctx.storage.sql,
       new Set((env.OWNER_EMAILS ?? "").split(",").map(email => email.trim().toLowerCase()).filter(Boolean))));
+    this.marketSnapshots = new MarketplaceSnapshots(this.market, ctx.storage.sql, env.API_CACHE, env.MARKETPLACE_SIGNING_KEY);
     this.editorial = new Editorial(ctx.storage, env.API_CACHE, this.market, revision => {
       for (const sockets of this.byXuid.values()) {
         for (const ws of sockets) send(ws, { type: "servers_changed", revision });
@@ -309,7 +309,9 @@ export class Hub extends DurableObject<Env> {
     if (hash !== artifact.sha256) return false;
     // A retry was validated when it was committed; the client may have retired one of its permissions since.
     const id = this.market.committedOfficial(release) ?? await this.commitOfficial(release, bytes);
-    return id !== null && (this.market.officialSigned(id) || await this.publishMod(id) || this.market.officialSigned(id));
+    if (id === null || !(this.market.officialSigned(id) || await this.publishMod(id) || this.market.officialSigned(id))) return false;
+    await this.marketSnapshots.publish("refresh");
+    return true;
   }
 
   /** Validates a new official component's declarations and commits its approval; null when they or its metadata are refused. */
@@ -352,9 +354,6 @@ export class Hub extends DurableObject<Env> {
     if (this.market.officialDigestPulled(hash)) return null;
     return this.market.officialReleases(hash)[0]?.manifest.artifact.size ?? null;
   }
-
-  /** Official catalogue state changes must be read live, including after all its versions are pulled. */
-  hasOfficialMod(): boolean { return this.market.hasOfficialListing(); }
 
   async latestRelease(channel: Channel): Promise<ReleaseRecord | null> {
     return (await this.ctx.storage.get<ReleaseRecord>(releaseKey(channel))) ?? null;
@@ -724,6 +723,11 @@ export class Hub extends DurableObject<Env> {
     for (const xuid of new Set(result.notify ?? [])) {
       this.notifyModLibrary(xuid);
     }
+    if (result.status === 200 && ["submit", "decide", "pull", "hide", "suspend", "username"].includes(call.op)) {
+      const reason = call.op === "pull" ? "pull" : result.approved !== undefined ? "refresh" : "edit";
+      try { await this.marketSnapshots.publish(reason); }
+      catch { return { status: 503, body: { error: "Saved. Publication is pending and will retry automatically." } }; }
+    }
     return { status: result.status, body: result.body };
   }
 
@@ -790,21 +794,10 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
-  /** Cron recovery for committed decisions interrupted by missing files or signing failures. */
+  /** Recover committed decisions and renew signed revocations even on an idle marketplace. */
   async recoverModPublications(): Promise<void> {
     for (const id of this.market.pendingPublications(Date.now())) await this.publishMod(id);
-  }
-
-  /** The signed list of pulled versions, briefly reused until a pull; the signature is null without a signing key. */
-  async modRevocations(): Promise<{ body: string; signature: string | null }> {
-    const now = Date.now(), revision = this.market.revocationRevision;
-    let signed = reusableRevocations(this.revocationMemo, revision, now);
-    if (!signed) {
-      const body = this.market.revocations(now), key = this.env.MARKETPLACE_SIGNING_KEY;
-      // A pull during signing leaves this list unreusable, because its revision is already behind.
-      this.revocationMemo = signed = { body, signature: key ? await signText(key, body) : null, at: now, revision };
-    }
-    return { body: signed.body, signature: signed.signature };
+    await this.marketSnapshots.publish("refresh");
   }
 
   /** Reads paid ownership from the durable database, including after hibernation. */

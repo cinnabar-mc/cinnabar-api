@@ -1,6 +1,6 @@
 import { equalHash, USERNAME_RULES, validUsername, type ProviderIdentity } from "./auth";
 import { compareVersions, type ModLibraryEntry } from "../protocol";
-import type { MarketplaceUpdateQuery } from "./updates";
+import { updateCandidates } from "./updates";
 import { canonicalRelease, type ModRelease } from "../mod-releases";
 import { OFFICIAL_CREATOR, OFFICIAL_POLICY, OFFICIAL_SLUG } from "./official";
 import {
@@ -117,7 +117,7 @@ const fail = (status: number, error: string, fields?: Record<string, string>): M
 const parseWellFormed = (json: string): unknown => JSON.parse(json, (_, value) => typeof value === "string" ? value.toWellFormed() : value);
 
 /** A version's listing snapshot; snapshots migrated from before category, license and notes read them as "". */
-const snapshotOf = (p: PipelineRow): ListingFields => ({ category: "", license: "", notes: "", ...JSON.parse(p.metadata) });
+const snapshotOf = (p: Pick<PipelineRow, "metadata">): ListingFields => ({ category: "", license: "", notes: "", ...JSON.parse(p.metadata) });
 /** Public versions are approved and signed, official ones with a recorded official release; revoked official bytes stay withdrawn. */
 const PUBLISHED = `v.status = 'approved' AND v.signature IS NOT NULL AND v.statement IS NOT NULL AND v.pulled = 0
   AND EXISTS (SELECT 1 FROM mod_pipeline p WHERE p.version_id = v.id
@@ -292,10 +292,33 @@ export class MarketplaceStore {
       `CREATE TRIGGER mod_pipeline_added AFTER INSERT ON mod_pipeline WHEN NEW.publish_mode IS NOT NULL BEGIN ${queue("NEW.version_id")} END`,
       `CREATE TRIGGER mod_pipeline_decided AFTER UPDATE OF publish_mode ON mod_pipeline BEGIN ${queue("NEW.version_id")} END`,
       `CREATE TRIGGER mod_versions_decided AFTER UPDATE OF status ON mod_versions BEGIN ${queue("NEW.id")} END`);
+    // Keep snapshot work durable across restarts and older writers. The empty slug represents the catalogue.
+    const dirty = `ON CONFLICT(slug) DO UPDATE SET generation = generation + 1;`;
+    migrate(16,
+      "CREATE TABLE IF NOT EXISTS mod_snapshots (slug TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 1, summary TEXT)",
+      "CREATE INDEX IF NOT EXISTS mod_snapshots_pending ON mod_snapshots (slug) WHERE generation > 0",
+      "CREATE INDEX IF NOT EXISTS mod_versions_pending ON mod_versions (slug) WHERE status = 'submitted'",
+      "CREATE INDEX IF NOT EXISTS mod_versions_revoked ON mod_versions (id) WHERE pulled = 1",
+      "CREATE INDEX IF NOT EXISTS mod_reviewers ON mod_approvals (account_id, version_id)",
+      "INSERT OR IGNORE INTO mod_snapshots (slug) SELECT slug FROM mod_listings UNION ALL SELECT ''",
+      ...["INSERT", "UPDATE OF status, statement, signature, pulled, grants"].map((event, index) =>
+        `CREATE TRIGGER IF NOT EXISTS mod_snapshot_version_${index} AFTER ${event} ON mod_versions BEGIN
+          INSERT INTO mod_snapshots (slug) VALUES (NEW.slug) ${dirty} END`),
+      `CREATE TRIGGER IF NOT EXISTS mod_snapshot_pipeline AFTER UPDATE OF publish_mode ON mod_pipeline BEGIN
+        INSERT INTO mod_snapshots (slug) SELECT slug FROM mod_versions WHERE id = NEW.version_id ${dirty} END`,
+      `CREATE TRIGGER IF NOT EXISTS mod_snapshot_digest AFTER UPDATE OF pulled ON mod_versions
+        WHEN NEW.slug = '${OFFICIAL_SLUG}' BEGIN
+          INSERT INTO mod_snapshots (slug) SELECT DISTINCT slug FROM mod_versions WHERE sha256 = NEW.sha256 ${dirty} END`,
+      `CREATE TRIGGER IF NOT EXISTS mod_snapshot_visibility AFTER UPDATE OF hidden ON mod_listings BEGIN
+        INSERT INTO mod_snapshots (slug) VALUES (NEW.slug) ${dirty} END`,
+      `CREATE TRIGGER IF NOT EXISTS mod_snapshot_creator AFTER UPDATE OF suspended, username ON accounts BEGIN
+        INSERT INTO mod_snapshots (slug) SELECT slug FROM mod_listings WHERE creator = NEW.id ${dirty} END`,
+      `CREATE TRIGGER IF NOT EXISTS mod_snapshot_reviewer AFTER UPDATE OF username ON accounts BEGIN
+        INSERT INTO mod_snapshots (slug) SELECT DISTINCT v.slug FROM mod_approvals a JOIN mod_versions v ON a.version_id = v.id
+        WHERE a.account_id = NEW.id ${dirty} END`,
+      `CREATE TRIGGER IF NOT EXISTS mod_snapshot_summary AFTER UPDATE OF summary ON mod_snapshots WHEN OLD.summary IS NOT NEW.summary BEGIN
+        UPDATE mod_snapshots SET generation = 1 WHERE slug = ''; END`);
   }
-
-  /** Increases whenever the set of pulled versions changes, so callers can tell a memoized revocation list is stale. */
-  revocationRevision = 0;
 
   /** The version already committed from exactly this official release, or null. */
   committedOfficial(input: ModRelease): number | null {
@@ -346,9 +369,6 @@ export class MarketplaceStore {
   officialManaged(version: string): boolean {
     return this.versions("v.slug = ? AND v.version = ? AND v.status = 'approved'", OFFICIAL_SLUG, version).length > 0;
   }
-
-  /** Once official publication starts, catalogue reads must observe its withdrawals without an edge-cache delay. */
-  hasOfficialListing(): boolean { return !!this.listing(OFFICIAL_SLUG); }
 
   /** Identical retries acknowledge a committed signature, including pulled versions, without republishing. */
   officialSigned(id: number): boolean {
@@ -597,44 +617,51 @@ export class MarketplaceStore {
     return this.sql.exec<ListingRow>("SELECT * FROM mod_listings WHERE slug = ?", slug).toArray()[0];
   }
 
-  /** A listing as the public catalogue shows it, given its public live version. */
-  private publicListing(listing: ListingRow, live: VersionRow) {
-    const p = this.pipeline(live.id)!;
-    const metadata = snapshotOf(p);
-    const grants = JSON.parse(live.grants) as Grants;
-    return {
-      slug: listing.slug, name: metadata.name, summary: metadata.summary, description: metadata.description,
-      source: metadata.source, gallery: this.gallery(live.id), icon: this.iconUrl(live.id), creator: listing.creator, creator_name: this.name(listing.creator),
-      category: metadata.category, license: metadata.license, grants,
-      version: live.version, version_id: String(live.id), reach: live.reach,
-      status: "approved",
-      capabilities: heldCapabilities(grants), sha256: live.sha256, bytes: live.bytes,
-      updated_at: live.decided_at, reviewed_by: this.approvals(live.id).map((a) => a.username).join(", "),
-      publication: p.publish_mode,
-      update_pending: this.sql.exec("SELECT 1 FROM mod_versions WHERE slug = ? AND status = 'submitted'", listing.slug)
-        .toArray().length > 0,
+  /** Projects a batch in one query. A visible slug without a release still answers update polls with 204. */
+  projections(slugs: string[]) {
+    type Row = Pick<VersionRow, "id" | "slug" | "creator" | "version" | "sha256" | "bytes" | "grants" | "reach"
+      | "decided_at" | "pulled" | "signature" | "statement" | "api_revision"> & Pick<PipelineRow, "metadata" | "media" | "publish_mode"> & {
+      creator_name: string; reviewers: string; pending: number; published: number;
     };
-  }
-
-  /** Every public listing, lowest reach first, most recently approved first within a reach. */
-  mods(): MarketResult {
-    const all = this.sql.exec<ListingRow>("SELECT * FROM mod_listings").toArray().flatMap((listing) => {
-      const live = this.publicVersion(listing);
-      return live ? [this.publicListing(listing, live)] : [];
+    const groups = new Map<string, Row[]>();
+    const rows = this.sql.exec<Row>(`SELECT l.slug, l.creator, COALESCE(c.username, 'Cinnabar player') AS creator_name,
+      v.id, v.version, v.sha256, v.bytes, v.grants, v.reach, v.decided_at, v.pulled, v.signature, v.statement, v.api_revision,
+      p.metadata, p.media, p.publish_mode, (${PUBLISHED}) AS published,
+      EXISTS(SELECT 1 FROM mod_versions pending WHERE pending.slug = l.slug AND pending.status = 'submitted') AS pending,
+      (SELECT json_group_array(COALESCE(r.username, 'Cinnabar player') ORDER BY a.at, a.rowid)
+        FROM mod_approvals a LEFT JOIN accounts r ON r.id = a.account_id WHERE a.version_id = v.id) AS reviewers
+      FROM mod_listings l LEFT JOIN accounts c ON c.id = l.creator
+      LEFT JOIN mod_versions v ON v.slug = l.slug AND v.status = 'approved'
+      LEFT JOIN mod_pipeline p ON p.version_id = v.id
+      WHERE l.slug IN (SELECT value FROM json_each(?)) AND l.hidden = 0 AND COALESCE(c.suspended, 0) = 0
+      ORDER BY v.decided_at DESC, v.id DESC`, JSON.stringify(slugs));
+    for (const row of rows) {
+      const versions = groups.get(row.slug) ?? [];
+      if (row.id !== null && row.metadata !== null) versions.push(row);
+      groups.set(row.slug, versions);
+    }
+    return slugs.map(slug => {
+      const history = groups.get(slug);
+      if (!history) return { slug, summary: null, snapshot: null };
+      const releases = history.filter(v => v.published).sort((a, b) => compareVersions(b.version, a.version) || b.id - a.id);
+      const live = releases[0];
+      if (!live) return { slug, summary: null, snapshot: { detail: null, updates: [] } };
+      const metadata = snapshotOf(live), grants = JSON.parse(live.grants) as Grants, media = JSON.parse(live.media) as MediaFile[];
+      const icon = media.find(item => item.role === "icon");
+      const summary = {
+        slug, name: metadata.name, summary: metadata.summary, icon: icon ? `/v1/mods/media/${icon.sha256}` : null,
+        creator: live.creator, creator_name: live.creator_name, category: metadata.category, version: live.version,
+        version_id: String(live.id), reach: live.reach, status: "approved", capabilities: heldCapabilities(grants),
+        sha256: live.sha256, bytes: live.bytes, updated_at: live.decided_at, reviewed_by: (JSON.parse(live.reviewers) as string[]).join(", "),
+        publication: live.publish_mode, update_pending: !!live.pending,
+      };
+      const detail = { ...summary, description: metadata.description, source: metadata.source, license: metadata.license,
+        gallery: media.filter(item => item.role !== "icon"), grants,
+        history: history.map(v => ({ version: v.version, at: v.decided_at, pulled: !!v.pulled, reach: v.reach,
+          reviewers: JSON.parse(v.reviewers) as string[], publication: v.publish_mode, notes: snapshotOf(v).notes })),
+        release: { statement: live.statement, signature: live.signature } };
+      return { slug, summary, snapshot: { detail, updates: updateCandidates(releases) } };
     });
-    return ok(all.sort((a, b) => a.reach - b.reach || (b.updated_at ?? 0) - (a.updated_at ?? 0)));
-  }
-
-  mod(slug: string): MarketResult {
-    const listing = this.listing(slug);
-    const live = this.publicVersion(listing);
-    if (!listing || !live) return fail(404, "No public mod with that name.");
-    const history = this.versions("v.slug = ? AND v.status = 'approved' ORDER BY v.decided_at DESC", slug).map((v) => {
-      const p = this.pipeline(v.id)!;
-      return { version: v.version, at: v.decided_at, pulled: !!v.pulled, reach: v.reach,
-        reviewers: this.approvals(v.id).map((a) => a.username), publication: p.publish_mode, notes: snapshotOf(p).notes };
-    });
-    return ok({ ...this.publicListing(listing, live), history, release: { statement: live.statement, signature: live.signature } });
   }
 
   /** Stored files require an actually signed, visible release before public downloads are allowed. */
@@ -664,21 +691,6 @@ export class MarketplaceStore {
     const v = this.versions(`v.slug = ? AND v.version = ? AND v.sha256 = ? AND ${PUBLISHED}`, slug, version, sha256)[0];
     if (!listing || listing.hidden || this.account(listing.creator)?.suspended || !v) return fail(404, "No such release.");
     return ok({ release: { statement: v.statement, signature: v.signature } });
-  }
-
-  /** Selects the highest newer public version for this slug and supported API list, without any compatibility fallback. */
-  update(slug: string, query: MarketplaceUpdateQuery): MarketResult {
-    const listing = this.listing(slug);
-    if (!listing || listing.hidden || this.account(listing.creator)?.suspended) return fail(404, "No such mod.");
-    const revisions = query.api_revisions.split(",");
-    const candidates = this.versions(`v.slug = ? AND v.api_revision IN (${revisions.map(() => "?").join(",")})
-      AND v.sha256 != ? AND ${PUBLISHED}`, slug, ...revisions, query.current_sha256);
-    let best: VersionRow | undefined;
-    for (const v of candidates) {
-      if (compareVersions(v.version, query.current_version) <= 0) continue;
-      if (!best || compareVersions(v.version, best.version) > 0) best = v;
-    }
-    return best ? ok({ release: { statement: best.statement, signature: best.signature } }) : { status: 204, body: null };
   }
 
   /** Atomically exposes a signed release after rechecking every gate following external I/O. */
@@ -845,9 +857,9 @@ export class MarketplaceStore {
   private gallery(id: number): MediaFile[] { return this.media(id).filter(item => item.role !== "icon"); }
 
   /** Uses the selected version's immutable digest, with authenticated preview access for private views. */
-  private iconUrl(id: number, preview = false): string | null {
+  private iconUrl(id: number): string | null {
     const icon = this.media(id).find(item => item.role === "icon");
-    return icon ? `${preview ? `/v1/me/mods/${id}/media` : "/v1/mods/media"}/${icon.sha256}` : null;
+    return icon ? `/v1/me/mods/${id}/media/${icon.sha256}` : null;
   }
 
   /** Pending screenshots and icons are visible only to their creator or active staff, under an authenticated no-store route. */
@@ -925,7 +937,7 @@ export class MarketplaceStore {
       submitted_at: v.submitted_at, decided_at: v.decided_at, pulled: !!v.pulled, pull_reason: v.pull_reason,
       name: metadata.name, summary: metadata.summary, description: metadata.description, source: metadata.source, hidden: !!listing.hidden,
       category: metadata.category, license: metadata.license, notes: metadata.notes,
-      gallery: this.gallery(v.id), icon: this.iconUrl(v.id, true), icon_error: p.icon_error, publication: p.publish_mode,
+      gallery: this.gallery(v.id), icon: this.iconUrl(v.id), icon_error: p.icon_error, publication: p.publish_mode,
       capabilities: heldCapabilities(grants), rule: approvalRule(v.reach as Reach), approvals: this.approvals(v.id),
       ...(this.isOfficialVersion(v.id) ? { official_validation: JSON.parse(this.sql.exec<{ validation: string }>(
         "SELECT validation FROM mod_official_releases WHERE version_id = ?", v.id).one().validation),
@@ -1006,7 +1018,6 @@ export class MarketplaceStore {
       return fail(409, "The signed revocation list is at its size limit, so clients couldn't download it. Hide the listing and ask an operator to compact revocations.");
     }
     this.sql.exec("UPDATE mod_versions SET pulled = 1, pull_reason = ? WHERE id = ?", reason, v.id);
-    this.revocationRevision++;
     this.log(staff.id, "pulled", `${v.slug} ${v.version}`, reason, now);
     const holders = this.sql.exec<{ account_id: string }>("SELECT account_id FROM mod_library WHERE version_id = ?", v.id).toArray().flatMap((r) => this.xbox(r.account_id)?.xuid ?? []);
     return ok(this.versionView(this.versionRow(v.id)!), { notify: holders });
@@ -1246,8 +1257,7 @@ export class MarketplaceStore {
 /** One marketplace request from the Worker, carrying the caller's session hash and CSRF header. */
 export type MarketCall = Caller & (
   | { op: "release"; slug: string; version: string; sha256: string }
-  | { op: "update"; slug: string; query: MarketplaceUpdateQuery }
-  | { op: "me" } | { op: "mods" } | { op: "mod"; slug: string } | { op: "mine" } | { op: "queue" } | { op: "reports" }
+  | { op: "me" } | { op: "mine" } | { op: "queue" } | { op: "reports" }
   | { op: "roles" } | { op: "role-audit" } | { op: "contributor"; body: unknown; player?: XboxPlayer | null }
   | { op: "people" } | { op: "audit" } | { op: "signout" }
   | { op: "send"; slug: string } | { op: "remove"; slug: string; body: unknown } | { op: "report"; slug: string; body: unknown }
@@ -1287,10 +1297,7 @@ export function handle(store: MarketplaceStore, call: MarketCall, now: number): 
     case "username": return store.setUsername(call, call.body, now);
     case "link-code": return store.issueLinkCode(call, call.codeHash, now);
     case "unlink": return store.unlinkXbox(call, now);
-    case "mods": return store.mods();
-    case "mod": return store.mod(call.slug);
     case "release": return store.release(call.slug, call.version, call.sha256);
-    case "update": return store.update(call.slug, call.query);
     case "mine": return store.mine(call, now);
     case "queue": return store.queue(call, now);
     case "reports": return store.reports(call, now);

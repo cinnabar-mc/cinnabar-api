@@ -103,6 +103,7 @@ describe("creator uploads against the pinned client", () => {
     const { id } = await submit(creator, "retired-grant", "1.0.0");
     expect((await approve(owner, id)).status).toBe(200);
     await sql(storage => storage.exec("UPDATE mod_versions SET grants = ? WHERE id = ?", '{"hud":true,"packet_delay":true}', Number(id)));
+    await hub().recoverModPublications();
     expect(await (await api("/mods/retired-grant")).json()).toMatchObject({ capabilities: ["hud", "packet_delay"] });
     expect((await api("/mods")).status).toBe(200);
     const next = await submit(creator, "retired-grant", "1.1.0");

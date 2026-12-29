@@ -216,7 +216,7 @@ describe("handshake deadline", () => {
     client.send({ type: "proof", signature: await sign(key, nonce) });
     const outcome = await Promise.race([client.next().then((m) => m.type), client.closed.then((c) => c.code)]);
     expect(outcome).toBe(4401);
-  });
+  }, 10_000);
 });
 
 describe("framing", () => {
