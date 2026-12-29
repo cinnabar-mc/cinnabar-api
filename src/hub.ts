@@ -612,12 +612,18 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
+  /** Refuses only catalog emotes that are restricted and not owned; identifiers outside the catalog pass through. */
+  private mayPlay(xuid: string, id: string): boolean {
+    const emote = this.cosmeticCatalog.emotes.find(item => item.id === id);
+    return !emote || emote.free || this.ownedCosmeticIds(xuid).has(id);
+  }
+
   /** Replaces bounded nearby subscriptions and publishes only the authenticated account's emote. */
   private onEmoteState(ws: WebSocket, state: Ready, message: EmoteState, now: number): void {
     const watching = message.xuids === undefined && message.uuids === undefined
       ? state.watching ?? [] : [...new Set([...(message.xuids ?? []), ...(message.uuids ?? [])])];
     const previous = new Set(state.watching ?? []);
-    const emote = state.visible && message.emote_id !== null
+    const emote = state.visible && message.emote_id !== null && this.mayPlay(state.xuid, message.emote_id)
       ? { id: message.emote_id, elapsed: message.elapsed_ms, updated: now } : undefined;
     const next = { ...state, watching, emote };
     this.save(ws, next);
@@ -820,8 +826,8 @@ export class Hub extends DurableObject<Env> {
       "SELECT item_id FROM cosmetic_entitlements WHERE xuid = ? ORDER BY item_id", xuid,
     ).toArray().map((row) => row.item_id));
     const tags = this.market.collections(xuid);
-    if (tags.length) for (const item of this.cosmeticCatalog.items) {
-      if (!item.free && item.tags.some(tag => tags.includes(tag))) items.add(item.id);
+    if (tags.length) for (const item of [...this.cosmeticCatalog.items, ...this.cosmeticCatalog.emotes]) {
+      if (!item.free && item.tags?.some(tag => tags.includes(tag))) items.add(item.id);
     }
     if (this.byXuid.has(xuid)) this.entitlements.set(xuid, { catalog: this.cosmeticCatalog, items });
     return items;

@@ -1126,6 +1126,16 @@
             }
           ]
         },
+        "tags": {
+          "type": "array",
+          "maxItems": 16,
+          "description": "Collections that grant a restricted emote, such as contributor. Absent means none.",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
         "display_name": {
           "type": "string",
           "minLength": 1,
