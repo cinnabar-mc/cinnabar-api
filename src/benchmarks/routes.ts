@@ -10,7 +10,7 @@ import { EMPTY_INDEX, INDEX_KEY, publishRun, runKey } from "./store";
 
 type Ctx = Context<{ Bindings: Env }>;
 export const benchmarkRoutes = new Hono<{ Bindings: Env }>();
-const MAX_BYTES = 2 * 1024 * 1024;
+const MAX_BYTES = 8 * 1024 * 1024;
 const publicRead = cors({ allowMethods: ["GET", "HEAD"], allowHeaders: ["If-None-Match"], exposeHeaders: ["ETag"] });
 
 /** Transient errors never echo credentials, request data or storage exceptions. */

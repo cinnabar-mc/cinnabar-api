@@ -92,9 +92,35 @@ it("fails closed before reading or storing a body and never echoes credentials",
   expect(put).not.toHaveBeenCalled();
 });
 
-it("enforces the 2 MiB limit on actual streamed bytes, JSON content type and UTF-8", async () => {
+it("rejects captures more than five minutes ahead of the Worker clock before writing to R2", async () => {
+  const now = Date.parse("2026-01-02T12:00:00Z");
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  const put = vi.spyOn(env.API_CACHE, "put");
+  for (const recordedAt of ["2026-01-02T12:05:00.001Z", "2026-01-02T20:00:00Z", "2099-01-01T00:00:00Z"]) {
+    expect((await post({ ...fixture(), recordedAt })).status, recordedAt).toBe(400);
+  }
+  expect(put).not.toHaveBeenCalled();
+  for (const minutes of [4, 5]) {
+    const recordedAt = new Date(now + minutes * 60_000).toISOString();
+    expect((await post({ ...fixture("skew-" + minutes), recordedAt })).status).toBe(201);
+  }
+});
+
+it("accepts a three-client fly_32 capture at 144 FPS with about 2.1 MiB of JSON", async () => {
+  const run = fixture("flight-144", "fly_32", ["cinnabar", "retail", "perlin"]);
+  for (const visit of run.manifest.visits) {
+    // Vary the 6.9444 ms intervals by up to 0.5 ms, starting each visit at a different offset.
+    visit.frames = Array.from({ length: 60 * 144 }, (_, i) =>
+      (69_444 + 10 * ((i + visit.slot.number) % 101 - 50)) / 10_000);
+  }
+  const body = JSON.stringify(run);
+  expect(new TextEncoder().encode(body).byteLength / (1024 * 1024)).toBeCloseTo(2.1, 1);
+  expect((await request("/runs", { method: "POST", headers, body })).status).toBe(201);
+});
+
+it("enforces the 8 MiB limit on actual streamed bytes, JSON content type and UTF-8", async () => {
   const send = (body: BodyInit) => request("/runs", { method: "POST", headers, body });
-  const limit = 2 * 1024 * 1024;
+  const limit = 8 * 1024 * 1024;
   const exact = JSON.stringify(fixture()).padEnd(limit);
   expect((await send(exact)).status).toBe(201);
   expect((await send(exact + " ")).status).toBe(413);

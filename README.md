@@ -19,7 +19,7 @@ contract for core HTTP bodies and WebSocket messages. Benchmark uploads use the 
 | `GET /v1/servers/assets/:sha256` | Server icon or banner by lowercase SHA-256. |
 | `GET /v1/benchmarks` | [Recent runs and verified comparisons](docs/benchmarks.md), grouped by hardware, profile, scene and clients. |
 | `GET /v1/benchmarks/runs/:runId` | Immutable benchmark publication, including the full v1 manifest and frame intervals. |
-| `POST /v1/benchmarks/runs` | Publish a benchmark with the dedicated `BENCHMARK_UPLOAD_TOKEN` bearer credential. Up to 2 MiB of JSON. |
+| `POST /v1/benchmarks/runs` | Publish a benchmark with the dedicated `BENCHMARK_UPLOAD_TOKEN` bearer credential. Up to 8 MiB of JSON. |
 | `GET /v1/news` | Launcher news as `{items}`, newest first, at most 20 stories. |
 | `POST /v1/releases` | Release hook. `Authorization: Bearer <RELEASE_HOOK_SECRET>`, body `{"channel","version","build"}`; records and broadcasts only a newer (version, build) pair. Repeats and older records are no-ops. Omitted v1 builds mean zero. |
 | `POST /v1/mod/host-revisions` | Requires `RELEASE_HOOK_SECRET`. Body `{"channel","mod_api_revisions"}`, sent after each published host build, replaces that channel's supported mod API revisions, even for a re-run of an older build. |

@@ -3,6 +3,7 @@ import schema from "../../schema/benchmark-run.json";
 
 const validator = new Validator(schema as unknown as Schema, "2020-12");
 const suite = schema.$defs.Suite.const;
+const MAX_CLOCK_SKEW_MS = 5 * 60_000;
 export const RUN_ID = new RegExp(schema.$defs.Id.pattern);
 
 type Flight = { server_columns_per_s: number; visible_columns: number; min_complete_bp: number; p99_visible_ms: number };
@@ -99,7 +100,7 @@ export function isRun(value: unknown): value is Run {
   const { status, recordedAt, manifest: { plan, hardware, synthetic, visits } } = value as Run;
   const timestamp = Date.parse(recordedAt);
   const utc = recordedAt.includes(".") ? recordedAt : recordedAt.replace("Z", ".000Z");
-  if (!Number.isFinite(timestamp) || new Date(timestamp).toISOString() !== utc ||
+  if (!Number.isFinite(timestamp) || timestamp > Date.now() + MAX_CLOCK_SKEW_MS || new Date(timestamp).toISOString() !== utc ||
       collectors[hardware.os] !== plan.collector || (status === "verified" && synthetic)) return false;
   const order = plan.clients.length === 2 ? [0, 1, 1, 0] : [0, 1, 2, 1, 2, 0, 2, 0, 1];
   const traces = new Set<string>();

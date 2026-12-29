@@ -12,7 +12,7 @@ publisher. An unset or blank secret disables uploads (503). A missing or incorre
 GET requests work independently of this configuration.
 
 Send `POST /v1/benchmarks/runs` with `Content-Type: application/json` and `Authorization: Bearer <token>`.
-The body is limited to 2 MiB of UTF-8 JSON. Plan smaller sets of scenes if a manifest would exceed that size.
+The body is limited to 8 MiB of UTF-8 JSON. Plan smaller sets of scenes if a manifest would exceed that size.
 The following example wraps a reviewed bundle for publication with comparisons withheld.
 
 ```sh
@@ -31,6 +31,7 @@ unzip -p capture.cbench.zip manifest.json |
 - `commit` is the tested client commit, 40 lowercase hexadecimal characters. The suite separately pins
   the server revision. `driver` is a version token starting with a digit, for example `24.1.1`.
 - `recordedAt` is UTC to seconds or milliseconds, for example `2026-01-02T03:04:05Z`.
+  The Worker rejects timestamps more than five minutes ahead of its clock with 400.
 - `status` is the publisher's decision. Only `verified` contributes to comparisons. `withheld` and `failed`
   retain evidence and appear in recent history. A decision is immutable, so a revised publication needs a new ID.
 - `manifest` is the bundle's `manifest.json` object. Leave local provenance as `custom`. Submit every scheduled
