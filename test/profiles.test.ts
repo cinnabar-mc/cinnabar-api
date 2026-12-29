@@ -1,12 +1,12 @@
 import { Validator, type Schema } from "@cfworker/json-schema";
 import { runInDurableObject } from "cloudflare:test";
-import { exports } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import schema from "../schema/v1.json";
 import catalog from "../src/catalog.json";
 import { identityUuid } from "../src/identity";
 import { sha256Base64Url } from "../src/marketplace/auth";
-import { MarketplaceSnapshots } from "../src/marketplace/snapshots";
+import { CATALOGUE_KEY, listingKey, MarketplaceSnapshots } from "../src/marketplace/snapshots";
 import { MarketplaceStore } from "../src/marketplace/store";
 import { ProfileStore } from "../src/profiles/store";
 import { hub, installFakeIssuer, login, type Client } from "./helpers";
@@ -45,8 +45,15 @@ async function account(o: { email?: string; handle?: string; xuid?: string; role
     email_verified: true }, newSession: session, newCsrf: csrf });
   const headers = { Cookie: `__Host-cinnabar_session=${token}`, Origin: SITE, "X-Cinnabar-CSRF": csrf, "Content-Type": "application/json" };
   const get = (path: string) => exports.default.fetch(`https://api.test/v1${path}`, { headers });
-  const post = (path: string, body?: unknown, extra = {}) =>
-    exports.default.fetch(`https://api.test/v1${path}`, { method: "POST", headers: { ...headers, ...extra }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const post = (path: string, body?: unknown, extra: Record<string, string | null> = {}) => {
+    const requestHeaders = new Headers(headers);
+    for (const [name, value] of Object.entries(extra)) {
+      if (value === null) requestHeaders.delete(name);
+      else requestHeaders.set(name, value);
+    }
+    return exports.default.fetch(`https://api.test/v1${path}`, { method: "POST", headers: requestHeaders,
+      body: body === undefined ? undefined : JSON.stringify(body) });
+  };
   const { account: { id } } = await (await get("/me")).json() as { account: { id: string } };
   if (o.xuid) await sql("INSERT INTO xbox_links (xuid, account_id, gamertag, linked_at) VALUES (?, ?, ?, 0)", o.xuid, id, `Private Tag ${serial}`);
   if (o.role) await sql("UPDATE accounts SET role = ? WHERE id = ?", o.role, id);
@@ -125,14 +132,23 @@ describe("publishing", () => {
     expect(await (await publicRead("Minimal")).json()).toEqual({ id: player.id, handle: "Minimal", bio: EDIT.bio, banner: "stars", color: "tide" });
   });
 
-  it("erases the profile and the reports quoting it on deletion, keeping the username", async () => {
-    const player = await account({ handle: "Vanisher" }), reporter = await account();
-    await player.save();
-    await reporter.post("/profiles/Vanisher/reports", { reason: "spam", details: "" });
+  it("erases a deleted profile while keeping the original report available after republishing", async () => {
+    const player = await account({ handle: "Vanisher" }), reporter = await account(), moderator = await account({ role: "moderator" });
+    expect((await player.save()).status).toBe(200);
+    expect((await reporter.post("/profiles/Vanisher/reports", { reason: "spam", details: "Already reviewed" })).status).toBe(200);
+    const [resolved] = await sql<{ id: number }>("SELECT id FROM profile_reports WHERE account_id = ?", player.id);
+    expect((await moderator.post(`/staff/profiles/reports/${resolved!.id}/resolve`, { note: "Reviewed" })).status).toBe(200);
+    expect((await reporter.post("/profiles/Vanisher/reports", { reason: "spam", details: "Repeated advert" })).status).toBe(200);
     expect((await player.post("/me/profile/delete")).status).toBe(200);
     expect((await publicRead("Vanisher")).status).toBe(404);
-    for (const table of ["profiles", "profile_reports"]) expect(await sql(`SELECT * FROM ${table} WHERE account_id = ?`, player.id)).toEqual([]);
+    expect(await sql("SELECT * FROM profiles WHERE account_id = ?", player.id)).toEqual([]);
+    expect(await sql("SELECT * FROM profile_reports WHERE id = ?", resolved!.id)).toEqual([]);
     expect(await player.mine()).toMatchObject({ handle: "Vanisher", saved: false });
+    expect((await player.save()).status).toBe(200);
+    expect((await publicRead("Vanisher")).status).toBe(200);
+    const reports = await (await moderator.get("/staff/profiles/reports")).json();
+    expect(reports).toContainEqual(expect.objectContaining({ account_id: player.id, reporter: reporter.id, handle: "Vanisher",
+      bio: EDIT.bio, reason: "spam", details: "Repeated advert", status: "open" }));
   });
 
   it("requires a session, CSRF, the site's origin and a username", async () => {
@@ -142,6 +158,24 @@ describe("publishing", () => {
     expect((await player.post("/me/profile", EDIT, { "X-Cinnabar-CSRF": "wrong" })).status).toBe(403);
     expect((await player.post("/me/profile", EDIT, { Origin: "https://evil.test" })).status).toBe(403);
     expect((await player.save()).status).toBe(409);
+  });
+
+  it("requires the website Origin on every authenticated profile write", async () => {
+    const player = await account({ handle: "OriginPlayer" }), moderator = await account({ role: "moderator" });
+    expect((await player.save()).status).toBe(200);
+    expect((await moderator.post("/profiles/OriginPlayer/reports", { reason: "spam" })).status).toBe(200);
+    const [report] = await sql<{ id: number }>("SELECT id FROM profile_reports WHERE account_id = ?", player.id);
+    for (const [actor, path, body] of [
+      [player, "/me/profile", EDIT],
+      [player, "/me/profile/username", { username: "OtherOriginName" }],
+      [player, "/me/profile/delete", undefined],
+      [moderator, "/profiles/OriginPlayer/reports", { reason: "spam" }],
+      [moderator, `/staff/profiles/reports/${report!.id}/resolve`, { note: "Checked" }],
+      [moderator, "/staff/profiles/hide", { id: player.id, hidden: true, reason: "Checked" }],
+    ] as const) {
+      expect((await actor.post(path, body, { Origin: null })).status, path).toBe(403);
+    }
+    expect((await publicRead("OriginPlayer")).status).toBe(200);
   });
 
   it("refuses unbounded, disguised or invented content", async () => {
@@ -269,6 +303,50 @@ describe("handles", () => {
     }
   });
 
+  it("acknowledges a completed rename when another listing fails during publication", async () => {
+    const creator = await account({ handle: "PriorCredit" }), other = await account({ handle: "OtherCredit" }), legacy = await account();
+    for (const [id, slug, owner] of [[77011, "credited", creator.id], [77012, "unrelated", other.id]] as const) {
+      await sql("INSERT INTO mod_listings (slug, creator, name, summary, description, source, created_at) VALUES (?, ?, '', '', '', '', 0)", slug, owner);
+      await sql(`INSERT INTO mod_versions (id, slug, version, sha256, bytes, grants, reach, status, submitted_at, decided_at, signature, statement)
+        VALUES (?, ?, '1.0.0', ?, 1, '{}', 0, 'approved', 0, 0, 's', '{}')`, id, slug, id.toString(16).padStart(64, "0"));
+      await sql("INSERT INTO mod_pipeline (version_id, metadata, job_id, publish_mode) VALUES (?, '{}', ?, 'manual')", id, slug);
+    }
+    await hub().recoverModPublications();
+
+    const write = env.API_CACHE.put.bind(env.API_CACHE);
+    let queued = false, failCatalogue = true;
+    const put = vi.spyOn(env.API_CACHE, "put").mockImplementation(async (key, value, options) => {
+      if (key === listingKey("unrelated")) throw new Error("Unrelated listing unavailable");
+      if (key === CATALOGUE_KEY && failCatalogue) {
+        failCatalogue = false;
+        throw new Error("Catalogue unavailable during rename");
+      }
+      const result = await write(key, value, options);
+      if (key === CATALOGUE_KEY && !queued) {
+        queued = true;
+        await sql("UPDATE mod_versions SET grants = grants WHERE id = 77012");
+      }
+      return result;
+    });
+    try {
+      expect((await creator.post("/me/profile/username", { username: "CurrentCredit" })).status).toBe(503);
+      const stale = await exports.default.fetch("https://api.test/v1/mods");
+      expect(await stale.json()).toContainEqual(expect.objectContaining({ slug: "credited", creator_name: "PriorCredit" }));
+      const retry = await creator.post("/me/profile/username", { username: "CurrentCredit" });
+      expect(queued).toBe(true);
+      const detail = await exports.default.fetch("https://api.test/v1/mods/credited");
+      const catalogue = await exports.default.fetch("https://api.test/v1/mods");
+      expect(await detail.json()).toMatchObject({ creator_name: "CurrentCredit" });
+      expect(await catalogue.json()).toContainEqual(expect.objectContaining({ slug: "credited", creator_name: "CurrentCredit" }));
+      expect((await creator.post("/me/profile/username", { username: "CurrentCredit" })).status).toBe(200);
+      expect(retry.status).toBe(200);
+      expect((await legacy.post("/me/username", { username: "LegacyCredit" })).status).toBe(503);
+    } finally {
+      put.mockRestore();
+      await hub().recoverModPublications();
+    }
+  });
+
   it("renames once a month and holds the old name for everyone", async () => {
     const player = await account({ handle: "OldName" }), other = await account();
     await player.save();
@@ -324,6 +402,33 @@ describe("badges", () => {
 });
 
 describe("outfits", () => {
+  it("captures an already-visible outfit when linking Xbox and leaves an old outfit behind on unlink", async () => {
+    const player = await account({ handle: "LinkDresser" });
+    const character = async () => (await (await publicRead("LinkDresser")).json() as { character?: object }).character;
+    const visible = await game("2535400000071204"), hidden = await game("2535400000071205", false);
+    visible.send({ type: "loadout", revision: 1, slots: { head: bunny.id } });
+    hidden.send({ type: "loadout", revision: 1, slots: { back: wings.id } });
+    await settled(visible);
+    await settled(hidden);
+    expect((await player.save()).status).toBe(200);
+    expect(await character()).toEqual({});
+
+    const link = async (client: Client) => {
+      const issued = await player.post("/me/xbox/link-code");
+      expect(issued.status).toBe(200);
+      const { code } = await issued.json() as { code: string };
+      client.send({ type: "account_link", code });
+      expect(await client.next()).toMatchObject({ type: "account_link_result", ok: true });
+    };
+    await link(visible);
+    expect(await character()).toEqual({ head: bunny.id });
+    expect((await player.post("/me/xbox/unlink")).status).toBe(204);
+    expect(await character()).toEqual({});
+    expect(await sql("SELECT outfit FROM profiles WHERE account_id = ?", player.id)).toEqual([{ outfit: "{}" }]);
+    await link(hidden);
+    expect(await character()).toEqual({});
+  });
+
   it("remembers the last visible outfit, never a hidden one, and only for players with a profile", async () => {
     const xuid = "2535400000071201";
     const player = await account({ handle: "Dresser", xuid });
@@ -429,7 +534,18 @@ describe("player list lookups", () => {
     client.close();
     await client.closed;
     const found = { type: "lookup_result", id: 1, cinnabar: [xuid], cinnabar_uuids: [uuid], contributors: [xuid, uuid] };
-    expect(await lookup()).toEqual({ ...found, profiles: [{ id: xuid, handle: "Departed" }, { id: uuid, handle: "Departed" }] });
+    const linked = { ...found, profiles: [{ id: xuid, handle: "Departed" }, { id: uuid, handle: "Departed" }] };
+    expect(await lookup()).toEqual(linked);
+    await sql("UPDATE accounts SET suspended = 1 WHERE id = ?", player.id);
+    expect(await lookup()).toEqual(found);
+    expect((await publicRead("Departed")).status).toBe(404);
+    await sql("UPDATE accounts SET suspended = 0 WHERE id = ?", player.id);
+    expect(await lookup()).toEqual(linked);
+    expect((await staff.post("/staff/profiles/hide", { id: player.id, hidden: true, reason: "Retained profile test" })).status).toBe(200);
+    expect(await lookup()).toEqual(found);
+    expect((await publicRead("Departed")).status).toBe(404);
+    expect((await staff.post("/staff/profiles/hide", { id: player.id, hidden: false, reason: "Retained profile test" })).status).toBe(200);
+    expect(await lookup()).toEqual(linked);
     expect((await player.post("/me/profile/delete")).status).toBe(200);
     expect(await lookup()).toEqual(found);
     expect((await publicRead("Departed")).status).toBe(404);

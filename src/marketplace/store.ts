@@ -327,6 +327,18 @@ export class MarketplaceStore {
         WHERE a.account_id = NEW.id ${dirty} END`,
       `CREATE TRIGGER IF NOT EXISTS mod_snapshot_summary AFTER UPDATE OF summary ON mod_snapshots WHEN OLD.summary IS NOT NEW.summary BEGIN
         UPDATE mod_snapshots SET generation = 1, withdrawal = MAX(withdrawal, OLD.withdrawal) WHERE slug = ''; END`);
+    migrate(17,
+      `CREATE TABLE IF NOT EXISTS mod_attribution_pending (account_id TEXT NOT NULL, slug TEXT NOT NULL,
+        catalogue_pending INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, slug))`,
+      "CREATE INDEX IF NOT EXISTS mod_attribution_pending_slug ON mod_attribution_pending (slug)",
+      // A committed detail satisfies the rename on that slug. A changed summary also needs the catalogue write.
+      `CREATE TRIGGER IF NOT EXISTS mod_attribution_detail AFTER UPDATE OF summary ON mod_snapshots WHEN NEW.generation = 0 BEGIN
+        DELETE FROM mod_attribution_pending WHERE slug = NEW.slug AND catalogue_pending = 0 AND OLD.summary IS NEW.summary;
+        UPDATE mod_attribution_pending SET catalogue_pending = 1 WHERE slug = NEW.slug AND OLD.summary IS NOT NEW.summary;
+      END`,
+      `CREATE TRIGGER IF NOT EXISTS mod_attribution_catalogue AFTER UPDATE OF generation ON mod_snapshots WHEN NEW.slug = '' AND NEW.generation = 0 BEGIN
+        DELETE FROM mod_attribution_pending WHERE catalogue_pending = 1;
+      END`);
   }
 
   /** The version already committed from exactly this official release, or null. */
@@ -796,12 +808,21 @@ export class MarketplaceStore {
       .some(listing => !!this.publicVersion(listing));
   }
 
-  /** Whether projecting a public listing credits this account as creator or as a reviewer anywhere in its history. */
-  hasPublicAttribution(accountId: string): boolean {
-    return this.hasPublicMod(accountId) || this.sql.exec<{ slug: string }>(`SELECT DISTINCT v.slug
+  /** Tracks publication of a changed username on each public listing that credits the account. */
+  queueAttribution(accountId: string): void {
+    const listings = this.sql.exec<{ slug: string }>(`SELECT slug FROM mod_listings WHERE creator = ?
+      UNION SELECT v.slug
       FROM mod_approvals a JOIN mod_versions v ON v.id = a.version_id JOIN mod_pipeline p ON p.version_id = v.id
-      WHERE a.account_id = ? AND v.status = 'approved'`, accountId).toArray()
-      .some(({ slug }) => !!this.publicVersion(this.listing(slug)));
+      WHERE a.account_id = ? AND v.status = 'approved'`, accountId, accountId).toArray();
+    for (const { slug } of listings) {
+      if (this.publicVersion(this.listing(slug))) this.sql.exec(
+        "INSERT OR REPLACE INTO mod_attribution_pending (account_id, slug) VALUES (?, ?)", accountId, slug);
+    }
+  }
+
+  /** Whether public detail or catalogue snapshots still owe publication for this username change. */
+  hasPendingAttribution(accountId: string): boolean {
+    return this.sql.exec("SELECT 1 FROM mod_attribution_pending WHERE account_id = ? LIMIT 1", accountId).toArray().length > 0;
   }
 
   /** Files a report against a visible listing's live version; suspended accounts can't report. */

@@ -325,7 +325,7 @@ export class Hub extends DurableObject<Env> {
     // A retry was validated when it was committed; the client may have retired one of its permissions since.
     const id = this.market.committedOfficial(release) ?? await this.commitOfficial(release, bytes);
     if (id === null || !(this.market.officialSigned(id) || await this.publishMod(id) || this.market.officialSigned(id))) return false;
-    await this.publishMarketplaceSnapshots("refresh");
+    await this.marketSnapshots.publish("refresh");
     return true;
   }
 
@@ -728,7 +728,15 @@ export class Hub extends DurableObject<Env> {
       const gamertag = this.market.gamertagToFind(call, call.body, Date.now());
       if (gamertag) call = { ...call, player: this.connectedPlayer(ready => sameGamertag(ready.displayName, gamertag)) ?? await findPlayer(gamertag) };
     }
-    const result = this.ctx.storage.transactionSync(() => handle(this.market, call, Date.now()));
+    const result = this.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      const handled = handle(this.market, call, now);
+      if (call.op === "unlink" && handled.cosmetics) {
+        const session = this.market.session(call, now);
+        if (session) this.profiles.clearOutfit(session.account.id);
+      }
+      return handled;
+    });
     if (call.op === "audit" && result.status === 200) result.body = this.editorial.visibleAudit(call, result.body, Date.now());
     if (call.op === "roles" && result.status === 200) await this.nameContributors(result.body as RoleRow[]);
     if ((call.op === "me" || call.op === "username") && result.status === 200) {
@@ -754,16 +762,10 @@ export class Hub extends DurableObject<Env> {
   }
 
   /** Completes a saved write's public projection before acknowledging it, or reports durable publication pending. */
-  private async publishMarketplaceResult(result: MarketResult, reason: "edit" | "refresh" | "pull"): Promise<MarketResult> {
-    try { await this.publishMarketplaceSnapshots(reason); }
+  private async publishMarketplaceResult(result: MarketResult, reason: "edit" | "refresh" | "pull", attributionAccount?: string): Promise<MarketResult> {
+    try { await this.marketSnapshots.publish(reason, attributionAccount); }
     catch { return { status: 503, body: { error: "Saved. Publication is pending and will retry automatically." } }; }
     return { status: result.status, body: result.body };
-  }
-
-  /** Publishes queued marketplace snapshots and completes any pending profile renames they carry. */
-  private async publishMarketplaceSnapshots(reason: Parameters<MarketplaceSnapshots["publish"]>[0]): Promise<void> {
-    await this.marketSnapshots.publish(reason);
-    this.profiles.clearPublishedAttribution();
   }
 
   /** A connected player's signed identity, which is fresher than any public lookup. */
@@ -792,7 +794,11 @@ export class Hub extends DurableObject<Env> {
       return;
     }
     const hash = await sha256Base64Url(normalizeLinkCode(code));
-    const result = this.ctx.storage.transactionSync(() => this.market.linkXbox(hash, state.xuid, state.displayName, now));
+    const result = this.ctx.storage.transactionSync(() => {
+      const linked = this.market.linkXbox(hash, state.xuid, state.displayName, now);
+      if (linked.ok) this.profiles.recordOutfit(state.xuid, true);
+      return linked;
+    });
     send(ws, { type: "account_link_result", ...result });
     if (result.ok) {
       this.notifyModLibrary(state.xuid);
@@ -832,7 +838,7 @@ export class Hub extends DurableObject<Env> {
   /** Recover committed decisions and renew signed revocations even on an idle marketplace. */
   async recoverModPublications(): Promise<void> {
     for (const id of this.market.pendingPublications(Date.now())) await this.publishMod(id);
-    await this.publishMarketplaceSnapshots("refresh");
+    await this.marketSnapshots.publish("refresh");
   }
 
   /** Reads paid ownership from the durable database, including after hibernation. */
@@ -979,7 +985,7 @@ export class Hub extends DurableObject<Env> {
   async profile(call: ProfileCall): Promise<MarketResult> {
     this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS);
     const { publishAttribution, ...result } = this.ctx.storage.transactionSync(() => handleProfile(this.profiles, call, Date.now()));
-    if (publishAttribution) return this.publishMarketplaceResult(result, "edit");
+    if (publishAttribution) return this.publishMarketplaceResult(result, "edit", publishAttribution);
     return result;
   }
 

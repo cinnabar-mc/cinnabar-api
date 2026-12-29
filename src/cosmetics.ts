@@ -82,6 +82,12 @@ export const revalidateCatalog: MiddlewareHandler = async (c, next) => {
   if (matches) c.res = new Response(null, { status: 304, headers: c.res.headers });
 };
 
+/** Allows cross-origin rendering of successful digest responses, including hits cached without CORS. */
+export const cosmeticAssetCors: MiddlewareHandler = async (c, next) => {
+  await next();
+  if (c.res.status === 200) c.res.headers.set("Access-Control-Allow-Origin", "*");
+};
+
 /** Serves only reviewed, catalog-addressed R2 objects; clients verify the declared digest and size. */
 export async function assetResponse(hash: string, bucket: R2Bucket): Promise<Response> {
   if (!/^[a-f0-9]{64}$/.test(hash)) return new Response(null, { status: 404 });
@@ -94,6 +100,6 @@ export async function assetResponse(hash: string, bucket: R2Bucket): Promise<Res
   return new Response(object.body, { headers: {
     "Content-Type": entry.kind === "texture" ? "image/png" : "application/json",
     ETag: `"${hash}"`,
-    "X-Content-Type-Options": "nosniff", Link: `<${entry.license}>; rel="license"`, "Access-Control-Allow-Origin": "*",
+    "X-Content-Type-Options": "nosniff", Link: `<${entry.license}>; rel="license"`,
   } });
 }

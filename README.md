@@ -368,9 +368,9 @@ keep its matching credential in a release environment restricted to release refs
   CSRF token and creation time. Google tokens are never stored or logged. A pending sign-in's random state, PKCE verifier and return address
   are kept only in the browser's encrypted cookie, for at most ten minutes.
 - A saved profile stores its bio, banner, colour, showcased items, visible sections and, while the character section
-  is on, the last outfit worn with presence visible. Nothing is public until the player publishes. Unpublishing hides it
-  on the next read; deleting erases it and the reports quoting it. A staff block and its reason outlive the profile.
-  Reports keep the reporter's account ID, their text, and the handle and bio at the time.
+  is on, the last outfit worn on the linked Xbox account with presence visible. Unpublishing hides the page on the next
+  read. Deleting erases the saved profile and resolved reports and keeps the page private. Staff blocks and open reports
+  survive deletion. Staff-only reports keep the reporter's account ID, their text, and the handle and bio at the time.
   A changed username stays held for its old account for 30 days.
   Public profiles never contain an XUID, gamertag, email, server or online status.
 - The marketplace also keeps:

@@ -1,4 +1,4 @@
-import { catalogResponse, assetResponse, revalidateCatalog } from "./cosmetics";
+import { catalogResponse, assetResponse, cosmeticAssetCors, revalidateCatalog } from "./cosmetics";
 import { authorizePublisher, entitlementCommand, loginRewardCommand } from "./cosmetics-admin";
 import { Hono } from "hono";
 import { bearerMatches } from "./bearer";
@@ -75,7 +75,7 @@ app.get("/v1/presence/history", publicCache("public, max-age=60", { range: DEFAU
     return c.json({ error: "history unavailable" }, 503, { "Retry-After": "60" });
   }
 });
-app.get("/v1/cosmetics/assets/:hash",
+app.get("/v1/cosmetics/assets/:hash", cosmeticAssetCors,
   publicCache("public, max-age=31536000, immutable"),
   (c) => assetResponse(c.req.param("hash"), c.env.COSMETIC_ASSETS));
 

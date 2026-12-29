@@ -7,7 +7,7 @@ outfits, badges, account dates or links from in-game player lists. Staff hides a
 
 Enable the default only after the signed-in Privacy Settings control is live and verified. Turning the default
 off hides implicit pages and respects all saved choices. Deleting a profile erases its content and keeps it hidden
-until the player publishes again.
+until the player publishes again. Deleting removes resolved reports. Open reports and their evidence stay in the staff queue.
 
 ## Identity
 
@@ -44,8 +44,8 @@ minutes. `schema/v1.json` defines `PublicProfile`, `ProfileEdit` and every choic
   characters and stacked marks are refused. Clients must render it as text, never as markup.
 - Banner and colour are fixed choices. The showcase holds up to six cosmetics the player may wear. Items they stop
   owning disappear from the public view.
-- `character` is the outfit last worn in game while presence was visible. It is stored only for players who saved a
-  profile with that section on.
+- `character` is the outfit last worn in game on the linked Xbox account while presence was visible. It is stored only
+  for players who saved a profile with that section on. Unlinking Xbox clears the stored outfit.
 - A hidden section is left out of the public body.
 
 ## Badges

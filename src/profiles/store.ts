@@ -27,7 +27,7 @@ const fail = (status: number, error: string): MarketResult => ({ status, body: {
 /** One answer for every handle without a public page, so nobody can tell a private or hidden profile from an unused name. */
 const NO_PROFILE = fail(404, "No public profile with that name.");
 const SUSPENDED = fail(403, "Your account is suspended.");
-type ProfileResult = MarketResult & { publishAttribution?: boolean };
+type ProfileResult = MarketResult & { publishAttribution?: string };
 
 /**
  * Public profiles of eligible Cinnabar accounts, identified by account ID and reached by username.
@@ -40,7 +40,6 @@ export class ProfileStore {
       `CREATE TABLE IF NOT EXISTS profiles (account_id TEXT PRIMARY KEY, published INTEGER NOT NULL, bio TEXT NOT NULL,
         banner TEXT NOT NULL, color TEXT NOT NULL, showcase TEXT NOT NULL, visible TEXT NOT NULL, outfit TEXT NOT NULL DEFAULT '{}')`,
       `CREATE TABLE IF NOT EXISTS profile_deletions (account_id TEXT PRIMARY KEY)`,
-      `CREATE TABLE IF NOT EXISTS profile_attribution_pending (account_id TEXT PRIMARY KEY)`,
       // Outlives the profile, so deleting and starting again can't undo a staff decision.
       `CREATE TABLE IF NOT EXISTS profile_blocks (account_id TEXT PRIMARY KEY, reason TEXT NOT NULL, at INTEGER NOT NULL)`,
       `CREATE TABLE IF NOT EXISTS profile_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, reporter TEXT NOT NULL,
@@ -116,19 +115,24 @@ export class ProfileStore {
       id, handle, bio: profile.bio, banner: profile.banner, color: profile.color,
       ...(shown.has("member_since") ? { member_since: new Date(this.createdAt(id)).toISOString().slice(0, 10) } : {}),
       ...(shown.has("badges") ? { badges: this.badges(id) } : {}),
-      ...(shown.has("character") ? { character: this.wardrobe.admit(xuid, JSON.parse(profile.outfit) as Slots) } : {}),
+      ...(shown.has("character") ? { character: xuid ? this.wardrobe.admit(xuid, JSON.parse(profile.outfit) as Slots) : {} } : {}),
       ...(wearable ? { showcase: (JSON.parse(profile.showcase) as string[]).filter(item => wearable.has(item)) } : {}),
     };
   }
 
-  /** Remembers what a player with a profile wears while visible; nobody else's outfit is stored. */
-  recordOutfit(xuid: string): void {
+  /** Remembers a visible outfit for an opted-in character section. A fresh Xbox link replaces any previous outfit. */
+  recordOutfit(xuid: string, freshLink = false): void {
     const id = this.market.accountForXbox(xuid);
     const profile = id && this.row(id);
     const outfit = profile && sections(profile).has("character") ? this.wardrobe.wearing(xuid) : null;
-    if (!profile || !outfit) return;
-    const encoded = JSON.stringify(outfit);
+    if (!profile || (!outfit && !freshLink)) return;
+    const encoded = JSON.stringify(outfit ?? {});
     if (encoded !== profile.outfit) this.sql.exec("UPDATE profiles SET outfit = ? WHERE account_id = ?", encoded, id);
+  }
+
+  /** Erases the character snapshot when the Xbox account that supplied it is unlinked. */
+  clearOutfit(accountId: string): void {
+    this.sql.exec("UPDATE profiles SET outfit = '{}' WHERE account_id = ? AND outfit != '{}'", accountId);
   }
 
   /** The public page of a handle. */
@@ -194,23 +198,16 @@ export class ProfileStore {
     const refused = this.market.changeUsername(session.account, input, now);
     if (refused) return refused;
     const { id, username } = session.account;
-    if (fieldsOf(input).username !== username && this.market.hasPublicAttribution(id)) {
-      this.sql.exec("INSERT OR IGNORE INTO profile_attribution_pending (account_id) VALUES (?)", id);
-    }
-    const publishAttribution = this.sql.exec("SELECT 1 FROM profile_attribution_pending WHERE account_id = ?", id).toArray().length > 0;
-    return { ...this.mine(caller, now), publishAttribution };
+    if (fieldsOf(input).username !== username) this.market.queueAttribution(id);
+    return { ...this.mine(caller, now), publishAttribution: this.market.hasPendingAttribution(id) ? id : undefined };
   }
 
-  /** Retires rename retries after the snapshot queue drains, including updates queued during publication. */
-  clearPublishedAttribution(): void {
-    this.sql.exec("DELETE FROM profile_attribution_pending WHERE NOT EXISTS (SELECT 1 FROM mod_snapshots WHERE generation > 0)");
-  }
-
-  /** Erases the profile and its reports, leaving a private choice and any staff block in force. */
+  /** Erases the profile and resolved reports, preserving a private choice, staff blocks and open reports. */
   remove(caller: Caller, now: number): MarketResult {
     const session = this.market.writer(caller, now);
     if ("status" in session) return session;
-    for (const table of ["profiles", "profile_reports"]) this.sql.exec(`DELETE FROM ${table} WHERE account_id = ?`, session.account.id);
+    this.sql.exec("DELETE FROM profiles WHERE account_id = ?", session.account.id);
+    this.sql.exec("DELETE FROM profile_reports WHERE account_id = ? AND status = 'resolved'", session.account.id);
     this.sql.exec("INSERT OR IGNORE INTO profile_deletions (account_id) VALUES (?)", session.account.id);
     return this.mine(caller, now);
   }

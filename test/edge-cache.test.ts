@@ -90,6 +90,21 @@ it("streams assets from R2 again after edge eviction", async () => {
   expect(r2.mock.calls.filter(([key]) => key === asset.sha256)).toHaveLength(2);
 });
 
+it("adds CORS to immutable cosmetic assets cached before cross-origin access was enabled", async () => {
+  const stored = new Uint8Array(asset.bytes).fill(42);
+  await edge.put(`${origin}${asset.url}`, new Response(stored, { headers: {
+    "Cache-Control": "public, max-age=31536000, immutable", ETag: `"${asset.sha256}"`, Link: "<https://example.test/license>; rel=license",
+  } }));
+  const r2 = vi.spyOn(env.COSMETIC_ASSETS, "get");
+  const response = await request(asset.url, { headers: { Origin: "https://site.test" } });
+  expect(response.status).toBe(200);
+  expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
+  expect(response.headers.get("Link")).toBe("<https://example.test/license>; rel=license");
+  expect(response.headers.get("ETag")).toBe(`"${asset.sha256}"`);
+  expect(await response.arrayBuffer()).toEqual(stored.buffer);
+  expect(r2).not.toHaveBeenCalled();
+});
+
 it("keeps history ranges in distinct cache entries", async () => {
   const r2 = vi.spyOn(env.API_CACHE, "get");
   for (let repeat = 0; repeat < 2; repeat++) {
