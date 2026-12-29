@@ -140,7 +140,7 @@
         },
         "mod_api_revisions": {
           "type": "array",
-          "maxItems": 32,
+          "maxItems": 256,
           "items": {
             "$ref": "#/$defs/GitRevision"
           }
@@ -1424,13 +1424,13 @@
         },
         "api_revisions": {
           "type": "string",
-          "maxLength": 1311,
+          "maxLength": 10495,
           "pattern": "^[0-9a-f]{40}(,[0-9a-f]{40})*$"
         }
       }
     },
     "MarketplaceUpdateQuery": {
-      "description": "GET /v1/mods/{slug}/update: full host identity, up to 32 supported stable API revisions, installed stable version and component digest. No compatibility fallback.",
+      "description": "GET /v1/mods/{slug}/update: full host identity, up to 256 supported stable API revisions, installed stable version and component digest. No compatibility fallback.",
       "type": "object",
       "required": [
         "host_revision",

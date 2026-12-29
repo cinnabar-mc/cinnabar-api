@@ -114,16 +114,17 @@ export class ModReleases {
   /** Selects the highest compatible newer version from the legacy catalogue or an explicitly authorized union. */
   update(query: ModUpdateQuery & { package: string; host_repository: string }, candidates?: ModRelease[]): ModRelease | null {
     const revisions = query.api_revisions.split(",");
-    const placeholders = revisions.map(() => "?").join(",");
+    // Bind one JSON array so a full host list stays within SQLite's parameter limit.
+    const supported = new Set(revisions);
     candidates ??= this.sql.exec<{ release: string }>(`SELECT r.release FROM mod_releases r
       JOIN mod_release_apis h ON h.package = r.package AND h.version = r.version
-      WHERE h.package = ? AND h.repository = ? AND h.revision IN (${placeholders})`,
-    query.package, query.host_repository, ...revisions).toArray().map(row => JSON.parse(row.release) as ModRelease);
+      WHERE h.package = ? AND h.repository = ? AND h.revision IN (SELECT value FROM json_each(?))`,
+    query.package, query.host_repository, JSON.stringify(revisions)).toArray().map(row => JSON.parse(row.release) as ModRelease);
     let best: ModRelease | null = null;
     for (const candidate of candidates) {
       const m = candidate.manifest;
       if (m.package !== query.package || m.host.repository !== query.host_repository
-        || !revisions.includes(m.host.api_revision)) continue;
+        || !supported.has(m.host.api_revision)) continue;
       if (m.revision === query.current_revision || compareVersions(m.version, query.current_version) <= 0) continue;
       if (!best || compareVersions(m.version, best.manifest.version) > 0) best = candidate;
     }
@@ -134,9 +135,8 @@ export class ModReleases {
   setReleasedApis(channel: string, revisions: readonly string[]): void {
     this.sql.exec("INSERT OR IGNORE INTO released_mod_api_channels (channel) VALUES (?)", channel);
     this.sql.exec("DELETE FROM released_mod_apis WHERE channel = ?", channel);
-    for (const revision of new Set(revisions)) {
-      this.sql.exec("INSERT INTO released_mod_apis (channel, revision) VALUES (?, ?)", channel, revision);
-    }
+    this.sql.exec("INSERT INTO released_mod_apis (channel, revision) SELECT DISTINCT ?, value FROM json_each(?)",
+      channel, JSON.stringify(revisions));
   }
 
   /**

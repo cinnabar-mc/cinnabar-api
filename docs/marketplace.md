@@ -272,7 +272,7 @@ The catalogue shows the highest published version by SemVer precedence, whatever
 Public listing, download and send-to-game paths all require an actual signature.
 
 `GET /v1/mods/<slug>/update` is an anonymous compatibility check. Supply
-`api_revisions` (1–32 comma-separated full lowercase 40-hex supported stable API
+`api_revisions` (1–256 comma-separated full lowercase 40-hex supported stable API
 revisions), `host_revision` (full lowercase 40-hex), `current_version` (stable
 `major.minor.patch`) and `current_sha256` (full lowercase 64-hex). It returns
 `{release: {statement, signature}}` for the numerically highest newer published
