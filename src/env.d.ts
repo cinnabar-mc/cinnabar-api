@@ -1,6 +1,7 @@
 // Secrets aren't in wrangler.jsonc, so `wrangler types` can't see them.
 declare namespace Cloudflare {
   interface Env {
+    BENCHMARK_UPLOAD_TOKEN?: string;
     MOD_RELEASE_HOOK_SECRET?: string;
     MOD_RELEASE_REPOSITORY?: string;
     MOD_RELEASE_PACKAGE?: string;
@@ -16,6 +17,7 @@ declare namespace Cloudflare {
   }
 }
 interface Env {
+  BENCHMARK_UPLOAD_TOKEN?: string;
   MOD_RELEASE_HOOK_SECRET?: string;
   MOD_RELEASE_REPOSITORY?: string;
   MOD_RELEASE_PACKAGE?: string;

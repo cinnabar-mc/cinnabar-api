@@ -2,8 +2,8 @@
 
 The [Cinnabar](https://github.com/cinnabar-mc/cinnabar) client's API: release notifications and player presence, as a Cloudflare Worker
 (Hono) with one Durable Object. [`schema/v1.json`](schema/v1.json) is the machine-readable
-contract (JSON Schema for every HTTP body and WebSocket message); the server validates inbound
-messages against it.
+contract for core HTTP bodies and WebSocket messages. Benchmark uploads use the separate
+[benchmark publication schema](schema/benchmark-run.json).
 
 ## Endpoints
 
@@ -17,6 +17,9 @@ messages against it.
 | `GET /v1/presence/history?range=24h` | Public anonymous player-count history. Ranges: `24h` (one minute), `7d` (ten minutes), `30d` (one hour). Allows cross-origin reads and caching for 60 seconds. |
 | `GET /v1/servers` | Reviewed destinations, up to three active placements, Popular IDs and a revision. |
 | `GET /v1/servers/assets/:sha256` | Server icon or banner by lowercase SHA-256. |
+| `GET /v1/benchmarks` | [Recent runs and verified comparisons](docs/benchmarks.md), grouped by hardware, profile, scene and clients. |
+| `GET /v1/benchmarks/runs/:runId` | Immutable benchmark publication, including the full v1 manifest and frame intervals. |
+| `POST /v1/benchmarks/runs` | Publish a benchmark with the dedicated `BENCHMARK_UPLOAD_TOKEN` bearer credential. Up to 2 MiB of JSON. |
 | `GET /v1/news` | Launcher news as `{items}`, newest first, at most 20 stories. |
 | `POST /v1/releases` | Release hook. `Authorization: Bearer <RELEASE_HOOK_SECRET>`, body `{"channel","version","build"}`; records and broadcasts only a newer (version, build) pair. Repeats and older records are no-ops. Omitted v1 builds mean zero. |
 | `POST /v1/mod/host-revisions` | Requires `RELEASE_HOOK_SECRET`. Body `{"channel","mod_api_revisions"}`, sent after each published host build, replaces that channel's supported mod API revisions, even for a re-run of an older build. |
@@ -31,6 +34,8 @@ Public GET responses use the Cloudflare Cache API with lifetimes declared beside
 
 | Route | Cache lifetime |
 | --- | --- |
+| `/v1/benchmarks` | 30 seconds per R2 snapshot version with ETag revalidation |
+| `/v1/benchmarks/runs/:runId` | One year, immutable, with ETag revalidation |
 | `/v1/servers`, `/v1/news` | 60 seconds with ETag revalidation |
 | `/v1/servers/assets/:sha256` | One year, immutable |
 | `/v1/health` | 60 seconds |
