@@ -1,3 +1,4 @@
+import schema from "../../schema/v1.json";
 import { encodeBase64Url } from "../identity";
 
 /** Random base64url text of `bytes` random bytes. */
@@ -36,6 +37,8 @@ export function equalHash(a: string, b: string): boolean {
   return crypto.subtle.timingSafeEqual(new TextEncoder().encode(a), new TextEncoder().encode(b));
 }
 
+/** The shape of every handle; reserved names pass it, so it only rules out paths that can't name anyone. */
+export const HANDLE = new RegExp(schema.$defs.ProfileHandle.pattern);
 export const USERNAME_RULES = "Use 3–16 ASCII letters, digits or underscores. Staff and project names are reserved.";
 /** Staff titles, other brands, and names the website uses or may use as routes. The project's own name is refused anywhere in a handle. */
 const RESERVED_USERNAMES = new Set(["admin", "administrator", "moderator", "mod", "staff", "official", "support", "system", "root", "owner",
@@ -47,13 +50,13 @@ const RESERVED_USERNAMES = new Set(["admin", "administrator", "moderator", "mod"
 
 /** Folds the spellings that read alike in a handle: case, underscores and digits standing in for letters. */
 function skeleton(name: string): string {
-  const lookalikes: Record<string, string> = { "0": "o", "1": "i", l: "i", "3": "e", "4": "a", "5": "s", "7": "t" };
-  return name.toLowerCase().replaceAll("_", "").replace(/[01l3457]/g, character => lookalikes[character]!);
+  const lookalikes: Record<string, string> = { "0": "o", "1": "i", l: "i", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b" };
+  return name.toLowerCase().replaceAll("_", "").replace(/[01l34578]/g, character => lookalikes[character]!);
 }
 
 /** Validates a case-preserving ASCII handle, rejecting reserved names and spellings that read like them. */
 export function validUsername(value: unknown): value is string {
-  if (typeof value !== "string" || !/^[A-Za-z0-9_]{3,16}$/.test(value)) return false;
+  if (typeof value !== "string" || !HANDLE.test(value)) return false;
   const read = skeleton(value);
   return !RESERVED_USERNAMES.has(read) && !read.includes(skeleton("cinnabar"));
 }

@@ -16,7 +16,7 @@ import { DAY_MS } from "./history-snapshot";
 import type { Dwell } from "./servers/popular";
 import { PresenceHistory } from "./presence-history";
 import { LoginRewards, type LoginReward } from "./login-rewards";
-import { ProfileStore, handleProfile, type ProfileCall } from "./profiles/store";
+import { ProfileStore, handleProfile, type ProfileCall, type ProfileResult } from "./profiles/store";
 import { count } from "./metrics";
 import { IssuerUnavailable, encodeBase64Url, identityUuid, issuerKeys, verifyProof } from "./identity";
 import {
@@ -131,16 +131,16 @@ export class Hub extends DurableObject<Env> {
     this.history = new PresenceHistory(ctx.storage.sql, env.API_CACHE, env.METRICS);
     this.market = ctx.storage.transactionSync(() => new MarketplaceStore(ctx.storage.sql,
       new Set((env.OWNER_EMAILS ?? "").split(",").map(email => email.trim().toLowerCase()).filter(Boolean))));
+    // Only a real boolean opts everyone in; the string "false" is truthy.
+    const publicByDefault = env.PUBLIC_PROFILES_BY_DEFAULT === true;
     this.profiles = new ProfileStore(ctx.storage.sql, this.market, {
+      owned: xuid => xuid ? this.ownedCosmeticIds(xuid) : new Set(),
       // Slot by slot, so losing one item doesn't undress the rest.
-      admit: (xuid, slots) => Object.assign({}, ...Object.entries(slots).map(([slot, item]) =>
-        admitLoadout({ [slot]: item }, id => !!xuid && this.ownedCosmeticIds(xuid).has(id), this.cosmeticCatalog.items))) as typeof slots,
-      wearable: xuid => {
-        const owned = xuid ? this.ownedCosmeticIds(xuid) : new Set<string>();
-        return this.cosmeticCatalog.items.filter(item => item.free || owned.has(item.id)).map(item => item.id);
-      },
+      admit: (owned, slots) => Object.assign({}, ...Object.entries(slots).map(([slot, item]) =>
+        admitLoadout({ [slot]: item }, id => owned.has(id), this.cosmeticCatalog.items))) as typeof slots,
+      wearable: owned => this.cosmeticCatalog.items.filter(item => item.free || owned.has(item.id)).map(item => item.id),
       wearing: xuid => this.visibleOutfit(xuid),
-    }, env.PUBLIC_PROFILES_BY_DEFAULT);
+    }, publicByDefault);
     this.marketSnapshots = new MarketplaceSnapshots(this.market, ctx.storage.sql, env.API_CACHE, env.MARKETPLACE_SIGNING_KEY);
     this.editorial = new Editorial(ctx.storage, env.API_CACHE, this.market, revision => {
       for (const sockets of this.byXuid.values()) {
@@ -756,15 +756,9 @@ export class Hub extends DurableObject<Env> {
     }
     if (result.status === 200 && ["submit", "decide", "pull", "hide", "suspend", "username"].includes(call.op)) {
       const reason = call.op === "pull" ? "pull" : result.approved !== undefined ? "refresh" : "edit";
-      return this.publishMarketplaceResult(result, reason);
+      try { await this.marketSnapshots.publish(reason); }
+      catch { return { status: 503, body: { error: "Saved. Publication is pending and will retry automatically." } }; }
     }
-    return { status: result.status, body: result.body };
-  }
-
-  /** Completes a saved write's public projection before acknowledging it, or reports durable publication pending. */
-  private async publishMarketplaceResult(result: MarketResult, reason: "edit" | "refresh" | "pull", attributionAccount?: string): Promise<MarketResult> {
-    try { await this.marketSnapshots.publish(reason, attributionAccount); }
-    catch { return { status: 503, body: { error: "Saved. Publication is pending and will retry automatically." } }; }
     return { status: result.status, body: result.body };
   }
 
@@ -982,10 +976,12 @@ export class Hub extends DurableObject<Env> {
   }
 
   /** Answers one profile request against the current catalog. */
-  async profile(call: ProfileCall): Promise<MarketResult> {
+  async profile(call: ProfileCall): Promise<ProfileResult> {
     this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS);
-    const { publishAttribution, ...result } = this.ctx.storage.transactionSync(() => handleProfile(this.profiles, call, Date.now()));
-    if (publishAttribution) return this.publishMarketplaceResult(result, "edit", publishAttribution);
+    const answer = () => handleProfile(this.profiles, call, Date.now());
+    const { renamed, ...result } = call.op === "read" ? answer() : this.ctx.storage.transactionSync(answer);
+    // The new name is saved and its snapshots are queued, so a failed publication waits for cron instead of failing the rename.
+    if (renamed) await this.marketSnapshots.publish("edit").catch(() => {});
     return result;
   }
 

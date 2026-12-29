@@ -1,22 +1,18 @@
 import { Hono } from "hono";
-import { caller, cors, readJson, reply, type Ctx } from "../marketplace/routes";
+import { HANDLE } from "../marketplace/auth";
+import { cors, reply, signedIn, signedInJson, type Ctx } from "../marketplace/routes";
 import { hubFor } from "../routing";
-import type { ProfileCall } from "./store";
+import { NO_PROFILE, type ProfileCall, type ProfileResult } from "./store";
 
-const HANDLE = /^[A-Za-z0-9_]{3,16}$/;
+/** The Hub's answer; naming its type here restores what the RPC types drop. */
+const ask = (c: Ctx, call: ProfileCall): Promise<ProfileResult> => hubFor(c.env).profile(call);
 
-/** Sends a signed-in request to the Hub after the shared browser Origin check. */
-async function forward(c: Ctx, call: ProfileCall): Promise<Response> {
-  const who = await caller(c);
-  if (!who.session) return c.json({ error: "Sign in to Cinnabar first." }, 401, { "Cache-Control": "no-store" });
-  return reply(c, await hubFor(c.env).profile({ ...call, ...who }));
-}
+/** Sends a signed-in request to the Hub. */
+const forward = (c: Ctx, call: ProfileCall) => signedIn(c, who => ask(c, { ...call, ...who }));
 
 /** Like `forward`, with the bounded JSON body. */
-async function forwardJson(c: Ctx, call: (body: unknown) => ProfileCall): Promise<Response> {
-  const body = await readJson(c);
-  return body === null ? c.json({ error: "Send the request as JSON." }, 400) : forward(c, call(body));
-}
+const forwardJson = (c: Ctx, call: (body: unknown) => ProfileCall) =>
+  signedInJson(c, "Send the request as JSON.", (who, body) => ask(c, { ...call(body), ...who }));
 
 /** Public profiles, their owners' editor and staff moderation, mounted under `/v1`. */
 export const profileRoutes = new Hono<{ Bindings: Env }>();
@@ -25,17 +21,23 @@ for (const path of ["/profiles/*", "/me/profile/*", "/staff/profiles/*"]) profil
 // Never cached: unpublishing, hiding and suspending must apply to the very next read.
 profileRoutes.get("/profiles/:handle", async c => {
   const handle = c.req.param("handle");
-  return reply(c, HANDLE.test(handle) ? await hubFor(c.env).profile({ op: "read", handle })
-    : { status: 404, body: { error: "No public profile with that name." } });
+  return reply(c, HANDLE.test(handle) ? await ask(c, { op: "read", handle }) : NO_PROFILE);
 });
-profileRoutes.post("/profiles/:handle/reports", c => forwardJson(c, body => ({ op: "report", handle: c.req.param("handle"), body })));
+profileRoutes.post("/profiles/:handle/reports", c => {
+  const handle = c.req.param("handle");
+  return HANDLE.test(handle) ? forwardJson(c, body => ({ op: "report", handle, body })) : reply(c, NO_PROFILE);
+});
 
 profileRoutes.get("/me/profile", c => forward(c, { op: "mine" }));
 profileRoutes.post("/me/profile", c => forwardJson(c, body => ({ op: "save", body })));
 profileRoutes.post("/me/profile/username", c => forwardJson(c, body => ({ op: "rename", body })));
 profileRoutes.post("/me/profile/delete", c => forward(c, { op: "remove" }));
 
-profileRoutes.get("/staff/profiles/reports", c => forward(c, { op: "reports" }));
+profileRoutes.get("/staff/profiles/reports", c => signedIn(c, async who => {
+  const result = await ask(c, { op: "reports", after: c.req.query("after"), ...who });
+  if (result.next) c.header("Link", `</v1/staff/profiles/reports?after=${result.next}>; rel="next"`);
+  return result;
+}));
 profileRoutes.post("/staff/profiles/reports/:id/resolve", c => {
   const id = c.req.param("id");
   return /^[0-9]{1,12}$/.test(id) ? forwardJson(c, body => ({ op: "resolve", id: Number(id), body })) : c.json({ error: "No such report." }, 404);
