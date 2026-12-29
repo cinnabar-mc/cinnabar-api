@@ -441,7 +441,7 @@
       }
     },
     "LookupResult": {
-      "description": "Each array contains only matches from the corresponding request array. cinnabar_uuids may be omitted when no UUID array was requested. contributors repeats the matches that belong to contributors and is omitted when there are none.",
+      "description": "Each array contains only matches from the corresponding request array. cinnabar_uuids may be omitted when no UUID array was requested. contributors repeats the matches that belong to contributors. profiles names the matches whose public profiles can be opened from the player list. Each optional array can be omitted when empty.",
       "type": "object",
       "required": [
         "type",
@@ -481,6 +481,34 @@
                 "$ref": "#/$defs/Uuid"
               }
             ]
+          }
+        },
+        "profiles": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "handle"
+            ],
+            "properties": {
+              "id": {
+                "description": "The matching XUID or UUID, as requested.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Xuid"
+                  },
+                  {
+                    "$ref": "#/$defs/Uuid"
+                  }
+                ]
+              },
+              "handle": {
+                "$ref": "#/$defs/ProfileHandle"
+              }
+            }
           }
         }
       }
@@ -2026,6 +2054,146 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991
+        }
+      }
+    },
+    "ProfileHandle": {
+      "description": "A Cinnabar username, unique without regard to case. The public page is /@handle on the website.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_]{3,16}$"
+    },
+    "ProfileBanner": {
+      "enum": [
+        "ridge",
+        "crystals",
+        "stars",
+        "waves"
+      ]
+    },
+    "ProfileColor": {
+      "enum": [
+        "cinnabar",
+        "amber",
+        "moss",
+        "tide",
+        "dusk",
+        "slate"
+      ]
+    },
+    "ProfileBadge": {
+      "description": "Derived by the server from roles and records, never from anything a player sends.",
+      "enum": [
+        "developer",
+        "contributor",
+        "verified_creator",
+        "early_adopter"
+      ]
+    },
+    "ProfileSection": {
+      "description": "A part of a published profile its owner can hide. players_list links the profile from the in-game player list while the player is visible.",
+      "enum": [
+        "character",
+        "showcase",
+        "badges",
+        "member_since",
+        "players_list"
+      ]
+    },
+    "ProfileBio": {
+      "description": "One line of plain text, at most 160 code points.",
+      "type": "string",
+      "maxLength": 160
+    },
+    "ProfileShowcase": {
+      "type": "array",
+      "maxItems": 6,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/CosmeticItemId"
+      }
+    },
+    "PublicProfile": {
+      "description": "A published profile. Hidden sections are omitted. id is the owner's Cinnabar account ID, which never changes; the handle can.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "handle",
+        "bio",
+        "banner",
+        "color"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "handle": {
+          "$ref": "#/$defs/ProfileHandle"
+        },
+        "bio": {
+          "$ref": "#/$defs/ProfileBio"
+        },
+        "banner": {
+          "$ref": "#/$defs/ProfileBanner"
+        },
+        "color": {
+          "$ref": "#/$defs/ProfileColor"
+        },
+        "member_since": {
+          "description": "UTC date the Cinnabar account was created.",
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "badges": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/ProfileBadge"
+          }
+        },
+        "character": {
+          "description": "The last outfit worn while visible, limited to cosmetics the player may still wear.",
+          "$ref": "#/$defs/CosmeticSlots"
+        },
+        "showcase": {
+          "$ref": "#/$defs/ProfileShowcase"
+        }
+      }
+    },
+    "ProfileEdit": {
+      "description": "The whole editable profile; every field replaces the stored one.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "published",
+        "bio",
+        "banner",
+        "color",
+        "showcase",
+        "visible"
+      ],
+      "properties": {
+        "published": {
+          "type": "boolean"
+        },
+        "bio": {
+          "$ref": "#/$defs/ProfileBio"
+        },
+        "banner": {
+          "$ref": "#/$defs/ProfileBanner"
+        },
+        "color": {
+          "$ref": "#/$defs/ProfileColor"
+        },
+        "showcase": {
+          "$ref": "#/$defs/ProfileShowcase"
+        },
+        "visible": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/ProfileSection"
+          }
         }
       }
     }

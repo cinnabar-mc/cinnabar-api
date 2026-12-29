@@ -80,7 +80,7 @@ describe("static cosmetic assets", () => {
     const capped = staticRules([...others, ...common.slice(0, 10)]);
     expect(capped.headers.trim().split(/\n(?=\/)/)).toHaveLength(100);
     expect(capped.files).toHaveLength(10 + 49);
-    expect(staticRules([])).toEqual({ files: [], headers: `/${STATIC_ASSET_PREFIX}*\n  Cache-Control: public, max-age=31536000, immutable\n  X-Content-Type-Options: nosniff\n`, redirects: "" });
+    expect(staticRules([])).toEqual({ files: [], headers: `/${STATIC_ASSET_PREFIX}*\n  Cache-Control: public, max-age=31536000, immutable\n  X-Content-Type-Options: nosniff\n  Access-Control-Allow-Origin: *\n`, redirects: "" });
   });
 
   it("verifies both size and digest", async () => {

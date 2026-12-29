@@ -36,10 +36,10 @@ export class MarketplaceSnapshots {
   constructor(private readonly market: MarketplaceStore, private readonly sql: SqlStorage,
     private readonly bucket: R2Bucket, private readonly signingKey: string | undefined) {}
 
-  /** Cron refreshes the signature even if no listing changed. Pull failures must retire stale evidence. */
-  publish(reason: "edit" | "refresh" | "pull"): Promise<void> {
+  /** Cron renews revocations. A profile rename publishes its own attribution and honors pending withdrawals. */
+  publish(reason: "edit" | "refresh" | "pull", attributionAccount?: string): Promise<void> {
     const work = this.writing.then(() => settle([
-      this.listings(),
+      this.listings(attributionAccount),
       ...(reason === "edit" ? [] : [this.revocations(reason === "pull")]),
     ]));
     this.writing = work.catch(() => {});
@@ -64,18 +64,26 @@ export class MarketplaceSnapshots {
     }
   }
 
-  /** Drain withdrawals before ordinary edits, with the empty catalogue slug last in each group. */
-  private async listings(): Promise<void> {
-    for (;;) {
+  /** Drain withdrawals first, then listing detail and finally the catalogue, until the requested work is done. */
+  private async listings(attributionAccount?: string): Promise<void> {
+    while (!attributionAccount || this.market.hasPendingAttribution(attributionAccount)) {
       const rows = this.sql.exec<{ slug: string; generation: number; withdrawal: number }>(
         `SELECT slug, generation, withdrawal FROM mod_snapshots WHERE generation > 0
-          ORDER BY withdrawal DESC, slug DESC LIMIT ?`, BATCH_SIZE).toArray();
+          AND (? IS NULL OR withdrawal > 0 OR slug = '' OR slug IN (
+            SELECT slug FROM mod_attribution_pending WHERE account_id = ? AND catalogue_pending = 0))
+          ORDER BY withdrawal DESC, slug DESC LIMIT ?`, attributionAccount ?? null, attributionAccount ?? null, BATCH_SIZE).toArray();
       const first = rows[0];
-      if (!first) return;
+      if (!first) {
+        if (attributionAccount) throw new Error("Marketplace attribution is pending without queued snapshots.");
+        return;
+      }
       const withdrawal = !!first.withdrawal;
       try {
         if (!first.slug) {
           await writeSnapshot(withdrawal, () => this.catalogue());
+          this.sql.exec(`UPDATE mod_snapshots
+            SET catalogue_version = COALESCE(CAST(json_extract(summary, '$.version_id') AS INTEGER), 0)
+            WHERE slug != '' AND catalogue_version IS NOT COALESCE(CAST(json_extract(summary, '$.version_id') AS INTEGER), 0)`);
           this.sql.exec("UPDATE mod_snapshots SET generation = 0, withdrawal = 0 WHERE slug = ''");
           continue;
         }

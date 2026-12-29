@@ -12,8 +12,10 @@ import { revocationBody, withinRevocationBudget, type RevokedRow } from "./revoc
 import { API_REVISION, CLIENT_REVISION, REVIEW_POLICY } from "./review";
 import { parseGamertag, type XboxPlayer } from "../xbox-profiles";
 
+/** How long a changed username stays unchanged, and how long nobody can take the one it replaced. */
+export const USERNAME_CHANGE_MS = 30 * 24 * 3_600_000;
 export const SESSION_MS = 30 * 24 * 3_600_000;
-/** Role changes, approvals, pulls and suspensions need a sign-in this recent. */
+/** Role changes, approvals, pulls, suspensions and profile hiding need a sign-in this recent. */
 const SENSITIVE_SIGN_IN_MS = 10 * 60_000;
 /** A failed publication waits as long again as it has already been pending, up to this long. */
 const PUBLISH_RETRY_MAX_MS = 15 * 60_000;
@@ -107,7 +109,7 @@ type PipelineRow = {
 };
 
 /** Refuses a sensitive staff action from an old sign-in, so a borrowed thirty-day session can't perform it. */
-const staleSignIn = (session: { created_at: number }, action: string, now: number): MarketResult | null =>
+export const staleSignIn = (session: { created_at: number }, action: string, now: number): MarketResult | null =>
   session.created_at + SENSITIVE_SIGN_IN_MS <= now ? fail(401, `For safety, sign out and sign in again before ${action}.`) : null;
 
 const ok = (body: unknown, extra: Partial<MarketResult> = {}): MarketResult => ({ status: 200, body, ...extra });
@@ -170,6 +172,9 @@ export class MarketplaceStore {
       // Public file checks look a digest up directly instead of scanning every release.
       `CREATE INDEX IF NOT EXISTS mod_versions_sha256 ON mod_versions (sha256)`,
       `CREATE TABLE IF NOT EXISTS mod_media (sha256 TEXT NOT NULL, version_id INTEGER NOT NULL, PRIMARY KEY (sha256, version_id))`,
+      `CREATE TABLE IF NOT EXISTS username_changes (account_id TEXT PRIMARY KEY, at INTEGER NOT NULL)`,
+      // Names given up recently. The previous owner is deliberately not recorded.
+      `CREATE TABLE IF NOT EXISTS username_holds (username TEXT PRIMARY KEY COLLATE NOCASE, until INTEGER NOT NULL)`,
     ]) sql.exec(statement);
     /** Runs `statements` once, recording `version` in market_schema. */
     const migrate = (version: number, ...statements: string[]) => {
@@ -322,6 +327,26 @@ export class MarketplaceStore {
         WHERE a.account_id = NEW.id ${dirty} END`,
       `CREATE TRIGGER IF NOT EXISTS mod_snapshot_summary AFTER UPDATE OF summary ON mod_snapshots WHEN OLD.summary IS NOT NEW.summary BEGIN
         UPDATE mod_snapshots SET generation = 1, withdrawal = MAX(withdrawal, OLD.withdrawal) WHERE slug = ''; END`);
+    const hasCatalogueVersion = sql.exec("SELECT 1 FROM pragma_table_info('mod_snapshots') WHERE name = 'catalogue_version'").toArray().length > 0;
+    migrate(17,
+      ...(hasCatalogueVersion ? [] : ["ALTER TABLE mod_snapshots ADD COLUMN catalogue_version INTEGER"]),
+      `UPDATE mod_snapshots SET catalogue_version = COALESCE(CAST(json_extract(summary, '$.version_id') AS INTEGER), 0)
+        WHERE slug != '' AND catalogue_version IS NULL
+          AND EXISTS (SELECT 1 FROM mod_snapshots WHERE slug = '' AND generation = 0)`,
+      `CREATE TABLE IF NOT EXISTS mod_attribution_pending (account_id TEXT NOT NULL, slug TEXT NOT NULL,
+        catalogue_credit INTEGER NOT NULL, catalogue_pending INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, slug))`,
+      "CREATE INDEX IF NOT EXISTS mod_attribution_pending_slug ON mod_attribution_pending (slug)",
+      // A committed detail satisfies the rename on that slug. A changed summary also needs the catalogue write.
+      `CREATE TRIGGER IF NOT EXISTS mod_attribution_detail AFTER UPDATE OF summary ON mod_snapshots WHEN NEW.generation = 0 BEGIN
+        UPDATE mod_attribution_pending SET catalogue_pending = 1 WHERE slug = NEW.slug AND catalogue_credit = 1
+          AND (OLD.summary IS NOT NEW.summary OR NEW.catalogue_version IS NOT COALESCE(
+            CAST(json_extract(NEW.summary, '$.version_id') AS INTEGER), 0));
+        DELETE FROM mod_attribution_pending WHERE slug = NEW.slug AND catalogue_pending = 0
+          AND (catalogue_credit = 0 OR OLD.summary IS NEW.summary);
+      END`,
+      `CREATE TRIGGER IF NOT EXISTS mod_attribution_catalogue AFTER UPDATE OF generation ON mod_snapshots WHEN NEW.slug = '' AND NEW.generation = 0 BEGIN
+        DELETE FROM mod_attribution_pending WHERE catalogue_pending = 1;
+      END`);
   }
 
   /** The version already committed from exactly this official release, or null. */
@@ -426,7 +451,7 @@ export class MarketplaceStore {
     return ok({});
   }
 
-  private account(id: string): Account | null {
+  account(id: string): Account | null {
     const row = this.sql.exec<{ id: string; username: string | null; email: string; email_verified: number; role: string; suspended: number }>(
       "SELECT id, username, email, email_verified, role, suspended FROM accounts WHERE id = ?", id).toArray()[0];
     if (!row) return null;
@@ -444,7 +469,7 @@ export class MarketplaceStore {
   }
 
   /** Resolves a live session; sessions expire thirty days after sign-in. */
-  private session(caller: Caller, now: number): (SessionRow & { account: Account }) | null {
+  session(caller: Caller, now: number): (SessionRow & { account: Account }) | null {
     if (!caller.session) return null;
     const row = this.sql.exec<SessionRow>("SELECT account_id, csrf, created_at FROM web_sessions WHERE id_hash = ?",
       caller.session).toArray()[0];
@@ -458,14 +483,14 @@ export class MarketplaceStore {
   }
 
   /** Resolves the caller for a write, checking the CSRF token bound to their session. */
-  private writer(caller: Caller, now: number): { account: Account; created_at: number } | MarketResult {
+  writer(caller: Caller, now: number): { account: Account; created_at: number } | MarketResult {
     const session = this.session(caller, now);
     if (!session) return fail(401, SIGN_IN_FIRST);
     if (!caller.csrf || caller.csrf !== session.csrf) return fail(403, "Refresh the page and try again.");
     return session;
   }
 
-  private staff(caller: Caller, now: number, write: boolean): (Account & { created_at: number }) | MarketResult {
+  staff(caller: Caller, now: number, write: boolean): (Account & { created_at: number }) | MarketResult {
     const session = write ? this.writer(caller, now) : this.session(caller, now);
     if (!session) return fail(401, SIGN_IN_FIRST);
     if ("status" in session) return session;
@@ -473,13 +498,13 @@ export class MarketplaceStore {
     return { ...session.account, created_at: session.created_at };
   }
 
-  private name(id: string): string {
+  name(id: string): string {
     return this.sql.exec<{ username: string | null }>("SELECT username FROM accounts WHERE id = ?", id)
       .toArray()[0]?.username ?? "Cinnabar player";
   }
 
   /** Appends to the staff audit log. `restricted` rows, about contributors and admins, are shown only to admins and owners. */
-  private log(actor: string, action: string, target: string, note: string, now: number, restricted = false): void {
+  log(actor: string, action: string, target: string, note: string, now: number, restricted = false): void {
     this.sql.exec("INSERT INTO staff_audit (at, actor, action, target, note, owner_only) VALUES (?, ?, ?, ?, ?, ?)",
       now, actor, action, target, clip(note, 500), Number(restricted));
   }
@@ -499,20 +524,45 @@ export class MarketplaceStore {
   setUsername(caller: Caller, input: unknown, now: number): MarketResult {
     const session = this.writer(caller, now);
     if ("status" in session) return session;
-    const account = session.account;
-    if (account.suspended) return fail(403, "Your account is suspended.");
-    if (account.username !== null) return fail(409, "Your username is already set.");
+    if (session.account.suspended) return fail(403, "Your account is suspended.");
+    if (session.account.username !== null) return fail(409, "Your username is already set.");
+    return this.claimUsername(session.account, input, now) ?? this.me(caller, now);
+  }
+
+  /** Replaces a handle at most once per `USERNAME_CHANGE_MS`, holding the old one that long; null on success. */
+  changeUsername(account: Account, input: unknown, now: number): MarketResult | null {
+    if (account.username !== null && fieldsOf(input).username === account.username) return null;
+    const changed = this.usernameChangeAt(account.id, now);
+    if (changed !== null) return fail(409, `You can change your username again on ${new Date(changed).toISOString().slice(0, 10)}.`);
+    const refused = this.claimUsername(account, input, now);
+    if (refused || account.username === null) return refused;
+    this.sql.exec("INSERT OR REPLACE INTO username_changes (account_id, at) VALUES (?, ?)", account.id, now);
+    this.sql.exec("INSERT OR REPLACE INTO username_holds (username, until) VALUES (?, ?)", account.username, now + USERNAME_CHANGE_MS);
+    return null;
+  }
+
+  /** When an account may next change its handle, or null if it may now. */
+  usernameChangeAt(accountId: string, now: number): number | null {
+    const at = this.sql.exec<{ at: number }>("SELECT at FROM username_changes WHERE account_id = ?", accountId).toArray()[0]?.at;
+    return at !== undefined && at + USERNAME_CHANGE_MS > now ? at + USERNAME_CHANGE_MS : null;
+  }
+
+  /** Spends one attempt and gives the account a free, valid handle, or returns why not. */
+  private claimUsername(account: Account, input: unknown, now: number): MarketResult | null {
     this.sql.exec("DELETE FROM username_attempts WHERE at <= ?", now - 600_000);
     const count = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM username_attempts WHERE account_id = ?", account.id).one().n;
     if (count >= 5) return fail(429, "Too many username attempts. Try again in ten minutes.");
     this.sql.exec("INSERT INTO username_attempts (account_id, at) VALUES (?, ?)", account.id, now);
     const username = fieldsOf(input).username;
     if (!validUsername(username)) return fail(400, USERNAME_RULES);
-    if (this.sql.exec("SELECT 1 FROM accounts WHERE username = ? COLLATE NOCASE", username).toArray().length) {
+    this.sql.exec("DELETE FROM username_holds WHERE until <= ?", now);
+    // Changing only the capitals of one's own name conflicts with nobody.
+    if (this.sql.exec("SELECT 1 FROM accounts WHERE username = ? COLLATE NOCASE AND id != ?", username, account.id).toArray().length
+      || this.sql.exec("SELECT 1 FROM username_holds WHERE username = ?", username).toArray().length) {
       return fail(409, "That username is taken.");
     }
-    this.sql.exec("UPDATE accounts SET username = ? WHERE id = ? AND username IS NULL", username, account.id);
-    return this.me(caller, now);
+    this.sql.exec("UPDATE accounts SET username = ? WHERE id = ?", username, account.id);
+    return null;
   }
 
   /** The current Xbox identity linked to an account, or null; libraries themselves belong to account IDs. */
@@ -758,6 +808,42 @@ export class MarketplaceStore {
     if (!Number.isSafeInteger(at)) return false;
     return this.sql.exec(`DELETE FROM mod_library WHERE account_id = ? AND slug = ? AND sent_at = ?
       AND version_id IN (SELECT id FROM mod_versions WHERE slug = ? AND sha256 = ?)`, account_id, slug, at, slug, sha256).rowsWritten > 0;
+  }
+
+  /** Whether an account has a reviewed mod of its own in the public catalogue. */
+  hasPublicMod(accountId: string): boolean {
+    return this.sql.exec<ListingRow>("SELECT * FROM mod_listings WHERE creator = ?", accountId).toArray()
+      .some(listing => !!this.publicVersion(listing));
+  }
+
+  /** Tracks a changed username on each credited listing with a live release or a public summary awaiting replacement. */
+  queueAttribution(accountId: string): void {
+    const listings = this.sql.exec<{ slug: string }>(`SELECT slug FROM mod_listings WHERE creator = ?
+      UNION SELECT v.slug
+      FROM mod_approvals a JOIN mod_versions v ON v.id = a.version_id JOIN mod_pipeline p ON p.version_id = v.id
+      WHERE a.account_id = ? AND v.status = 'approved'`, accountId, accountId).toArray();
+    const catalogueDirty = this.sql.exec("SELECT 1 FROM mod_snapshots WHERE slug = '' AND generation > 0").toArray().length > 0;
+    for (const { slug } of listings) {
+      const listing = this.listing(slug);
+      const live = this.publicVersion(listing);
+      const snapshot = this.sql.exec<{ catalogue_version: number | null; has_summary: number }>(
+        "SELECT catalogue_version, summary IS NOT NULL AS has_summary FROM mod_snapshots WHERE slug = ?", slug).toArray()[0];
+      const unknownCredit = snapshot?.catalogue_version === null && catalogueDirty && (!!live || snapshot.has_summary > 0
+        || this.sql.exec(`SELECT 1 FROM mod_versions v JOIN mod_pipeline p ON p.version_id = v.id
+          WHERE v.slug = ? AND v.status = 'approved' AND v.signature IS NOT NULL AND v.statement IS NOT NULL LIMIT 1`,
+        slug).toArray().length > 0);
+      if (!live && !snapshot?.has_summary && !snapshot?.catalogue_version && !unknownCredit) continue;
+      const catalogueCredit = unknownCredit || listing?.creator === accountId || this.sql.exec(
+        "SELECT 1 FROM mod_approvals WHERE account_id = ? AND version_id IN (?, ?) LIMIT 1",
+        accountId, live?.id ?? null, snapshot?.catalogue_version ?? null).toArray().length > 0;
+      this.sql.exec("INSERT OR REPLACE INTO mod_attribution_pending (account_id, slug, catalogue_credit) VALUES (?, ?, ?)",
+        accountId, slug, Number(catalogueCredit));
+    }
+  }
+
+  /** Whether public detail or catalogue snapshots still owe publication for this username change. */
+  hasPendingAttribution(accountId: string): boolean {
+    return this.sql.exec("SELECT 1 FROM mod_attribution_pending WHERE account_id = ? LIMIT 1", accountId).toArray().length > 0;
   }
 
   /** Files a report against a visible listing's live version; suspended accounts can't report. */

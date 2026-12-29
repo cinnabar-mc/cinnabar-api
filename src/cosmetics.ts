@@ -82,6 +82,12 @@ export const revalidateCatalog: MiddlewareHandler = async (c, next) => {
   if (matches) c.res = new Response(null, { status: 304, headers: c.res.headers });
 };
 
+/** Allows cross-origin reading of public cosmetics, including cached and conditional responses. */
+export const cosmeticCors: MiddlewareHandler = async (c, next) => {
+  await next();
+  if (c.res.status === 200 || c.res.status === 304) c.res.headers.set("Access-Control-Allow-Origin", "*");
+};
+
 /** Serves only reviewed, catalog-addressed R2 objects; clients verify the declared digest and size. */
 export async function assetResponse(hash: string, bucket: R2Bucket): Promise<Response> {
   if (!/^[a-f0-9]{64}$/.test(hash)) return new Response(null, { status: 404 });
