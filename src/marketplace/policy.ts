@@ -14,15 +14,18 @@ export const ROLES = Object.keys(ROLE_RANK) as Role[];
  */
 const groups = [
   ["environment", "hud", "settings", "render", "world_draw", "render_material", "render_post", "render_depth", "fullbright", "audio"],
-  ["terrain", "player_state", "entities", "items", "recipes", "screen", "clock"],
+  ["terrain", "local_terrain", "player_state", "entities", "items", "recipes", "screen", "clock"],
   ["players", "entity_observe", "entity_highlight", "block_highlights", "render_through_walls"],
-  ["camera", "controls", "keys", "item_use", "movement", "interaction", "inventory", "commands"],
+  ["camera", "controls", "keys", "item_use", "movement", "interaction", "inventory", "commands", "chat", "local_terrain_load"],
 ];
 // Presentation groups only; unknown/new client permissions default to the highest review gate.
 const CAPABILITY_RUNG: Readonly<Record<string, Reach>> = Object.fromEntries(contract.capabilities.map(cap => {
   const group = groups.findIndex(names => names.includes(cap.name));
   return [cap.name, (group < 0 || (cap.sensitive && group < 3) ? 4 : group) as Reach];
 }));
+
+/** Capabilities the client grants as a list of names, such as commands, rather than as a switch. */
+const LIST_CAPABILITIES: ReadonlySet<string> = new Set(contract.capabilities.filter(cap => cap.type !== "bool").map(cap => cap.name));
 
 export type Grants = Record<string, boolean | string[]>;
 
@@ -68,23 +71,25 @@ export function clip(text: string, max: number): string {
   return text.slice(0, units);
 }
 
-/** Lists requested capability names, throwing on unknown names or malformed values. */
+/** The capabilities a stored release holds, including any the client has since retired; `null` holds none. */
+export function heldCapabilities(grants: Grants | null): string[] {
+  return Object.entries(grants ?? {}).filter(([, value]) => Array.isArray(value) ? value.length > 0 : value).map(([name]) => name);
+}
+
+/** Lists the capability names a new upload requests, throwing on unknown names or malformed values. */
 export function requestedCapabilities(grants: unknown): string[] {
   if (grants === null || grants === undefined) return [];
   if (typeof grants !== "object" || Array.isArray(grants)) throw new Error("Grants must be an object");
-  const names: string[] = [];
   for (const [name, value] of Object.entries(grants)) {
     if (!Object.hasOwn(CAPABILITY_RUNG, name)) throw new Error(`Unknown capability: ${name}`);
-    if (name === "commands") {
-      if (!Array.isArray(value) || value.some((c) => typeof c !== "string" || !c || c.length > 64) || value.length > 64) {
-        throw new Error("Commands must be a list of names");
+    if (LIST_CAPABILITIES.has(name)) {
+      if (!Array.isArray(value) || value.length > 64 || value.some((c) => typeof c !== "string" || !c || c.length > 64)) {
+        throw new Error(`${name} must be a list of names`);
       }
-      if (value.length) names.push(name);
-    } else if (typeof value !== "boolean") {
-      throw new Error(`${name} must be true or false`);
-    } else if (value) names.push(name);
+      if (malformedText(...value)) throw new Error(`${name} must hold valid Unicode text`);
+    } else if (typeof value !== "boolean") throw new Error(`${name} must be true or false`);
   }
-  return names;
+  return heldCapabilities(grants as Grants);
 }
 
 /** The highest rung any requested capability reaches; a mod asking for nothing sits on Looks. */
@@ -217,22 +222,28 @@ export function validateListing(input: unknown): { fields: ListingFields; errors
   return { fields, errors };
 }
 
-/** Compares two grant requests and names what a new version adds and drops. */
-export function grantDiff(previous: unknown, next: unknown) {
-  const before = new Set(requestedCapabilities(previous));
-  const after = requestedCapabilities(next);
-  const oldCommands = new Set((previous as Grants | null)?.commands as string[] ?? []);
-  const newCommands = new Set((next as Grants | null)?.commands as string[] ?? []);
-  const commands = {
-    added: [...newCommands].filter(name => !oldCommands.has(name)).sort(),
-    removed: [...oldCommands].filter(name => !newCommands.has(name)).sort(),
+/**
+ * Compares two stored grant requests and names what a new version adds and drops. `values` holds the names added to
+ * and removed from each list capability; `commands` repeats its entry for the website.
+ */
+export function grantDiff(previous: Grants | null, next: Grants | null) {
+  const before = new Set(heldCapabilities(previous));
+  const after = heldCapabilities(next);
+  const names = (grants: Grants | null, capability: string) => {
+    const value = grants?.[capability];
+    return new Set(Array.isArray(value) ? value : []);
   };
+  const values = Object.fromEntries([...LIST_CAPABILITIES].map(capability => {
+    const old = names(previous, capability), current = names(next, capability);
+    return [capability, { added: [...current].filter(name => !old.has(name)).sort(), removed: [...old].filter(name => !current.has(name)).sort() }];
+  }));
   const added = after.filter(name => !before.has(name));
   return {
     added,
     removed: [...before].filter((name) => !after.includes(name)),
     kept: after.filter((name) => before.has(name)),
-    changed: before.has("commands") && after.includes("commands") && (commands.added.length || commands.removed.length) ? ["commands"] : [],
-    commands, expanded: !!(added.length || commands.added.length),
+    changed: after.filter(name => before.has(name) && values[name] && (values[name].added.length || values[name].removed.length)),
+    values, commands: values.commands,
+    expanded: !!added.length || Object.values(values).some(list => list.added.length),
   };
 }

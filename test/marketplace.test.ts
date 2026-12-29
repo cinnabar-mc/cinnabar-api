@@ -594,7 +594,7 @@ describe("upload and publication pipeline", () => {
       const store = new MarketplaceStore(sql, new Set([`${OWNER}@test.invalid`]));
       expect(sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'scan_ai_days'").toArray()).toHaveLength(0);
       expect(store.publicationReady(Number(pending.id))).toBeNull();
-      expect(store.pendingPublications()).not.toContain(Number(pending.id));
+      expect(store.pendingPublications(Date.now())).not.toContain(Number(pending.id));
     });
     expect(await (await owner.get(`/staff/versions/${pending.id}`)).json()).toMatchObject({ status: "submitted", publication: null, note: "", decided_at: null });
     const history = (await (await api("/mods/queued-automatic")).json() as any).history;
@@ -742,8 +742,7 @@ describe("upload and publication pipeline", () => {
     form.set("listing", JSON.stringify({ slug: "image-mod", name: "Image mod", summary: "A mod with a screenshot.", version: "1.0.0",
       category: "Interface", license: "MIT", notes: "Initial screenshot release" }));
     form.set("file", new File([component([["cinnabar:grants", "{}"]])], "image-mod.wasm"));
-    // Public synthetic 1x1 raster.
-    const png = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOioAAAAASUVORK5CYII="), c => c.charCodeAt(0));
+    const png = pngIcon(1, 1, 90);
     form.append("images", new File([png], "Screenshot.png", { type: "image/png" }));
     form.set("image_metadata", JSON.stringify([{ caption: "HUD screenshot", alt: "Coordinates above the hotbar" }]));
     const result = await upload(creator, form);
@@ -1157,7 +1156,7 @@ describe("staff conflicts, public load and revocation limits", () => {
       const form = new FormData();
       form.set("listing", JSON.stringify({ slug: "indexed-media", name: "Indexed media", summary: "A screenshot index fixture.", version }));
       form.set("file", new File([component([["cinnabar:grants", "{}"]])], "indexed-media.wasm"));
-      const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, ...new TextEncoder().encode(`indexed-media ${version}`)]);
+      const png = pngIcon(3, 2, Number(version.replaceAll(".", "")));
       form.append("images", new File([png], "screenshot.png", { type: "image/png" }));
       const v = await (await upload(creator, form)).json() as { id: string; sha256: string; gallery: { sha256: string }[] };
       return { id: v.id, sha256: v.sha256, image: v.gallery[0]!.sha256 };
@@ -1673,6 +1672,9 @@ describe("admin role dashboard", () => {
       const sql = state.storage.sql;
       sql.exec("DROP TABLE contributors");
       sql.exec(`CREATE TABLE contributors (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT UNIQUE, pending_xuid TEXT UNIQUE)`);
+      for (const trigger of ["mod_pipeline_added", "mod_pipeline_decided", "mod_versions_decided"]) sql.exec(`DROP TRIGGER ${trigger}`);
+      sql.exec("DROP INDEX mod_pipeline_due");
+      sql.exec("ALTER TABLE mod_pipeline DROP COLUMN next_attempt_at");
       sql.exec("DELETE FROM market_schema WHERE version >= 14");
       sql.exec("INSERT INTO xbox_links (xuid, account_id, gamertag, linked_at) VALUES ('501', 'linked', 'Linked One', 1)");
       sql.exec("INSERT INTO contributors (id, account_id, pending_xuid) VALUES (4, 'linked', NULL), (7, NULL, '502'), (9, 'unlinked', NULL)");

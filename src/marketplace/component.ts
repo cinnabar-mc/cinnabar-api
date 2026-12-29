@@ -1,5 +1,5 @@
 import contract from "../../.generated/contract.json";
-import { malformedText, requestedCapabilities, type Grants } from "./policy";
+import { requestedCapabilities, type Grants } from "./policy";
 import { ICON_SECTION, iconError } from "./icon";
 
 /** Maximum accepted component size; every body reader enforces this independently of Content-Length. */
@@ -46,7 +46,6 @@ function parseGrants(value: string): Grants {
     }
   }
   requestedCapabilities(parsed);
-  if (Array.isArray(parsed.commands) && malformedText(...parsed.commands)) throw new Error("Command names must be valid Unicode text.");
   return parsed;
 }
 

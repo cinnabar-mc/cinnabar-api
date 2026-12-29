@@ -307,14 +307,20 @@ export class Hub extends DurableObject<Env> {
     const bytes = new Uint8Array(await object.arrayBuffer());
     const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map(b => b.toString(16).padStart(2, "0")).join("");
     if (hash !== artifact.sha256) return false;
+    // A retry was validated when it was committed; the client may have retired one of its permissions since.
+    const id = this.market.committedOfficial(release) ?? await this.commitOfficial(release, bytes);
+    return id !== null && (this.market.officialSigned(id) || await this.publishMod(id) || this.market.officialSigned(id));
+  }
+
+  /** Validates a new official component's declarations and commits its approval; null when they or its metadata are refused. */
+  private async commitOfficial(release: ModRelease, bytes: Uint8Array): Promise<number | null> {
     let declarations: ReturnType<typeof readComponent>;
-    try { declarations = readComponent(bytes, MAX_MOD_ASSET_BYTES); } catch { return false; }
-    if (declarations.version && declarations.version !== release.manifest.version) return false;
+    try { declarations = readComponent(bytes, MAX_MOD_ASSET_BYTES); } catch { return null; }
+    if (declarations.version && declarations.version !== release.manifest.version) return null;
     const icon = await storeComponentIcon(this.env.MOD_FILES, declarations.icon);
-    const id = this.ctx.storage.transactionSync(() => this.mods.matches(release)
+    return this.ctx.storage.transactionSync(() => this.mods.matches(release)
       ? this.market.officialRelease(release, declarations.grants ?? {}, declarations.licenses, Date.now(),
         { media: icon ? [icon] : [], iconError: declarations.iconError }) : null);
-    return id !== null && (this.market.officialSigned(id) || await this.publishMod(id) || this.market.officialSigned(id));
   }
 
   /** Public original official manifests plus unshadowed legacy rows, excluding revoked bytes. */
@@ -601,7 +607,8 @@ export class Hub extends DurableObject<Env> {
       const next = { ...state, visible, play: undefined, emote: visible ? state.emote : undefined };
       this.save(ws, next);
       if (!visible && state.emote) this.broadcastEmote(next, Date.now());
-      if (state.loadout) this.broadcastLoadout(next);
+      // Hiding withdraws from peers who could see the player until now, so it is sent as the visible state.
+      if (state.loadout) this.broadcastLoadout(visible ? next : state);
     }
   }
 
@@ -785,7 +792,7 @@ export class Hub extends DurableObject<Env> {
 
   /** Cron recovery for committed decisions interrupted by missing files or signing failures. */
   async recoverModPublications(): Promise<void> {
-    for (const id of this.market.pendingPublications()) await this.publishMod(id);
+    for (const id of this.market.pendingPublications(Date.now())) await this.publishMod(id);
   }
 
   /** The signed list of pulled versions, briefly reused until a pull; the signature is null without a signing key. */
@@ -929,17 +936,20 @@ export class Hub extends DurableObject<Env> {
     return admitLoadout(slots, (id) => this.ownedCosmeticIds(xuid).has(id), this.cosmeticCatalog.items);
   }
 
-  /** Recomputes the newest session snapshot for each mutually nearby watcher. */
+  /**
+   * Recomputes the newest session snapshot for each watcher near one of the account's visible sockets. `state` is the
+   * session before the change, so peers it leaves behind are told; a hidden session announces nothing by itself.
+   */
   private broadcastLoadout(state: Ready): void {
+    const visible = [state, ...[...(this.byXuid.get(state.xuid) ?? [])].map((ws) => this.sessions.get(ws))]
+      .filter((sender): sender is Ready => sender?.stage === "ready" && sender.visible);
+    if (!visible.length) return;
     const recipients = new Set([
       ...(this.emoteWatchers.get(state.xuid) ?? []), ...(this.emoteWatchers.get(state.uuid) ?? []),
     ]);
     for (const recipient of recipients) {
       const receiver = this.sessions.get(recipient);
-      if (receiver?.stage === "ready" && receiver.xuid !== state.xuid && (this.watches(state, receiver) || [...(this.byXuid.get(state.xuid) ?? [])].some((source) => {
-        const sender = this.sessions.get(source);
-        return sender?.stage === "ready" && this.watches(sender, receiver);
-      }))) {
+      if (receiver?.stage === "ready" && receiver.xuid !== state.xuid && visible.some((sender) => this.watches(sender, receiver))) {
         send(recipient, this.loadoutMessage(state, receiver));
       }
     }

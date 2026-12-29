@@ -19,8 +19,9 @@ export function downloadCount(bucket: R2Bucket): Promise<number> {
   return operation;
 }
 
-/** Reuses a recent snapshot, publishing a replacement only after every GitHub page succeeds. */
+/** Reuses a recent snapshot, replacing it only after every GitHub page succeeds and serving an old one until then. */
 async function readOrRefresh(bucket: R2Bucket): Promise<number> {
+  let stale: number | null = null;
   const object = await bucket.get(DOWNLOAD_COUNT_KEY);
   if (object) {
     if (object.size > 1024) await object.body.cancel();
@@ -28,11 +29,19 @@ async function readOrRefresh(bucket: R2Bucket): Promise<number> {
       let snapshot: { downloads?: number; at?: number } | null = null;
       try { snapshot = await object.json(); } catch { /* Rebuild invalid snapshots. */ }
       if (snapshot && Number.isSafeInteger(snapshot.downloads) && snapshot.downloads! >= 0
-        && Number.isSafeInteger(snapshot.at) && snapshot.at! <= Date.now()
-        && Date.now() - snapshot.at! < REFRESH_MS) return snapshot.downloads!;
+        && Number.isSafeInteger(snapshot.at) && snapshot.at! <= Date.now()) {
+        if (Date.now() - snapshot.at! < REFRESH_MS) return snapshot.downloads!;
+        stale = snapshot.downloads!;
+      }
     }
   }
-  const downloads = await githubDownloads();
+  let downloads: number;
+  try {
+    downloads = await githubDownloads();
+  } catch (error) {
+    if (stale === null) throw error;
+    return stale;
+  }
   await bucket.put(DOWNLOAD_COUNT_KEY, JSON.stringify({ downloads, at: Date.now() }), {
     httpMetadata: { contentType: "application/json" },
   });

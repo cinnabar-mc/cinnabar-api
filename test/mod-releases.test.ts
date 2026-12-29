@@ -3,6 +3,7 @@ import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { hub } from "./helpers";
 import type { ModRelease, ModUpdateQuery } from "../src/mod-releases";
+import { OFFICIAL_POLICY } from "../src/marketplace/official";
 import { validateListing } from "../src/marketplace/policy";
 import { MarketplaceStore, type MarketCall, type MarketResult } from "../src/marketplace/store";
 import { sha256Base64Url } from "../src/marketplace/auth";
@@ -145,7 +146,8 @@ describe("revision-aware mod releases", () => {
     expect(listing.creator).toBe("system:official");
     expect(listing).toMatchObject({ icon: null, gallery: [] });
     expect(JSON.parse(listing.release.statement)).toMatchObject({ slug: "cinnabar-mod", version: "1.0.0", api_revision: HOST_A,
-      client_revision: HOST_B, publication: "official", sha256: HASH, approvers: ["system:official"] });
+      client_revision: HOST_B, publication: "automatic", policy: OFFICIAL_POLICY, sha256: HASH, approvers: ["system:official"] });
+    expect(listing).toMatchObject({ publication: "official" });
     const key = await crypto.subtle.importKey("spki", Uint8Array.from(atob("MCowBQYDK2VwAyEAlSb5YEqBeXmlmyc5Xg5zqHKLWklg3zlZbCj4GAVu/TQ="), c => c.charCodeAt(0)), "Ed25519", false, ["verify"]);
     const signature = Uint8Array.from(atob(listing.release.signature.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
     expect(await crypto.subtle.verify("Ed25519", key, signature, new TextEncoder().encode(listing.release.statement))).toBe(true);
@@ -277,6 +279,27 @@ describe("revision-aware mod releases", () => {
     expect((await publish(release("3.0.0", HOST_A, "3".repeat(40)))).status).toBe(409);
     expect((await exports.default.fetch(`https://api.test/v1/mods/assets/${HASH}`)).status).toBe(404);
     expect((await staffFile()).status).toBe(404);
+  });
+
+  it.each([true, false])("acknowledges a retry of a release holding a permission since retired, but refuses new ones (signed: %s)", async signed => {
+    const bytes = component([["cinnabar:grants", '{"hud":true,"packet_delay":false}']]), hash = await sha256(bytes);
+    await env.MOD_ASSETS.put(`mod-releases/${hash}`, bytes, { customMetadata: { sha256: hash } });
+    const body = release(); body.manifest.artifact = { ...body.manifest.artifact, size: bytes.length, sha256: hash };
+    // Committed while the client still declared the permission, before or after signing finished.
+    await runInDurableObject(hub(), (_, state) => {
+      const id = new MarketplaceStore(state.storage.sql, new Set()).officialRelease(served(body), { hud: true }, "", Date.now());
+      state.storage.sql.exec("UPDATE mod_versions SET grants = ? WHERE id = ?", '{"hud":true,"packet_delay":false}', id);
+    });
+    if (signed) await hub().recoverModPublications();
+    const before = (await market({ op: "mod", slug: "cinnabar-mod" })).body;
+    expect((await publish(body)).status).toBe(204);
+    const listing = await market({ op: "mod", slug: "cinnabar-mod" });
+    expect(listing).toMatchObject({ status: 200, body: { version: "1.0.0", capabilities: ["hud"] } });
+    if (signed) expect(listing.body).toEqual(before);
+    const changed = structuredClone(body); changed.manifest.revision = "3".repeat(40);
+    expect((await publish(changed)).status).toBe(409);
+    const next = release("2.0.0", HOST_A, "2".repeat(40)); next.manifest.artifact = body.manifest.artifact;
+    expect((await publish(next)).status).toBe(409);
   });
 
   it("holds unsigned official publications privately and recovers them through the durable outbox", async () => {
