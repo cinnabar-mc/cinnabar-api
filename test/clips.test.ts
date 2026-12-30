@@ -1,20 +1,27 @@
 import { createScheduledController, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { ClipError, MAX_CLIP_SECONDS, headerLength, readClip } from "../src/clips/mp4";
-import { MAX_CLIP_BYTES, MAX_TOTAL_BYTES } from "../src/clips/store";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ClipError, MAX_HEADER_BYTES, MAX_CLIP_SECONDS, headerLength, readClip } from "../src/clips/mp4";
+import { MAX_CLIP_BYTES, MAX_TOTAL_BYTES, type ClipCall, type ClipResult } from "../src/clips/store";
 import { clipRoutes } from "../src/clips/routes";
 import { sha256Base64Url } from "../src/marketplace/auth";
+import { HIDDEN_BY_STAFF, MarketplaceStore } from "../src/marketplace/store";
 import worker from "../src/index";
 import { CLIP_MP4 } from "./clip-fixtures";
 import { hub } from "./helpers";
 
 const SITE = "https://site.test";
 const HOUR_MS = 3_600_000;
+/** Call the public Worker in the Workers test runtime. */
 const api = (path: string, init?: RequestInit) => exports.default.fetch(`https://api.test/v1${path}`, init);
+/** Execute a fixture query inside the production Hub's storage transaction context. */
 const sql = <T extends Record<string, SqlStorageValue>>(query: string, ...args: SqlStorageValue[]) =>
   runInDurableObject(hub(), (_, state) => state.storage.sql.exec<T>(query, ...args).toArray());
+/** Exercise the same RPC used when a streaming upload finishes. */
+const clipCall = (call: ClipCall): Promise<ClipResult> => hub().clip(call);
+/** Run one full minute of scheduled maintenance. */
 const maintain = () => worker.scheduled(createScheduledController(), env);
+/** List objects still present in the private clip bucket. */
 const files = async () => (await env.CLIP_FILES.list()).objects.map(object => object.key);
 interface Clip { id: string; title: string; owner: string | null; seconds: number; width: number; height: number; bytes: number; created_at: string }
 
@@ -48,11 +55,11 @@ function patched(box: string, offset: number, bytes: number[]): Uint8Array {
   copy.set(bytes, at + offset);
   return copy;
 }
+/** Encode a fixture box type as bytes. */
 const code = (text: string) => [...text].map(char => char.charCodeAt(0));
 
-beforeAll(() => { vi.spyOn(caches, "open").mockRejectedValue(new Error("Edge cache disabled for clip state tests")); });
 beforeEach(async () => {
-  for (const table of ["clips", "clip_reports"]) await sql(`DELETE FROM ${table}`);
+  for (const table of ["clips", "clip_reports", "clip_report_edits", "clip_removals"]) await sql(`DELETE FROM ${table}`);
   for (const key of await files()) await env.CLIP_FILES.delete(key);
 });
 
@@ -175,7 +182,7 @@ describe("uploading clips", () => {
     const owner = await player();
     for (let count = 0; count < 10; count++) await owner.upload(new Uint8Array(100));
     expect((await owner.upload()).status).toBe(429);
-    await sql("UPDATE clips SET created_at = 0, state = 'public'");
+    await sql("UPDATE clips SET created_at = 0, state = 'public', purged = 0");
     await sql("INSERT INTO clips SELECT 'second' || id, account_id, state, title, show_owner, bytes, seconds, width, height, created_at, purged FROM clips");
     expect((await owner.upload()).status).toBe(409);
     expect((await (await player()).upload()).status).toBe(200);
@@ -192,6 +199,7 @@ describe("withdrawing clips", () => {
     expect((await api(`/clips/${id}/delete`, { method: "POST" })).status).toBe(401);
     expect((await owner.post(`/clips/${id}/delete`)).status).toBe(200);
     expect((await api(`/clips/${id}`)).status).toBe(404);
+    expect((await api(`/clips/${id}/video`)).status).toBe(404);
     expect((await owner.post(`/clips/${id}/delete`)).status).toBe(404);
     await maintain();
     expect(await files()).toEqual([]);
@@ -240,7 +248,8 @@ describe("moderating clips", () => {
     expect((await api(`/clips/${id}`)).status).toBe(404);
     expect(await (await staff.get("/clips/reports")).json()).toEqual({ reports: [] });
     expect(await sql("SELECT actor, action, target, note FROM staff_audit WHERE target = ?", id)).toEqual([
-      { actor: staff.name, action: "removed clip", target: id, note: "Private information" }]);
+      { actor: staff.name, action: "removed clip", target: id, note: HIDDEN_BY_STAFF }]);
+    expect(await sql("SELECT staff_note FROM clip_removals WHERE clip_id = ?", id)).toEqual([{ staff_note: "Private information" }]);
   });
 
   it("limits how many clips an account can report a day", async () => {
@@ -250,5 +259,225 @@ describe("moderating clips", () => {
       await sql("INSERT INTO clip_reports (clip_id, reporter, reason, details, at) VALUES (?, ?, 'other', '', ?)", `clip${count}`, viewer.name, Date.now());
     }
     expect((await viewer.post(`/clips/${id}/reports`, { reason: "other" })).status).toBe(429);
+  });
+});
+
+describe("clip publication and privacy", () => {
+  it("follows current account handles and refuses suspended, missing or withdrawn media", async () => {
+    const owner = await player();
+    const { id } = await owner.publish("public=1&show_owner=1");
+    await sql("UPDATE accounts SET username = 'NewHandle' WHERE id = ?", owner.name);
+    expect(await (await api(`/clips/${id}`)).json()).toMatchObject({ owner: "NewHandle" });
+    expect(await (await api(`/clips?owner=${owner.name}`)).json()).toEqual({ clips: [] });
+    expect((await api("/clips?owner=bad-name")).status).toBe(400);
+    for (const update of ["UPDATE accounts SET suspended = 1 WHERE id = ?", "DELETE FROM accounts WHERE id = ?"]) {
+      await sql(update, owner.name);
+      expect((await api(`/clips/${id}`)).status).toBe(404);
+      expect((await api(`/clips/${id}/video`)).status).toBe(404);
+    }
+    await maintain();
+    expect(await files()).toEqual([]);
+  });
+
+  it("protects session responses and applies origin checks before writes", async () => {
+    const owner = await player();
+    for (const path of ["/clips/mine", "/clips/reports"]) {
+      const response = await api(path, { headers: { Cookie: owner.headers.Cookie, Origin: "https://other.test" } });
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      expect(response.headers.has("Access-Control-Allow-Origin")).toBe(false);
+    }
+    expect((await owner.upload(undefined, "public=1", { Origin: "" })).status).toBe(403);
+    const { id } = await owner.publish();
+    expect((await api(`/clips/${id}/reports`, { method: "POST", body: "not JSON" })).status).toBe(401);
+    expect((await owner.post(`/clips/${id}/reports`, { reason: "other" })).status).toBe(409);
+    await sql("UPDATE accounts SET suspended = 1 WHERE id = ?", owner.name);
+    expect((await owner.post(`/clips/${id}/delete`)).status).toBe(200);
+  });
+
+  it("rejects invalid single ranges and exposes seek headers only on public video", async () => {
+    const { id } = await (await player()).publish();
+    const video = (Range: string) => api(`/clips/${id}/video`, { headers: { Range, Origin: SITE } });
+    for (const range of ["bytes=-0", "bytes=99-12", "bytes=1-2,4-6", "bytes=99999999999999999999-", "bytes=-"]) {
+      const response = await video(range);
+      expect(response.status, range).toBe(416);
+      expect(response.headers.get("Content-Range")).toBe(`bytes */${CLIP_MP4.length}`);
+    }
+    const response = await video("bytes=-99999");
+    expect(response.status).toBe(206);
+    expect(response.headers.get("Access-Control-Allow-Origin")).toBe(SITE);
+    expect(response.headers.get("Access-Control-Expose-Headers")).toContain("Content-Range");
+    expect(response.headers.get("Content-Disposition")).toBe(`inline; filename="cinnabar-${id}.mp4"`);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(CLIP_MP4);
+  });
+
+  it("accepts 80 Unicode characters and rejects invisible or misleading titles", async () => {
+    const owner = await player();
+    for (const title of ["\u2800", "abc\u202e", "x".repeat(81)]) {
+      expect((await owner.upload(undefined, "public=1&title=" + encodeURIComponent(title))).status).toBe(422);
+    }
+    const title = "\u{1f3ae}".repeat(80);
+    expect((await owner.publish("public=1&title=" + encodeURIComponent(title))).title).toBe(title);
+  });
+
+  it("rejects oversized headers even in one chunk, unbounded sibling lists and inconsistent media totals", () => {
+    const oversized = new Uint8Array(MAX_HEADER_BYTES + 16);
+    oversized.set(CLIP_MP4.subarray(0, 40));
+    new DataView(oversized.buffer).setUint32(32, MAX_HEADER_BYTES - 32);
+    expect(() => headerLength(oversized, oversized.length)).toThrow(ClipError);
+    const children = new Uint8Array(33 * 8);
+    for (let i = 0; i < children.length; i += 8) children.set([0, 0, 0, 8, ...code("free")], i);
+    expect(() => readClip(children)).toThrow(ClipError);
+    const at = headerLength(CLIP_MP4, CLIP_MP4.length)!;
+    expect(() => readClip(CLIP_MP4.subarray(0, at), CLIP_MP4.length + 1)).toThrow(ClipError);
+    for (const size of [0, 1, 7, 0xffffffff]) {
+      const bytes = CLIP_MP4.slice();
+      new DataView(bytes.buffer).setUint32(32, size);
+      expect(() => headerLength(bytes, bytes.length)).toThrow(ClipError);
+    }
+  });
+
+  it("refuses inconsistent format declarations, invalid clocks and empty media", () => {
+    for (const bytes of [patched("mvhd", 4, [2]), patched("stsd", 8, [0, 0, 0, 0]), patched("avcC", 4, [0]),
+      patched("url ", 4, [0, 0, 0, 0]), patched("avc1", 29, [40]),
+      patched("esds", 0, code("free")), patched("esds", 21, [0x6b]), patched("esds", 9, [0xff, 0xff, 0xff, 0xff]), patched("stco", 0, code("udta")), patched("ftyp", 4, code("junk")),
+      patched("data", 12, code("User")), patched("stts", 16, [0xff, 0xff, 0xff, 0xff])]) {
+      expect(() => readClip(bytes.subarray(0, headerLength(bytes, bytes.length)!))).toThrow(ClipError);
+    }
+    const at = headerLength(CLIP_MP4, CLIP_MP4.length)!;
+    const empty = CLIP_MP4.slice(0, at + 8);
+    new DataView(empty.buffer).setUint32(at, 8);
+    expect(() => headerLength(empty, empty.length)).toThrow(ClipError);
+  });
+});
+
+describe("clip moderation policy", () => {
+  it("requires a fresh owner session to remove an admin clip and keeps notes private after purge", async () => {
+    const admin = await player("admin"), other = await player("admin"), owner = await player();
+    await sql("UPDATE accounts SET email = ? WHERE id = ?", env.OWNER_EMAILS!, owner.name);
+    const { id } = await admin.publish();
+    const path = `/clips/${id}/remove`;
+    const protectedClip = await owner.publish();
+    expect((await other.post(`/clips/${protectedClip.id}/remove`, { reason: "Reported clip" })).status).toBe(403);
+    await owner.post(`/clips/${protectedClip.id}/delete`);
+    const body = { reason: "Internal staff evidence", player_reason: "Privacy complaint" };
+    expect((await admin.post(path, body)).status).toBe(403);
+    expect((await other.post(path, body)).status).toBe(403);
+    await sql("UPDATE web_sessions SET created_at = ? WHERE account_id = ?", Date.now() - HOUR_MS, owner.name);
+    expect((await owner.post(path, body)).status).toBe(401);
+    await sql("UPDATE web_sessions SET created_at = ? WHERE account_id = ?", Date.now(), owner.name);
+    expect((await owner.post(path, { reason: "\u2800".repeat(6) })).status).toBe(400);
+    expect((await owner.post(path, body)).status).toBe(200);
+    expect((await api(`/clips/${id}/video`)).status).toBe(404);
+    const mine = await (await admin.get("/clips/mine")).text();
+    expect(mine).toContain(body.player_reason);
+    expect(mine).not.toContain(body.reason);
+    await sql("UPDATE clips SET created_at = 0");
+    await maintain();
+    await maintain();
+    expect(await files()).toEqual([]);
+    expect(await (await admin.get("/staff/audit")).text()).not.toContain(body.reason);
+    expect(await (await owner.get("/staff/audit")).text()).toContain(body.reason);
+    expect(await sql("SELECT note FROM staff_audit WHERE target = ?", id)).toEqual([{ note: body.player_reason }]);
+  });
+
+  it("paginates tied reports without exposing complaints to their subject or bumping duplicates", async () => {
+    const subject = await player("moderator"), viewer = await player(), staff = await player("admin");
+    const { id } = await subject.publish();
+    const path = `/clips/${id}/reports`;
+    const body = { reason: "other", details: "private details" };
+    await viewer.post(path, body);
+    await sql("UPDATE clip_reports SET at = 123");
+    expect((await viewer.post(path, body)).status).toBe(200);
+    expect(await sql("SELECT at FROM clip_reports")).toEqual([{ at: 123 }]);
+    expect(await (await subject.get("/clips/reports")).json()).toEqual({ reports: [] });
+    await sql(`WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<200)
+      INSERT INTO clip_reports (clip_id, reporter, reason, details, at) SELECT ?, i, 'other', i, 123 FROM n`, id);
+    const page = await staff.get("/clips/reports");
+    expect((await page.json() as { reports: unknown[] }).reports).toHaveLength(200);
+    const next = page.headers.get("Link")!.match(/after=([\d.]+)/)![1];
+    expect(await (await staff.get("/clips/reports?after=" + next)).json()).toMatchObject({ reports: [body] });
+    expect((await staff.get("/clips/reports?after=bad")).status).toBe(400);
+  });
+});
+
+describe("durable clip state", () => {
+  it("replays migration 19 over the original tables without losing uploads, reports or private notes", async () => {
+    const owner = await player();
+    const { id } = await owner.publish();
+    await sql("INSERT INTO clip_reports (clip_id, reporter, reason, details, at) VALUES (?, 'viewer', 'other', 'evidence', 1)", id);
+    await runInDurableObject(hub(), (_, state) => {
+      const db = state.storage.sql;
+      db.exec("DROP TABLE clip_removals");
+      db.exec("INSERT INTO staff_audit (actor, action, target, note, at) VALUES ('staff', 'removed clip', ?, 'private', 2)", id);
+      for (let run = 0; run < 2; run++) {
+        db.exec("DELETE FROM market_schema WHERE version = 19");
+        state.storage.transactionSync(() => new MarketplaceStore(db, new Set()));
+        expect(db.exec("SELECT version FROM market_schema WHERE version IN (18, 19) ORDER BY version").toArray())
+          .toEqual([{ version: 18 }, { version: 19 }]);
+        expect(db.exec("SELECT id FROM clips WHERE id = ?", id).one()).toEqual({ id });
+        expect(db.exec("SELECT details FROM clip_reports WHERE clip_id = ?", id).one()).toEqual({ details: "evidence" });
+        expect(db.exec("SELECT reason, staff_note FROM clip_removals WHERE clip_id = ?", id).one())
+          .toEqual({ reason: HIDDEN_BY_STAFF, staff_note: "private" });
+        expect(db.exec("SELECT note FROM staff_audit WHERE target = ?", id).one()).toEqual({ note: HIDDEN_BY_STAFF });
+      }
+    });
+  });
+
+  it("retries a failed R2 delete after the publication transaction rolls back", async () => {
+    const owner = await player();
+    await sql(`CREATE TRIGGER fail_clip_publish BEFORE UPDATE OF state ON clips WHEN NEW.state = 'public'
+      BEGIN SELECT RAISE(ABORT, 'publication failed'); END`);
+    const remove = vi.spyOn(env.CLIP_FILES, "delete").mockRejectedValueOnce(new Error("unavailable"));
+    try {
+      const response = await clipRoutes.request("https://api.test/clips?public=1", {
+        method: "POST", body: CLIP_MP4,
+        headers: { ...owner.headers, "Content-Type": "video/mp4", "Content-Length": String(CLIP_MP4.length) },
+      }, env);
+      expect(response.status).toBe(503);
+      expect(await files()).toHaveLength(1);
+      expect(await sql("SELECT state, purged FROM clips")).toEqual([{ state: "removed", purged: 0 }]);
+    } finally {
+      remove.mockRestore();
+      await sql("DROP TRIGGER fail_clip_publish");
+    }
+    await maintain();
+    expect(await files()).toEqual([]);
+  });
+
+  it("preserves a committed upload after a lost reply and rejects late or suspended publication", async () => {
+    const owner = await player();
+    const { id, seconds, width, height } = await owner.publish();
+    const video = { seconds, width, height };
+    const who = { session: await sha256Base64Url(owner.headers.Cookie.split("=")[1]!), csrf: owner.headers["X-Cinnabar-CSRF"] };
+    expect((await clipCall({ op: "abandon", id })).body).toEqual({ discard: false });
+    await sql("UPDATE clips SET state = 'uploading' WHERE id = ?", id);
+    expect((await api(`/clips/${id}/video`)).status).toBe(404);
+    expect((await clipCall({ op: "publish", id, video })).status).toBe(401);
+    await sql("UPDATE accounts SET suspended = 1 WHERE id = ?", owner.name);
+    expect((await clipCall({ op: "publish", id, video, ...who })).status).toBe(403);
+    await sql("UPDATE accounts SET suspended = 0 WHERE id = ?", owner.name);
+    await sql("UPDATE clips SET created_at = 0 WHERE id = ?", id);
+    expect((await clipCall({ op: "publish", id, video, ...who })).status).toBe(409);
+    await maintain();
+    await env.CLIP_FILES.put(`clips/${id}.mp4`, CLIP_MP4);
+    expect((await clipCall({ op: "abandon", id })).body).toEqual({ discard: true });
+    await maintain();
+    expect(await files()).toEqual([]);
+  });
+
+  it("counts changed reports through removal, while an identical retry costs nothing", async () => {
+    const owner = await player(), viewer = await player();
+    const { id } = await owner.publish();
+    await sql("UPDATE clips SET created_at = 0 WHERE id = ?", id);
+    const report = (details: string) => viewer.post(`/clips/${id}/reports`, { reason: "other", details });
+    for (let n = 0; n < 10; n++) expect((await report(String(n))).status).toBe(200);
+    expect((await report("9")).status).toBe(200);
+    expect((await report("10")).status).toBe(429);
+    await owner.post(`/clips/${id}/delete`);
+    await maintain();
+    await maintain();
+    const next = await owner.publish();
+    expect((await viewer.post(`/clips/${next.id}/reports`, { reason: "other" })).status).toBe(429);
   });
 });

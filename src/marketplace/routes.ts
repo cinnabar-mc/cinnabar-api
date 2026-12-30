@@ -116,7 +116,7 @@ export const cors = async (c: Ctx, next: () => Promise<void>) => {
     if (!trusted) return c.body(null, 403);
     return c.body(null, 204, {
       "Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true",
-      "Access-Control-Allow-Methods": "GET, POST", "Access-Control-Allow-Headers": `Content-Type, If-None-Match, ${CSRF_HEADER}`,
+      "Access-Control-Allow-Methods": "GET, POST", "Access-Control-Allow-Headers": `Content-Type, Range, If-None-Match, ${CSRF_HEADER}`,
       "Access-Control-Max-Age": "600", Vary: "Origin",
     });
   }
@@ -129,11 +129,11 @@ export const cors = async (c: Ctx, next: () => Promise<void>) => {
   if (trusted) {
     c.res.headers.set("Access-Control-Allow-Origin", origin);
     c.res.headers.set("Access-Control-Allow-Credentials", "true");
-  } else if (c.req.method === "GET" && /^\/v1\/(?:mods|profiles|clips)/.test(c.req.path)) {
+  } else if (c.req.method === "GET" && /^\/v1\/(?:mods|profiles)/.test(c.req.path)) {
     c.res.headers.set("Access-Control-Allow-Origin", "*");
   }
   // Browsers hide custom headers cross-origin unless they are exposed, and the signature is needed to verify the body.
-  const expose = [SIGNATURE_HEADER, "ETag", "Link"].filter(name => c.res.headers.has(name));
+  const expose = [SIGNATURE_HEADER, "ETag", "Link", "Accept-Ranges", "Content-Range"].filter(name => c.res.headers.has(name));
   if (expose.length) c.res.headers.set("Access-Control-Expose-Headers", expose.join(", "));
 };
 // Only marketplace paths, so the cached presence routes keep their own headers.

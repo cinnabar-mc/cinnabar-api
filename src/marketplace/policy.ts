@@ -64,6 +64,20 @@ export function malformedText(...values: unknown[]): boolean {
   return values.some((value) => typeof value === "string" && !value.isWellFormed());
 }
 
+/**
+ * Characters that never belong in a single line of text: controls and line breaks, invisible or
+ * direction-changing formatting that can disguise text (joiners stay, since emoji and scripts need them),
+ * and marks stacked high enough to spill over the page.
+ */
+const UNSAFE_TEXT = /[\p{Cc}\p{Zl}\p{Zp}\u00ad\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]|[\u{e0000}-\u{e007f}]|\p{M}{5,}/u;
+/** A character a reader can see. Hangul fillers are ignorable code points; the blank Braille cell isn't, so it is named. */
+const VISIBLE_TEXT = /[^\p{Cc}\p{Cf}\p{Z}\p{M}\p{Default_Ignorable_Code_Point}\u2800]/u;
+
+/** Accepts an empty field or a single line containing visible, well-formed text. */
+export function ordinaryText(text: string): boolean {
+  return !malformedText(text) && !UNSAFE_TEXT.test(text) && (!text || VISIBLE_TEXT.test(text));
+}
+
 /** The first `max` code points of `text`, so truncation never splits a surrogate pair. */
 export function clip(text: string, max: number): string {
   let units = 0;

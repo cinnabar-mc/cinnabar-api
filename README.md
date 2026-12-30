@@ -47,7 +47,6 @@ Public GET responses use the Cloudflare Cache API with lifetimes declared beside
 | `/v1/cosmetics/assets/:hash` | One year, immutable; static files when mirrored |
 | `/v1/mods`, `/v1/mods/:slug`, `/v1/mods/:slug/update` | 30 seconds per R2 snapshot version, with ETag revalidation |
 | `/v1/mods/revocations` | 60 seconds per signed R2 snapshot version, with ETag revalidation |
-| `/v1/clips/:id`, `/v1/clips?owner=` | 30 seconds; 10 seconds for a missing clip |
 
 The cache is local to each Cloudflare location. Public routes ignore unrelated query parameters and
 reuse the same anonymous response when an Authorization header is present. Private routes, writes
@@ -307,21 +306,26 @@ Signed-in players publish short videos exported from their replays; anyone with 
 | --- | --- |
 | `POST /v1/clips?public=1` with an optional `title` (80 characters) and `show_owner=1`; the MP4 is the body | signed in |
 | `GET /v1/clips/:id` | public; `{id, title, owner, seconds, width, height, bytes, created_at}` |
-| `GET /v1/clips/:id/video` | public MP4 with byte ranges; browsers keep it for five minutes |
+| `GET /v1/clips/:id/video` | public MP4 with single byte ranges |
 | `GET /v1/clips?owner=<username>` | public `{clips}`, newest first: only the clips that player chose to show their name on |
-| `GET /v1/clips/mine` | signed in; `{clips, limit, max_bytes, max_seconds}`, so the website states the limits enforced here |
+| `GET /v1/clips/mine` | signed in; `{clips, limit, max_bytes, max_seconds, removals?}` with up to 20 recent `{clip_id, reason, at}` notices |
 | `POST /v1/clips/:id/delete` | the uploader |
 | `POST /v1/clips/:id/reports` `{reason: private, harassment, sexual, violent, stolen or other, details}` | signed in |
-| `GET /v1/clips/reports`, `POST /v1/clips/:id/remove` `{reason}` | staff; removals enter the staff audit log |
+| `GET /v1/clips/reports` | staff; newest 200 reports, excluding their own clips. Follow the `Link` header for the next page |
+| `POST /v1/clips/:id/remove` `{reason, player_reason?}` | staff with a sign-in from the last ten minutes |
 
 - `public=1` states that the uploader confirmed the clip becomes public. `owner` is null unless they sent `show_owner=1`.
-- A video holds one H.264 picture of at most 1920 pixels a side and at most one AAC sound, lasts at most 120 seconds and
-  is at most 50 MiB. The Worker reads its header before storing anything, refuses embedded metadata and trailing data,
-  and needs a `Content-Length`. Media samples aren't decoded.
-- An account can start 10 uploads and send 10 reports a day, and keep 20 clips. All clips together stop at 20 GiB.
-- Deleting or removing a clip withdraws its page within the cache lifetime and its file at the next minute's maintenance,
-  which retries until the file is gone. It also withdraws uploads left unfinished for an hour.
-- Suspending an account hides its clip pages and list; remove a clip to withdraw its video too.
+  The name follows handle changes. Clip attribution is separate from publishing or deleting a profile.
+- Upload the exported web MP4 with a `Content-Length` of at most 50 MiB. The Worker checks up to 1 MiB of header
+  for one H.264 video track (up to 1920 pixels per side), optional AAC-LC audio, a 120-second limit with 100 ms
+  of audio padding, sample byte counts and supported metadata. It does not decode samples or inspect their content.
+- An account can start 10 uploads and send 10 reports per rolling day, and keep 20 clips. Storage stops at 20 GiB.
+  A changed report replaces the previous one and counts again. An identical retry leaves its timestamp unchanged.
+- Staff cannot moderate their own clips. Only owners can remove clips by admins or owners. The audit view shows
+  `reason` to other staff. The uploader sees only `player_reason` or a generic message.
+- Clip responses use `no-store`. Withdrawal, account deletion and suspension stop new playback requests immediately.
+  Suspended players can still delete their uploads. The minute cron retries failed file deletions and clears
+  unfinished uploads after an hour. Suspending an account alone leaves its files intact.
 
 Uploads answer 503 until the `CLIP_UPLOADS` variable is `on`. Before deploying, create the private bucket, because the
 deploy fails without it: `pnpm exec wrangler r2 bucket create cinnabar-clips`.

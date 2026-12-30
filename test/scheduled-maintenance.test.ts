@@ -11,6 +11,7 @@ beforeEach(() => {
   maintenance.maintainEditorial.mockReset().mockResolvedValue(undefined);
   maintenance.recordOnlineCount.mockReset().mockResolvedValue(undefined);
   maintenance.recoverModPublications.mockReset().mockResolvedValue(undefined);
+  maintenance.clipsPurged.mockReset();
   maintenance.clipGarbage.mockReset().mockResolvedValue([]);
 });
 
@@ -20,6 +21,17 @@ it("still recovers marketplace publications when the history cache fails", async
   await expect(worker.scheduled(createScheduledController(), env)).rejects.toBe(failure);
   expect(maintenance.recoverModPublications).toHaveBeenCalledOnce();
   expect(maintenance.maintainEditorial).toHaveBeenCalledOnce();
+  expect(maintenance.clipGarbage).toHaveBeenCalledOnce();
+});
+
+it("keeps other cron jobs running when the clip queue is unavailable", async () => {
+  const failure = new Error("clip queue unavailable");
+  maintenance.clipGarbage.mockRejectedValueOnce(failure);
+  await expect(worker.scheduled(createScheduledController(), env)).rejects.toBe(failure);
+  expect(maintenance.recordOnlineCount).toHaveBeenCalledOnce();
+  expect(maintenance.recoverModPublications).toHaveBeenCalledOnce();
+  expect(maintenance.maintainEditorial).toHaveBeenCalledOnce();
+  expect(maintenance.clipsPurged).not.toHaveBeenCalled();
 });
 
 it("still publishes presence history when marketplace recovery fails", async () => {

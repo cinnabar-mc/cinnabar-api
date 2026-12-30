@@ -1,5 +1,5 @@
 import schema from "../../schema/v1.json";
-import { clip, malformedText, trimmed } from "../marketplace/policy";
+import { clip, ordinaryText, trimmed } from "../marketplace/policy";
 import { validatorFor } from "../protocol";
 
 const { $defs } = schema;
@@ -33,21 +33,12 @@ export const PROFILE_REPORT_REASONS = ["impersonation", "abusive", "spam", "othe
 
 const editValidator = validatorFor("ProfileEdit");
 
-/**
- * Characters that never belong in one line of profile text: controls and line breaks, invisible or
- * direction-changing formatting that can disguise text (joiners stay, since emoji and scripts need them),
- * and marks stacked high enough to spill over the page.
- */
-const UNSAFE_TEXT = /[\p{Cc}\p{Zl}\p{Zp}\u00ad\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]|[\u{e0000}-\u{e007f}]|\p{M}{5,}/u;
-/** A character a reader can see. Hangul fillers are ignorable code points; the blank Braille cell isn't, so it is named. */
-const VISIBLE_TEXT = /[^\p{Cc}\p{Cf}\p{Z}\p{M}\p{Default_Ignorable_Code_Point}\u2800]/u;
-
 /** Validates a whole edit, trimming the bio, or explains what to change. */
 export function parseEdit(input: unknown): ProfileEdit | string {
   const raw = input as Partial<ProfileEdit> | null;
   if (typeof raw?.bio === "string") {
     const bio = trimmed(raw.bio);
-    if (malformedText(bio) || UNSAFE_TEXT.test(bio) || (bio && !VISIBLE_TEXT.test(bio))) return "Keep your bio to one line of ordinary text.";
+    if (!ordinaryText(bio)) return "Keep your bio to one line of ordinary text.";
     if (clip(bio, PROFILE_OPTIONS.bio_max) !== bio) return `Keep your bio to ${PROFILE_OPTIONS.bio_max} characters.`;
     input = { ...raw, bio };
   }
