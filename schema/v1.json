@@ -252,6 +252,11 @@
           "description": "Unpadded base64url of the 96-byte raw r||s ES384 signature over \"cinnabar-api/v1/auth:\" + nonce.",
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{128}$"
+        },
+        "release_proof": {
+          "description": "Unpadded base64url HMAC-SHA256 of \"cinnabar-api/v1/release:\" + nonce, keyed by the text release CI stamped into this client_build. Builds from source omit it. A missing or wrong value never fails the sign-in.",
+          "type": "string",
+          "maxLength": 128
         }
       }
     },
@@ -441,7 +446,7 @@
       }
     },
     "LookupResult": {
-      "description": "Each array contains only matches from the corresponding request array. cinnabar_uuids may be omitted when no UUID array was requested. contributors repeats the matches that belong to contributors. profiles names the matches whose public profiles can be opened from the player list. Each optional array can be omitted when empty.",
+      "description": "Each array contains only matches from the corresponding request array. cinnabar_uuids may be omitted when no UUID array was requested. contributors repeats the matches that belong to contributors. unverified repeats the matches connected with a client build that did not prove it came from the project's release CI. profiles names the matches whose public profiles can be opened from the player list. Each optional array can be omitted when empty.",
       "type": "object",
       "required": [
         "type",
@@ -470,6 +475,20 @@
           }
         },
         "contributors": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Xuid"
+              },
+              {
+                "$ref": "#/$defs/Uuid"
+              }
+            ]
+          }
+        },
+        "unverified": {
           "type": "array",
           "maxItems": 256,
           "items": {

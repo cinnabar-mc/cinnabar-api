@@ -36,6 +36,10 @@ export const PRESENCE_LINGER_MS = 30 * 60_000;
 export const LOOKUP_BUDGET_TTL_MS = 300_000;
 export const RATE_LIMITED_REPLY_MAX = 3;
 export const PROOF_CONTEXT = "cinnabar-api/v1/auth:";
+/** Precedes the build number when deriving a release build's key from RELEASE_PROOF_KEY. */
+export const RELEASE_KEY_CONTEXT = "cinnabar-release-key/v1:";
+/** Precedes the nonce in the release proof made with that key. */
+export const RELEASE_PROOF_CONTEXT = "cinnabar-api/v1/release:";
 
 /** WebSocket close codes the server uses. */
 export const Close = {
@@ -61,6 +65,7 @@ export interface Hello {
 export interface Proof {
   type: "proof";
   signature: string;
+  release_proof?: string;
 }
 export interface Visibility {
   type: "visibility";
@@ -127,7 +132,7 @@ export type ServerMessage =
   | { type: "error"; code: "unauthorized" | "invalid_loadout" }
   | { type: "error"; code: "rate_limited"; id: number }
   | { type: "lookup_result"; id: number; cinnabar: string[]; cinnabar_uuids?: string[];
-      contributors?: string[]; profiles?: { id: string; handle: string }[] }
+      contributors?: string[]; unverified?: string[]; profiles?: { id: string; handle: string }[] }
   | ({ type: "release" } & ReleaseRecord)
   | { type: "emote"; xuid: string; uuid: string; emote_id: string | null; elapsed_ms: number; valid_for_ms: number };
 
