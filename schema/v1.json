@@ -180,7 +180,7 @@
       }
     },
     "ClientMessage": {
-      "anyOf": [
+      "oneOf": [
         {
           "$ref": "#/$defs/Hello"
         },
@@ -198,6 +198,9 @@
         },
         {
           "$ref": "#/$defs/LoadoutState"
+        },
+        {
+          "$ref": "#/$defs/ProfileSkin"
         },
         {
           "$ref": "#/$defs/ModLibraryRemove"
@@ -458,7 +461,8 @@
           "enum": [
             "unauthorized",
             "rate_limited",
-            "invalid_loadout"
+            "invalid_loadout",
+            "invalid_skin"
           ]
         },
         "id": {
@@ -2599,6 +2603,28 @@
         }
       }
     },
+    "ProfileSkin": {
+      "description": "A visible player's still PNG, up to 10 KiB in standard base64, for their linked profile.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "png_base64", "slim"],
+      "properties": {
+        "type": { "const": "profile_skin" },
+        "png_base64": { "type": "string", "maxLength": 14000 },
+        "slim": { "type": "boolean" }
+      }
+    },
+    "ProfileEditorSkin": {
+      "description": "The skin field in the owner's editor response.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["url", "slim", "source"],
+      "properties": {
+        "url": { "type": "string", "pattern": "^/v1/me/profile/skin/[0-9a-f]{64}$" },
+        "slim": { "type": "boolean" },
+        "source": { "enum": ["upload", "client"] }
+      }
+    },
     "ProfileHandle": {
       "description": "A Cinnabar username, unique without regard to case. The public page is /@handle on the website.",
       "type": "string",
@@ -2696,6 +2722,16 @@
         "character": {
           "description": "The last outfit worn while visible, limited to cosmetics the player may still wear.",
           "$ref": "#/$defs/CosmeticSlots"
+        },
+        "skin": {
+          "description": "Present only with a visible character and a saved skin.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["url", "slim"],
+          "properties": {
+            "url": { "type": "string", "pattern": "^/v1/profiles/skins/[0-9a-f]{64}$" },
+            "slim": { "type": "boolean" }
+          }
         },
         "showcase": {
           "$ref": "#/$defs/ProfileShowcase"

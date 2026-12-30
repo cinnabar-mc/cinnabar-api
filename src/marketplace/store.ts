@@ -387,6 +387,10 @@ export class MarketplaceStore {
       `CREATE TRIGGER IF NOT EXISTS profile_reports_erase AFTER UPDATE ON profile_reports WHEN NEW.status != 'open' AND NEW.erase = 1 BEGIN
         UPDATE profile_reports SET ${erased} WHERE id = NEW.id; END`,
       `UPDATE profile_reports SET ${erased} WHERE status != 'open' AND erase = 1`);
+    migrate(19,
+      `CREATE TABLE IF NOT EXISTS profile_skins (account_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL,
+        slim INTEGER NOT NULL DEFAULT 0, source_xuid TEXT, updated_at INTEGER NOT NULL)`,
+      "CREATE INDEX IF NOT EXISTS profile_skins_sha256 ON profile_skins (sha256)");
   }
 
   /** The version already committed from exactly this official release, or null. */

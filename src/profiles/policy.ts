@@ -1,8 +1,34 @@
 import schema from "../../schema/v1.json";
+import { pngError } from "../marketplace/icon";
 import { clip, trimmed } from "../marketplace/policy";
 import { validatorFor } from "../protocol";
 
 const { $defs } = schema;
+export const MAX_SKIN_BYTES = 64 * 1024;
+export const MAX_WS_SKIN_BYTES = 10 * 1024;
+export const MAX_WS_SKIN_BASE64 = $defs.ProfileSkin.properties.png_base64.maxLength;
+
+/** Accepts a bounded still PNG in a supported player texture layout. */
+export function skinError(bytes: Uint8Array): string | null {
+  if (!bytes.length || bytes.length > MAX_SKIN_BYTES) return "Choose a skin PNG up to 64 KiB.";
+  const error = pngError(bytes, "The skin", 128, false);
+  if (error) return error;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = view.getUint32(16), height = view.getUint32(20);
+  return (width === 64 && (height === 64 || height === 32)) || (width === 128 && height === 128)
+    ? null : "Use a 64x64, 64x32 or 128x128 skin.";
+}
+
+/** Decodes canonical standard base64, rejecting whitespace, bad padding and oversized or invalid skins. */
+export function clientSkin(encoded: string): Uint8Array | null {
+  if (encoded.length > MAX_WS_SKIN_BASE64) return null;
+  let raw: string;
+  try { raw = atob(encoded); } catch { return null; }
+  if (raw.length > MAX_WS_SKIN_BYTES || btoa(raw) !== encoded) return null;
+  const bytes = Uint8Array.from(raw, c => c.charCodeAt(0));
+  return skinError(bytes) ? null : bytes;
+}
+
 // TypeScript reads a JSON enum as plain strings, so these lists supply the types and a test holds them to the schema.
 /** Shown in this order. */
 export const BADGES = ["developer", "contributor", "verified_creator", "early_adopter"] as const;

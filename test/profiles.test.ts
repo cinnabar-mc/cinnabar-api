@@ -8,9 +8,11 @@ import { Hub } from "../src/hub";
 import { sha256Base64Url } from "../src/marketplace/auth";
 import { CATALOGUE_KEY, listingKey, MarketplaceSnapshots } from "../src/marketplace/snapshots";
 import { MarketplaceStore } from "../src/marketplace/store";
-import { BADGES, SECTIONS } from "../src/profiles/policy";
+import { sha256 } from "../src/marketplace/uploads";
+import { BADGES, MAX_SKIN_BYTES, MAX_WS_SKIN_BASE64, MAX_WS_SKIN_BYTES, SECTIONS } from "../src/profiles/policy";
 import { ProfileStore } from "../src/profiles/store";
-import { validatorFor } from "../src/protocol";
+import { MAX_FRAME_BYTES, validatorFor } from "../src/protocol";
+import { pngChunk, pngIcon } from "./component-fixtures";
 import { hub, installFakeIssuer, login, type Client } from "./helpers";
 
 const SITE = "https://site.test";
@@ -36,7 +38,8 @@ const publicRead = (handle: string) => exports.default.fetch(`https://api.test/v
 
 const EDIT = { published: true, bio: "Bridging since 2016", banner: "stars", color: "tide", showcase: [bunny.id],
   visible: ["character", "showcase", "badges", "member_since", "players_list"] };
-interface Mine { handle: string | null; saved: boolean; profile: typeof EDIT; public: Record<string, unknown> | null; hidden_reason: string | null; badges: string[]; handle_change_at: string | null }
+interface Mine { handle: string | null; saved: boolean; profile: typeof EDIT; public: Record<string, unknown> | null; hidden_reason: string | null; badges: string[]; handle_change_at: string | null;
+  skin: { url: string; slim: boolean; source: "upload" | "client" } | null }
 
 interface Report { id: number; account_id: string; reporter: string | null; reporter_name: string | null; status: string; reason: string; handle: string; bio: string; details: string }
 
@@ -55,7 +58,7 @@ async function account(o: { email?: string; handle?: string; xuid?: string; role
       else requestHeaders.set(name, value);
     }
     return exports.default.fetch(`https://api.test/v1${path}`, { method: "POST", headers: requestHeaders,
-      body: body === undefined ? undefined : JSON.stringify(body) });
+      body: body instanceof Uint8Array ? body : body === undefined ? undefined : JSON.stringify(body) });
   };
   const { account: { id } } = await (await get("/me")).json() as { account: { id: string } };
   if (o.xuid) await sql("INSERT INTO xbox_links (xuid, account_id, gamertag, linked_at) VALUES (?, ?, ?, 0)", o.xuid, id, `Private Tag ${serial}`);
@@ -63,6 +66,8 @@ async function account(o: { email?: string; handle?: string; xuid?: string; role
   if (o.handle) expect((await post("/me/profile/username", { username: o.handle })).status).toBe(200);
   const mine = async () => await (await get("/me/profile")).json() as Mine;
   return { id, get, post, mine, caller: { session, csrf },
+    upload: (bytes: Uint8Array, query = "", extra: Record<string, string | null> = {}) =>
+      post("/me/profile/skin" + query, bytes, { "Content-Type": "image/png", ...extra }),
     save: (edit: object = {}) => post("/me/profile", { ...EDIT, ...edit }) };
 }
 async function game(xuid: string, visible = true, xname = "Secret Gamertag") {
@@ -215,6 +220,8 @@ describe("publishing", () => {
       [player, "/me/profile", EDIT],
       [player, "/me/profile/username", { username: "OtherOriginName" }],
       [player, "/me/profile/delete", undefined],
+      [player, "/me/profile/skin", pngIcon(64, 64)],
+      [player, "/me/profile/skin/delete", undefined],
       [moderator, "/me/username", { username: "OriginStaff" }],
       [moderator, "/me/xbox/link-code", undefined],
       [moderator, "/profiles/OriginPlayer/reports", { reason: "spam" }],
@@ -624,6 +631,254 @@ describe("badges", () => {
     expect((await staff.post("/staff/roles", { action: "revoke", id: membership!.id, reason: "Badge test" })).status).toBe(200);
     await sql("UPDATE accounts SET role = 'player' WHERE id = ?", player.id);
     expect(await badges()).toEqual(["early_adopter"]);
+  });
+});
+
+describe("profile skins", () => {
+  const frame = (bytes: Uint8Array, slim = true) => ({ type: "profile_skin", png_base64: btoa(String.fromCharCode(...bytes)), slim });
+  const editorSkin = validatorFor("ProfileEditorSkin");
+  const remove = "/me/profile/skin/delete";
+
+  it("stores each supported size, including the HTTP byte limit, and replaces the private preview", async () => {
+    const player = await account();
+    expect((await player.mine()).skin).toBeNull();
+    let previous: string | undefined;
+    for (const [width, height, query, slim] of [[64, 64, "", false], [64, 32, "?slim=1", true], [128, 128, "?slim=true", true],
+      [64, 32, "?slim=0", false], [64, 64, "?slim=false", false]] as const) {
+      const bytes = pngIcon(width, height, 11, query ? undefined : MAX_SKIN_BYTES);
+      const hash = await sha256(bytes);
+      const response = await player.upload(bytes, query, { "Content-Type": "image/png; charset=binary" });
+      expect(response.status).toBe(200);
+      const mine = await response.json() as Mine;
+      expect(mine).toEqual(await player.mine());
+      expect(mine.skin).toEqual({ url: `/v1/me/profile/skin/${hash}`, slim, source: "upload" });
+      expect(editorSkin.validate(mine.skin).errors).toEqual([]);
+      expect((await env.MOD_FILES.head(`skins/${hash}`))?.httpMetadata?.contentType).toBe("image/png");
+      if (previous) expect((await player.get(previous)).status).toBe(404);
+      previous = `/me/profile/skin/${hash}`;
+      expect(new Uint8Array(await (await player.get(previous)).arrayBuffer())).toEqual(bytes);
+    }
+  });
+
+  it("refuses invalid or oversized PNGs, media types and model flags before storage", async () => {
+    const player = await account(), png = pngIcon(64, 64);
+    const versions = async () => (await env.MOD_FILES.list({ prefix: "skins/" })).objects.map(object => object.version);
+    const before = await versions();
+    const animated = new Uint8Array([...png.slice(0, 33), ...pngChunk("acTL", new Uint8Array(8)), ...png.slice(33)]);
+    const damaged = png.slice();
+    damaged[30] = damaged[30]! ^ 1;
+    for (const bytes of [new Uint8Array(), new Uint8Array([1, 2]), pngIcon(32, 32), pngIcon(128, 64), pngIcon(256, 256),
+      animated, damaged, new Uint8Array([...png, 0])]) expect((await player.upload(bytes)).status).toBe(400);
+    expect((await player.upload(pngIcon(64, 64, 0, MAX_SKIN_BYTES + 1))).status).toBe(413);
+    for (const value of ["", "yes", "2"]) expect((await player.upload(png, "?slim=" + value)).status).toBe(400);
+    expect((await player.upload(png, "", { "Content-Type": "image/jpeg" })).status).toBe(400);
+    expect((await player.mine()).skin).toBeNull();
+    expect(await versions()).toEqual(before);
+  });
+
+  it("charges authenticated writers before R2 and permits suspended owners to delete", async () => {
+    const player = await account(), png = pngIcon(64, 64, 22);
+    const writes = vi.spyOn(env.MOD_FILES, "put");
+    try {
+      for (const [headers, status] of [[{ Cookie: null }, 401], [{ Cookie: "__Host-cinnabar_session=expired" }, 401],
+        [{ "X-Cinnabar-CSRF": null }, 403], [{ Origin: "https://other.test" }, 403]] as const) {
+        expect((await player.upload(png, "", headers)).status).toBe(status);
+        expect((await player.post(remove, undefined, headers)).status).toBe(status);
+      }
+      await sql("UPDATE accounts SET suspended = 1 WHERE id = ?", player.id);
+      expect((await player.upload(png)).status).toBe(403);
+      const limited = await account();
+      for (let i = 0; i < 20; i++) expect((await limited.save({ published: false })).status).toBe(200);
+      expect((await limited.upload(png)).status).toBe(429);
+      expect((await limited.post(remove)).status).toBe(429);
+      expect(writes).not.toHaveBeenCalled();
+      await sql("UPDATE accounts SET suspended = 0 WHERE id = ?", player.id);
+      expect((await player.upload(png)).status).toBe(200);
+      expect(writes).toHaveBeenCalledOnce();
+      await sql("UPDATE accounts SET suspended = 1 WHERE id = ?", player.id);
+      expect(await (await player.post(remove)).json()).toMatchObject({ skin: null });
+      expect((await player.mine()).skin).toBeNull();
+    } finally { writes.mockRestore(); }
+  });
+
+  it("rechecks public character visibility on each read and reserves the preview for its owner", async () => {
+    const player = await account({ handle: "SkinOwner" }), other = await account({ role: "admin" });
+    const png = pngIcon(64, 64, 33), hash = await sha256(png);
+    const path = `/profiles/skins/${hash}`, preview = `/me/profile/skin/${hash}`;
+    const status = async () => (await other.get(path)).status;
+    expect((await player.upload(png, "?slim=true")).status).toBe(200);
+    expect(await status()).toBe(404);
+    expect((await other.get(preview)).status).toBe(404);
+    expect((await exports.default.fetch("https://api.test/v1" + preview)).status).toBe(401);
+    const owner = await player.get(preview);
+    expect(owner.headers.get("Access-Control-Allow-Origin")).toBe(SITE);
+    expect(owner.headers.get("Access-Control-Allow-Credentials")).toBe("true");
+    const saved = await (await player.save()).json() as Mine;
+    const page = await (await publicRead("SkinOwner")).json();
+    expect(page).toEqual(saved.public);
+    expect(publicProfile.validate(page).errors).toEqual([]);
+    expect(saved.public?.skin).toEqual({ url: "/v1" + path, slim: true });
+    const texture = await other.get(path);
+    expect(texture.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(texture.headers.get("Access-Control-Allow-Credentials")).toBeNull();
+    for (const response of [owner, texture]) {
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Content-Type")).toBe("image/png");
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(response.headers.get("Content-Security-Policy")).toBe("default-src 'none'; sandbox");
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(png);
+    }
+    for (const method of ["HEAD", "OPTIONS"]) {
+      const response = await exports.default.fetch("https://api.test/v1" + path, { method, headers: { Origin: "https://other.test" } });
+      expect(response.status).toBe(method === "OPTIONS" ? 204 : 200);
+      expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
+      expect(response.headers.get("Access-Control-Allow-Methods")).toBe("GET, HEAD, OPTIONS");
+    }
+    await player.save({ published: false });
+    expect(await status()).toBe(404);
+    await player.save({ visible: [] });
+    expect((await player.mine()).public).not.toHaveProperty("skin");
+    expect(await status()).toBe(404);
+    await player.save();
+    expect(await status()).toBe(200);
+    for (const hidden of [true, false]) {
+      expect((await other.post("/staff/profiles/hide", { id: player.id, hidden, reason: "Check visibility" })).status).toBe(200);
+      expect(await status()).toBe(hidden ? 404 : 200);
+    }
+    await sql("UPDATE accounts SET suspended = 1 WHERE id = ?", player.id);
+    expect(await status()).toBe(404);
+    await sql("UPDATE accounts SET suspended = 0 WHERE id = ?", player.id);
+    expect(await status()).toBe(200);
+    expect(await (await player.post("/me/profile/delete")).json()).toMatchObject({ skin: null });
+    expect(await status()).toBe(404);
+    expect((await player.get(preview)).status).toBe(404);
+  });
+
+  it("serves a shared digest only while a public character references it and its bytes exist", async () => {
+    const first = await account({ handle: "SharedOne" }), second = await account({ handle: "SharedTwo" });
+    const png = pngIcon(128, 128, 34), hash = await sha256(png);
+    const read = async () => (await publicRead("skins/" + hash)).status;
+    for (const player of [first, second]) { await player.upload(png); await player.save(); }
+    await first.save({ published: false });
+    expect(await read()).toBe(200);
+    await second.post(remove);
+    expect(await read()).toBe(404);
+    await first.save();
+    expect(await read()).toBe(200);
+    await env.MOD_FILES.delete("skins/" + hash);
+    expect(await read()).toBe(404);
+    expect((await first.get("/me/profile/skin/" + hash)).status).toBe(404);
+  });
+
+  it("keeps credentialed report preflights for a player named skins", async () => {
+    const response = await exports.default.fetch("https://api.test/v1/profiles/skins/reports", {
+      method: "OPTIONS", headers: { Origin: SITE, "Access-Control-Request-Method": "POST" },
+    });
+    expect(response.headers.get("Access-Control-Allow-Origin")).toBe(SITE);
+    expect(response.headers.get("Access-Control-Allow-Methods")).toContain("POST");
+    expect(response.headers.get("Access-Control-Allow-Credentials")).toBe("true");
+  });
+
+  it("discards a pending client write after the owner deletes the skin or chooses a website upload", async () => {
+    const xuid = "2535400000071406", player = await account({ handle: "SkinRace", xuid });
+    await player.save();
+    await runInDurableObject(hub(), async (_, state) => {
+      const storage = state.storage.sql, market = new MarketplaceStore(storage, new Set());
+      const profiles = new ProfileStore(storage, market, {
+        owned: () => new Set(), admit: () => ({}), wearable: () => [], wearing: () => null,
+      }, false);
+      const now = Date.now(), upload = { sha256: "a".repeat(64), slim: false };
+      for (const edit of ["delete", upload] as const) {
+        await profiles.syncSkin(player.id, xuid, "b".repeat(64), true, now, async () => {
+          expect(profiles.editSkin(player.caller, edit, now).status).toBe(200);
+          return true;
+        });
+        const mine = profiles.mine(player.caller, now).body as Mine;
+        expect(mine.skin).toEqual(edit === "delete" ? null : { url: "/v1/me/profile/skin/" + upload.sha256, slim: false, source: "upload" });
+      }
+    });
+  });
+
+  it("syncs a visible linked player once per change and clears client skins on opt-out and unlink", async () => {
+    const xuid = "2535400000071401", player = await account({ handle: "SkinSync", xuid }), client = await game(xuid);
+    const bytes = pngIcon(64, 32, 44), hash = await sha256(bytes);
+    await player.save();
+    const send = async (slim: boolean) => {
+      client.send(frame(bytes, slim));
+      await vi.waitFor(async () => expect((await player.mine()).skin).toEqual({ url: "/v1/me/profile/skin/" + hash, slim, source: "client" }));
+    };
+    await send(true);
+    expect((await player.mine()).public?.skin).toEqual({ url: "/v1/profiles/skins/" + hash, slim: true });
+    const version = async () => (await env.MOD_FILES.head("skins/" + hash))!.version;
+    const edits = () => sql("SELECT * FROM profile_edits WHERE account_id = ?", player.id);
+    const before = [await version(), await edits()];
+    client.send(frame(bytes));
+    await settled(client);
+    expect([await version(), await edits()]).toEqual(before);
+    await send(false);
+    await player.save({ visible: [] });
+    expect((await player.mine()).skin).toBeNull();
+    await player.save({ published: false });
+    await send(true);
+    expect((await player.post("/me/xbox/unlink")).status).toBe(204);
+    expect((await player.mine()).skin).toBeNull();
+  });
+
+  it("silently ignores ineligible clients and preserves manual uploads through Xbox unlink", async () => {
+    const xuid = "2535400000071402", player = await account({ handle: "SkinChoice", xuid });
+    const client = await game(xuid), hidden = await game(xuid, false), unlinked = await game("2535400000071403");
+    const png = pngIcon(64, 64, 55), hash = await sha256(png);
+    const ignored = async (socket: Client) => {
+      socket.send(frame(new Uint8Array([1])));
+      socket.send(frame(png));
+      expect((await settled(socket)).type).toBe("lookup_result");
+      expect(await env.MOD_FILES.head("skins/" + hash)).toBeNull();
+    };
+    await ignored(client);
+    await player.save({ visible: [] });
+    await ignored(client);
+    await player.save();
+    await ignored(hidden);
+    await ignored(unlinked);
+    await sql("UPDATE accounts SET suspended = 1 WHERE id = ?", player.id);
+    await ignored(client);
+    await sql("UPDATE accounts SET suspended = 0 WHERE id = ?", player.id);
+    const manual = (await (await player.upload(pngIcon(64, 32, 56))).json() as Mine).skin;
+    expect(manual?.source).toBe("upload");
+    await ignored(client);
+    expect((await player.post("/me/xbox/unlink")).status).toBe(204);
+    expect((await player.mine()).skin).toEqual(manual);
+  });
+
+  it("rejects malformed and oversized client payloads without closing the socket, then accepts 10 KiB", async () => {
+    const xuid = "2535400000071404", player = await account({ handle: "SkinLimits", xuid }), client = await game(xuid);
+    await player.save();
+    const valid = frame(pngIcon(64, 64, 66, MAX_WS_SKIN_BYTES));
+    const oversized = { ...valid, png_base64: "A".repeat(MAX_WS_SKIN_BASE64 + 1) };
+    expect(JSON.stringify(oversized).length).toBeLessThan(MAX_FRAME_BYTES);
+    const validator = validatorFor("ClientMessage");
+    expect(validator.validate(valid).valid).toBe(true);
+    expect(validator.validate(oversized).valid).toBe(false);
+    expect(validator.validate({ ...valid, xuid }).valid).toBe(false);
+    for (const message of [frame(pngIcon(32, 32)), { ...valid, png_base64: "!!!" }, { ...valid, png_base64: " " + valid.png_base64 },
+      frame(pngIcon(64, 64, 66, MAX_WS_SKIN_BYTES + 1)), oversized]) {
+      client.send(message);
+      expect(await client.next()).toEqual({ type: "error", code: "invalid_skin" });
+    }
+    expect((await player.mine()).skin).toBeNull();
+    client.send(valid);
+    await vi.waitFor(async () => expect((await player.mine()).skin?.source).toBe("client"));
+  });
+
+  it("applies the shared edit limit before a client write", async () => {
+    const xuid = "2535400000071405", player = await account({ handle: "SkinBudget", xuid }), client = await game(xuid);
+    for (let i = 0; i < 20; i++) expect((await player.save()).status).toBe(200);
+    const png = pngIcon(64, 64, 77);
+    client.send(frame(png));
+    expect((await settled(client)).type).toBe("lookup_result");
+    expect((await player.mine()).skin).toBeNull();
+    expect(await env.MOD_FILES.head("skins/" + await sha256(png))).toBeNull();
   });
 });
 

@@ -131,7 +131,7 @@ export type ServerMessage =
     | { ok: false; error: "invalid" | "expired" | "already_linked" | "rate_limited" }))
   | { type: "mod_library"; mods: ModLibraryEntry[] }
   | ({ type: "setup_result"; id: number } & ({ ok: true; saved?: string; setups: SetupSummary[] } | { ok: false; error: SetupError }))
-  | { type: "error"; code: "unauthorized" | "invalid_loadout" }
+  | { type: "error"; code: "unauthorized" | "invalid_loadout" | "invalid_skin" }
   | { type: "error"; code: "rate_limited"; id: number }
   | { type: "lookup_result"; id: number; cinnabar: string[]; cinnabar_uuids?: string[];
       contributors?: string[]; unverified?: string[]; profiles?: { id: string; handle: string }[] }
@@ -148,6 +148,7 @@ interface ClientMessages {
   lookup: Lookup;
   emote_state: EmoteState;
   loadout: LoadoutState;
+  profile_skin: { type: "profile_skin"; png_base64: string; slim: boolean };
   setup_save: { type: "setup_save"; id: number; setup_id?: string; document: unknown };
   setup_delete: { type: "setup_delete"; id: number; setup_id: string };
   setup_list: { type: "setup_list"; id: number };
@@ -157,6 +158,7 @@ export type ClientMessage = ClientMessages[keyof ClientMessages];
 const defNames = {
   server_play: "ServerPlay", account_link: "AccountLink", hello: "Hello", proof: "Proof", visibility: "Visibility",
   lookup: "Lookup", emote_state: "EmoteState", loadout: "LoadoutState", mod_library_remove: "ModLibraryRemove",
+  profile_skin: "ProfileSkin",
   // Validate the document at publication so bad content gets an invalid result without closing the socket.
   setup_save: "SetupSaveEnvelope", setup_delete: "SetupDelete", setup_list: "SetupList",
 } as const satisfies Record<keyof ClientMessages, string>;
@@ -177,7 +179,7 @@ const channelValidator = validatorFor("Channel");
 
 /** Result of decoding one inbound text frame. */
 export type Decoded =
-  { kind: "message"; message: ClientMessage } | { kind: "unknown" } | { kind: "malformed" } | { kind: "invalid" };
+  { kind: "message"; message: ClientMessage } | { kind: "unknown" } | { kind: "malformed" } | { kind: "invalid"; skin?: boolean };
 
 /**
  * Decodes a text frame: `malformed` when it isn't a JSON object with a string `type`, `unknown` for types
@@ -194,7 +196,9 @@ export function decodeClientMessage(text: string): Decoded {
   const type = (value as { type?: unknown }).type;
   if (typeof type !== "string") return { kind: "malformed" };
   if (!Object.hasOwn(clientValidators, type)) return { kind: "unknown" };
-  if (!clientValidators[type as keyof ClientMessages].validate(value).valid) return { kind: "invalid" };
+  if (!clientValidators[type as keyof ClientMessages].validate(value).valid) {
+    return type === "profile_skin" ? { kind: "invalid", skin: true } : { kind: "invalid" };
+  }
   if (type === "lookup" || type === "emote_state") {
     const lookup = value as Lookup;
     if ((lookup.xuids?.length ?? 0) + (lookup.uuids?.length ?? 0) > SERVER_PARAMETERS.lookup_batch_max) {
