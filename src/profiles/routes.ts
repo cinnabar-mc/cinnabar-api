@@ -69,9 +69,10 @@ profileRoutes.post("/me/profile/skin", c => signedIn(c, async who => {
   if (error) return { status: 400, body: { error } };
   const admitted = await ask(c, { ...who, op: "skin", edit: "admit" });
   if (admitted.status !== 200) return admitted;
+  const { token } = admitted.body as { token: number };
   const hash = await sha256(bytes);
   await c.env.MOD_FILES.put(`skins/${hash}`, bytes, { httpMetadata: { contentType: "image/png" } });
-  return ask(c, { ...who, op: "skin", edit: { sha256: hash, slim: slim === "true" || slim === "1" } });
+  return ask(c, { ...who, op: "skin", edit: { sha256: hash, slim: slim === "true" || slim === "1", token } });
 }));
 profileRoutes.post("/me/profile/skin/delete", c => forward(c, { op: "skin", edit: "delete" }));
 profileRoutes.get("/me/profile/skin/:sha256", async c => {

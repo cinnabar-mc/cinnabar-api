@@ -788,15 +788,29 @@ describe("profile skins", () => {
       const profiles = new ProfileStore(storage, market, {
         owned: () => new Set(), admit: () => ({}), wearable: () => [], wearing: () => null,
       }, false);
-      const now = Date.now(), upload = { sha256: "a".repeat(64), slim: false };
-      for (const edit of ["delete", upload] as const) {
+      const now = Date.now(), sha256Hex = "a".repeat(64);
+      for (const mode of ["delete", "upload"] as const) {
         await profiles.syncSkin(player.id, xuid, "b".repeat(64), true, now, async () => {
-          expect(profiles.editSkin(player.caller, edit, now).status).toBe(200);
+          if (mode === "delete") {
+            expect(profiles.editSkin(player.caller, "delete", now).status).toBe(200);
+          } else {
+            const admitted = profiles.editSkin(player.caller, "admit", now);
+            expect(admitted.status).toBe(200);
+            const { token } = admitted.body as { token: number };
+            expect(profiles.editSkin(player.caller, { sha256: sha256Hex, slim: false, token }, now).status).toBe(200);
+          }
           return true;
         });
         const mine = profiles.mine(player.caller, now).body as Mine;
-        expect(mine.skin).toEqual(edit === "delete" ? null : { url: "/v1/me/profile/skin/" + upload.sha256, slim: false, source: "upload" });
+        expect(mine.skin).toEqual(mode === "delete" ? null : { url: "/v1/me/profile/skin/" + sha256Hex, slim: false, source: "upload" });
       }
+      // Deleting while an HTTP upload is in flight discards the stale upload instead of resurrecting it.
+      const admitted = profiles.editSkin(player.caller, "admit", now);
+      expect(admitted.status).toBe(200);
+      const { token } = admitted.body as { token: number };
+      expect(profiles.editSkin(player.caller, "delete", now).status).toBe(200);
+      expect(profiles.editSkin(player.caller, { sha256: "c".repeat(64), slim: true, token }, now).status).toBe(200);
+      expect((profiles.mine(player.caller, now).body as Mine).skin).toBeNull();
     });
   });
 

@@ -390,7 +390,7 @@ export class MarketplaceStore {
     migrate(19,
       `CREATE TABLE IF NOT EXISTS profile_skins (account_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL,
         slim INTEGER NOT NULL DEFAULT 0, source_xuid TEXT, updated_at INTEGER NOT NULL)`,
-      "CREATE INDEX IF NOT EXISTS profile_skins_sha256 ON profile_skins (sha256)");
+      "CREATE INDEX IF NOT EXISTS profile_skins_sha256 ON profile_skins (sha256, account_id)");
   }
 
   /** The version already committed from exactly this official release, or null. */

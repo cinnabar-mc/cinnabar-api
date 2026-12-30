@@ -11,7 +11,7 @@ const REPORT_PAGE = 200;
 type Slots = Record<string, string | null>;
 type Owned = ReadonlySet<string>;
 type SkinRow = { sha256: string; slim: number; source_xuid: string | null };
-type SkinEdit = "admit" | "delete" | { sha256: string; slim: boolean };
+type SkinEdit = "admit" | "delete" | { sha256: string; slim: boolean; token: number };
 
 /** What the Hub knows about an account's cosmetics. A null XUID is an account with no linked Xbox. */
 export interface Wardrobe {
@@ -49,8 +49,9 @@ export type ProfileResult = MarketResult & { renamed?: boolean; next?: string };
 export class ProfileStore {
   /** Handles linked from in-game player lists by XUID, kept until a profile or identity changes so lookups read no storage. */
   private listed?: { identities: number; handles: Map<string, string> };
-  /** A later edit or unlink invalidates a client write while its object is in flight. */
-  private readonly syncing = new Map<string, { hash: string; slim: boolean }>();
+/** A later edit or unlink invalidates a client or HTTP skin write while its object is in flight. */
+  private readonly syncing = new Map<string, { hash: string; slim: boolean; token?: number }>();
+  private uploadSeq = 0;
 
   constructor(private readonly sql: SqlStorage, private readonly market: MarketplaceStore, private readonly wardrobe: Wardrobe,
     private readonly publicByDefault: boolean) {}
@@ -177,9 +178,12 @@ export class ProfileStore {
 
   /** A shared digest is public while at least one eligible page displays it. */
   skinPublic(hash: string): boolean {
-    for (const subject of this.subjects("a.id IN (SELECT account_id FROM profile_skins WHERE sha256 = ?)", hash)) {
-      const page = this.shown(subject);
-      if (page && sections(page.profile).has("character")) return true;
+    const rows = this.sql.exec<{ username: string | null; visible: string }>(`SELECT a.username, p.visible
+      FROM profile_skins s JOIN accounts a ON a.id = s.account_id JOIN profiles p ON p.account_id = s.account_id
+      LEFT JOIN profile_blocks b ON b.account_id = s.account_id
+      WHERE s.sha256 = ? AND p.published = 1 AND a.suspended = 0 AND b.account_id IS NULL`, hash);
+    for (const row of rows) {
+      if (validUsername(row.username) && sections(row).has("character")) return true;
     }
     return false;
   }
@@ -203,16 +207,20 @@ export class ProfileStore {
     this.sql.exec("DELETE FROM profile_skins WHERE account_id = ?", id);
   }
 
-  /** Charge before storage, then recheck the writer after upload. A suspended owner can still remove the skin. */
+  /** Charge before storage, then recheck the writer and in-flight token after upload. A suspended owner can still remove the skin. */
   editSkin(caller: Caller, edit: SkinEdit, now: number): MarketResult {
     const session = this.market.writer(caller, now);
     if ("status" in session) return session;
     const { id, suspended } = session.account;
     if (suspended && edit !== "delete") return SUSPENDED;
     if (typeof edit === "string" && !this.admitEdit(id, now)) return TOO_MANY_EDITS;
-    if (edit === "admit") return ok({});
+    if (edit === "admit") {
+      const token = ++this.uploadSeq;
+      this.syncing.set(id, { hash: "", slim: false, token });
+      return ok({ token });
+    }
     if (edit === "delete") this.deleteSkin(id);
-    else this.recordSkin(id, edit.sha256, edit.slim, null, now);
+    else if (this.syncing.get(id)?.token === edit.token) this.recordSkin(id, edit.sha256, edit.slim, null, now);
     return this.mine(caller, now);
   }
 
@@ -233,7 +241,7 @@ export class ProfileStore {
       this.syncing.delete(id);
       return;
     }
-    if (!this.admitEdit(id, now)) return;
+    if (!this.admitEdit(id, now, Math.floor(MAX_EDITS / 2))) return;
     const update = { hash, slim };
     this.syncing.set(id, update);
     try {
@@ -270,9 +278,9 @@ export class ProfileStore {
   }
 
   /** Spends one of the account's edits, shared by saving and deleting. */
-  private admitEdit(accountId: string, now: number): boolean {
+  private admitEdit(accountId: string, now: number, limit = MAX_EDITS): boolean {
     this.sql.exec("DELETE FROM profile_edits WHERE at <= ?", now - EDIT_WINDOW_MS);
-    if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM profile_edits WHERE account_id = ?", accountId).one().n >= MAX_EDITS) return false;
+    if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM profile_edits WHERE account_id = ?", accountId).one().n >= limit) return false;
     this.sql.exec("INSERT INTO profile_edits (account_id, at) VALUES (?, ?)", accountId, now);
     return true;
   }

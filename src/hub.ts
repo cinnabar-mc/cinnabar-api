@@ -647,7 +647,11 @@ export class Hub extends DurableObject<Env> {
     };
     if (!visible()) return;
     await this.profiles.syncSkin(target.id, state.xuid, hash, msg.slim, Date.now(), async () => {
-      await this.env.MOD_FILES.put(`skins/${hash}`, bytes, { httpMetadata: { contentType: "image/png" } });
+      try {
+        await this.env.MOD_FILES.put(`skins/${hash}`, bytes, { httpMetadata: { contentType: "image/png" } });
+      } catch {
+        return false;
+      }
       return visible();
     });
   }
