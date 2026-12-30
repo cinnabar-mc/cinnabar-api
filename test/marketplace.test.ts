@@ -1656,19 +1656,23 @@ describe("admin role dashboard", () => {
     expect(await (await mod.get("/staff/audit")).text()).not.toContain("Media retired");
   });
 
-  it("refreshes partner ownership live and strips the revoked item from nearby loadouts", async () => {
+  it("refreshes partner ownership live and strips revoked cosmetics and emotes from nearby viewers", async () => {
     const item = { ...catalog.items[0]!, id: "fixture:partner", free: false, tags: ["partner"] };
-    await env.COSMETIC_ASSETS.put(CATALOG_KEY, JSON.stringify({ ...catalog, version: catalog.version + 1, items: [...catalog.items, item] }));
+    const emote = { ...catalog.emotes[0]!, id: "fixture:partner_dance", free: false, tags: ["partner"] };
+    await env.COSMETIC_ASSETS.put(CATALOG_KEY, JSON.stringify({
+      ...catalog, version: catalog.version + 1, items: [...catalog.items, item], emotes: [...catalog.emotes, emote],
+    }));
     try {
       const owner = await signIn(OWNER, "OreKeeper");
       await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
-      const xuid = "99031", watcher = "99032";
+      const xuid = "99031", watcher = "99032", lateWatcher = "99033";
       const { client } = await login({ xuid, xname: "Media Star" });
       const { client: peer } = await login({ xuid: watcher });
-      open.push(client, peer);
+      const { client: late } = await login({ xuid: lateWatcher });
+      open.push(client, peer, late);
       expect(await peer.lookup([xuid], 1)).toEqual({ type: "lookup_result", id: 1, cinnabar: [xuid] });
       expect((await owner.post(path, { kind: "partner", action: "grant", gamertag: "Media Star", reason: "Welcome" })).status).toBe(200);
-      expect(await next(client, "grant")).toEqual({ type: "cosmetic_ownership", owned_cosmetics: [item.id] });
+      expect(await next(client, "grant")).toEqual({ type: "cosmetic_ownership", owned_cosmetics: [item.id, emote.id] });
       expect(await peer.lookup([xuid], 2)).toMatchObject({ partners: [xuid] });
       const reads = await runInDurableObject(hub(), (_: Hub, state) => {
         const exec = vi.spyOn(state.storage.sql, "exec");
@@ -1676,16 +1680,20 @@ describe("admin role dashboard", () => {
       });
       expect(await peer.lookup([xuid], 5)).toMatchObject({ partners: [xuid] });
       expect(reads()).toBe(0);
-      client.send({ type: "emote_state", emote_id: null, elapsed_ms: 0, xuids: [watcher] });
+      client.send({ type: "emote_state", emote_id: emote.id, elapsed_ms: 0, xuids: [watcher, lateWatcher] });
       const slots = { [item.slot]: item.id };
       client.send({ type: "loadout", revision: 1, slots });
       await client.lookup([], 3);
       peer.send({ type: "emote_state", emote_id: null, elapsed_ms: 0, xuids: [xuid] });
+      expect(await next(peer, "dancing")).toMatchObject({ type: "emote", emote_id: emote.id });
       expect(await next(peer, "equipped")).toMatchObject({ type: "loadout", slots });
       const id = (await roster(owner)).find(row => row.xuid === xuid)!.partner_id;
       expect((await owner.post(path, { kind: "partner", action: "revoke", id, reason: "Retired" })).status).toBe(200);
       expect(await next(client, "revoke")).toEqual({ type: "cosmetic_ownership", owned_cosmetics: [] });
+      expect(await next(peer, "emote stopped")).toMatchObject({ type: "emote", emote_id: null });
       expect((await next(peer, "withdrawn")).slots).toEqual({});
+      late.send({ type: "emote_state", emote_id: null, elapsed_ms: 0, xuids: [xuid] });
+      expect((await next(late, "late loadout only")).type).toBe("loadout");
       expect(await peer.lookup([xuid], 4)).toEqual({ type: "lookup_result", id: 4, cinnabar: [xuid] });
     } finally {
       await env.COSMETIC_ASSETS.delete(CATALOG_KEY);

@@ -1262,15 +1262,20 @@ export class MarketplaceStore {
     if (!managesStaff(staff)) return fail(403, DASHBOARD_ONLY);
     const emails = [...this.owners];
     const rows = this.sql.exec<Omit<RoleRow, "role"> & { role: string; email: string; email_verified: number }>(`
-      WITH members AS (
+      SELECT a.id AS account_id, a.username, a.role, a.email, a.email_verified, x.xuid,
+        COALESCE(c.gamertag, p.gamertag, x.gamertag) AS gamertag, c.id AS contributor_id, p.id AS partner_id
+      FROM accounts a LEFT JOIN xbox_links x ON x.account_id = a.id
+      LEFT JOIN contributors c ON c.xuid = x.xuid
+      LEFT JOIN partners p ON p.xuid = x.xuid
+      WHERE c.id IS NOT NULL OR p.id IS NOT NULL OR a.role = 'admin'
+      ${emails.length ? `OR (a.email_verified = 1 AND a.email IN (${emails.map(() => "?").join(",")}))` : ""}
+      UNION ALL
+      SELECT NULL, NULL, '', '', 0, m.xuid, m.gamertag, m.contributor_id, m.partner_id
+      FROM (
         SELECT xuid, COALESCE(c.gamertag, p.gamertag) AS gamertag, c.id AS contributor_id, p.id AS partner_id
         FROM contributors c FULL JOIN partners p USING (xuid)
-      )
-      SELECT a.id AS account_id, a.username, a.role, a.email, a.email_verified, xuid,
-        COALESCE(m.gamertag, x.gamertag) AS gamertag, m.contributor_id, m.partner_id
-      FROM accounts a LEFT JOIN xbox_links x ON x.account_id = a.id FULL JOIN members m USING (xuid)
-      WHERE m.xuid IS NOT NULL OR a.role = 'admin'
-      ${emails.length ? `OR (a.email_verified = 1 AND a.email IN (${emails.map(() => "?").join(",")}))` : ""}`,
+      ) m
+      WHERE NOT EXISTS (SELECT 1 FROM xbox_links x WHERE x.xuid = m.xuid)`,
       ...emails).toArray();
     return ok(rows.map(({ email, email_verified, role, ...row }): RoleRow => ({
       ...row, role: row.account_id ? this.accountRole({ email, email_verified, role }) : null,

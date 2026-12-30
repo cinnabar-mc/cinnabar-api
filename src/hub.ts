@@ -1024,11 +1024,18 @@ export class Hub extends DurableObject<Env> {
     this.entitlements.delete(xuid);
     const items = this.ownedCosmetics(xuid);
     if (!force && previous?.size === items.length && items.every(id => previous.has(id))) return items;
+    const now = Date.now();
     for (const ws of this.byXuid.get(xuid) ?? []) {
-      if (this.sessions.get(ws)?.stage !== "ready") continue;
-      send(ws, { type: "cosmetic_ownership", owned_cosmetics: items });
       const state = this.sessions.get(ws);
-      if (state?.stage === "ready") this.broadcastLoadout(state);
+      if (state?.stage !== "ready") continue;
+      send(ws, { type: "cosmetic_ownership", owned_cosmetics: items });
+      if (state.emote && !this.mayPlay(xuid, state.emote.id)) {
+        const next = { ...state, emote: undefined };
+        this.save(ws, next);
+        this.broadcastEmote(next, now);
+      }
+      const current = this.sessions.get(ws);
+      if (current?.stage === "ready") this.broadcastLoadout(current);
     }
     return items;
   }
