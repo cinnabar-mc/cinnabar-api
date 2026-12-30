@@ -140,7 +140,7 @@
         },
         "mod_api_revisions": {
           "type": "array",
-          "maxItems": 32,
+          "maxItems": 256,
           "items": {
             "$ref": "#/$defs/GitRevision"
           }
@@ -252,6 +252,11 @@
           "description": "Unpadded base64url of the 96-byte raw r||s ES384 signature over \"cinnabar-api/v1/auth:\" + nonce.",
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{128}$"
+        },
+        "release_proof": {
+          "description": "Unpadded base64url HMAC-SHA256 of \"cinnabar-api/v1/release:\" + nonce, keyed by the text release CI stamped into this client_build. Builds from source omit it. A missing or wrong value never fails the sign-in.",
+          "type": "string",
+          "maxLength": 128
         }
       }
     },
@@ -441,7 +446,7 @@
       }
     },
     "LookupResult": {
-      "description": "Each array contains only matches from the corresponding request array. cinnabar_uuids may be omitted when no UUID array was requested.",
+      "description": "Each array contains only matches from the corresponding request array. cinnabar_uuids may be omitted when no UUID array was requested. contributors repeats the matches that belong to contributors. unverified repeats the matches connected with a client build that did not prove it came from the project's release CI. profiles names the matches whose public profiles can be opened from the player list. Each optional array can be omitted when empty.",
       "type": "object",
       "required": [
         "type",
@@ -467,6 +472,62 @@
           "maxItems": 128,
           "items": {
             "$ref": "#/$defs/Uuid"
+          }
+        },
+        "contributors": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Xuid"
+              },
+              {
+                "$ref": "#/$defs/Uuid"
+              }
+            ]
+          }
+        },
+        "unverified": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Xuid"
+              },
+              {
+                "$ref": "#/$defs/Uuid"
+              }
+            ]
+          }
+        },
+        "profiles": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "handle"
+            ],
+            "properties": {
+              "id": {
+                "description": "The matching XUID or UUID, as requested.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Xuid"
+                  },
+                  {
+                    "$ref": "#/$defs/Uuid"
+                  }
+                ]
+              },
+              "handle": {
+                "$ref": "#/$defs/ProfileHandle"
+              }
+            }
           }
         }
       }
@@ -578,14 +639,20 @@
       "type": "string",
       "maxLength": 48,
       "pattern": "^([a-z0-9_.-]+:)?[a-z0-9_.-]+$",
-      "description": "Known slots are head, back, face, body, pet and aura. Receivers ignore unknown slots.",
+      "description": "Receivers ignore unknown slots. Cloth capes can use their own equipment slot.",
+      "x-cloth-cape": {
+        "tag": "cloth_cape",
+        "legacy_slot": "back",
+        "equipment_slot": "cape"
+      },
       "x-known-slots": [
         "head",
         "back",
         "face",
         "body",
         "pet",
-        "aura"
+        "aura",
+        "cape"
       ]
     },
     "CosmeticItemId": {
@@ -1126,6 +1193,16 @@
             }
           ]
         },
+        "tags": {
+          "type": "array",
+          "maxItems": 16,
+          "description": "Collections that grant a restricted emote, such as contributor. Absent means none.",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
         "display_name": {
           "type": "string",
           "minLength": 1,
@@ -1366,13 +1443,13 @@
         },
         "api_revisions": {
           "type": "string",
-          "maxLength": 1311,
+          "maxLength": 10495,
           "pattern": "^[0-9a-f]{40}(,[0-9a-f]{40})*$"
         }
       }
     },
     "MarketplaceUpdateQuery": {
-      "description": "GET /v1/mods/{slug}/update: full host identity, up to 32 supported stable API revisions, installed stable version and component digest. No compatibility fallback.",
+      "description": "GET /v1/mods/{slug}/update: full host identity, up to 256 supported stable API revisions, installed stable version and component digest. No compatibility fallback.",
       "type": "object",
       "required": [
         "host_revision",
@@ -1996,6 +2073,146 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991
+        }
+      }
+    },
+    "ProfileHandle": {
+      "description": "A Cinnabar username, unique without regard to case. The public page is /@handle on the website.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_]{3,16}$"
+    },
+    "ProfileBanner": {
+      "enum": [
+        "ridge",
+        "crystals",
+        "stars",
+        "waves"
+      ]
+    },
+    "ProfileColor": {
+      "enum": [
+        "cinnabar",
+        "amber",
+        "moss",
+        "tide",
+        "dusk",
+        "slate"
+      ]
+    },
+    "ProfileBadge": {
+      "description": "Derived by the server from roles and records, never from anything a player sends.",
+      "enum": [
+        "developer",
+        "contributor",
+        "verified_creator",
+        "early_adopter"
+      ]
+    },
+    "ProfileSection": {
+      "description": "A part of a published profile its owner can hide. players_list links the profile from the in-game player list while the player is visible.",
+      "enum": [
+        "character",
+        "showcase",
+        "badges",
+        "member_since",
+        "players_list"
+      ]
+    },
+    "ProfileBio": {
+      "description": "One line of plain text, at most 160 code points.",
+      "type": "string",
+      "maxLength": 160
+    },
+    "ProfileShowcase": {
+      "type": "array",
+      "maxItems": 6,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/CosmeticItemId"
+      }
+    },
+    "PublicProfile": {
+      "description": "A published profile. Hidden sections are omitted. id is the owner's Cinnabar account ID, which never changes; the handle can.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "handle",
+        "bio",
+        "banner",
+        "color"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "handle": {
+          "$ref": "#/$defs/ProfileHandle"
+        },
+        "bio": {
+          "$ref": "#/$defs/ProfileBio"
+        },
+        "banner": {
+          "$ref": "#/$defs/ProfileBanner"
+        },
+        "color": {
+          "$ref": "#/$defs/ProfileColor"
+        },
+        "member_since": {
+          "description": "UTC date the Cinnabar account was created.",
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "badges": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/ProfileBadge"
+          }
+        },
+        "character": {
+          "description": "The last outfit worn while visible, limited to cosmetics the player may still wear.",
+          "$ref": "#/$defs/CosmeticSlots"
+        },
+        "showcase": {
+          "$ref": "#/$defs/ProfileShowcase"
+        }
+      }
+    },
+    "ProfileEdit": {
+      "description": "The whole editable profile; every field replaces the stored one.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "published",
+        "bio",
+        "banner",
+        "color",
+        "showcase",
+        "visible"
+      ],
+      "properties": {
+        "published": {
+          "type": "boolean"
+        },
+        "bio": {
+          "$ref": "#/$defs/ProfileBio"
+        },
+        "banner": {
+          "$ref": "#/$defs/ProfileBanner"
+        },
+        "color": {
+          "$ref": "#/$defs/ProfileColor"
+        },
+        "showcase": {
+          "$ref": "#/$defs/ProfileShowcase"
+        },
+        "visible": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/ProfileSection"
+          }
         }
       }
     }

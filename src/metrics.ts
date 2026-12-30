@@ -1,4 +1,4 @@
-type Event = "admission_refused" | "authentication_failed" | "overload_closed" | "lookup"
+type Event = "admission_refused" | "authentication_failed" | "overload_closed" | "lookup" | "release_proven" | "release_unproven"
   | "history_rows_read" | "history_rows_written" | "history_publish_failed" | "cache_failed";
 
 /** Records only fixed labels and counts; telemetry failures never affect application behavior. */

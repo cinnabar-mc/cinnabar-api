@@ -1,5 +1,5 @@
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { IssuerKeys, IssuerUnavailable, canonicalIssuer, decodeBase64, encodeBase64Url, identityUuid } from "../src/identity";
 import { JWKS_REFETCH_INTERVAL_MS } from "../src/protocol";
 import { AUDIENCE, ISSUER, clientKey } from "./helpers";
@@ -55,7 +55,7 @@ function fakeIssuer(initial: object[]) {
     deadlines.push(controller);
     return controller.signal;
   };
-  return { state, deadlines, keys: new IssuerKeys("https://issuer.test", fetcher, refreshDeadline) };
+  return { state, deadlines, fetcher, keys: new IssuerKeys("https://issuer.test", fetcher, refreshDeadline) };
 }
 
 /** Makes an invalid token with a random kid, sufficient to exercise key selection. */
@@ -65,6 +65,57 @@ function unknownToken(): string {
 }
 
 describe("issuer keys", () => {
+  it.each(["success", "error", "stall"] as const)("releases the refresh timer after %s", async (outcome) => {
+    const { state, fetcher } = fakeIssuer([]);
+    state.down = outcome === "error";
+    if (outcome === "stall") state.stall = "body";
+    const keys = new IssuerKeys(ISSUER, fetcher);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pending = keys.verify(unknownToken(), Date.now());
+      expect(vi.getTimerCount()).toBe(1);
+      if (outcome === "stall") {
+        const timedOut = expect(pending).rejects.toThrow("refresh timed out");
+        await vi.advanceTimersByTimeAsync(4_999);
+        expect(vi.getTimerCount()).toBe(1);
+        await vi.advanceTimersByTimeAsync(1);
+        await timedOut;
+      } else if (outcome === "error") {
+        await expect(pending).rejects.toBeInstanceOf(IssuerUnavailable);
+      } else {
+        await expect(pending).resolves.toBeNull();
+        expect(state.jwksFetches).toBe(1);
+      }
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels an unread error response and reports its status", async () => {
+    const cancelled = vi.fn();
+    const fetcher: typeof fetch = async (_input, init) => {
+      const body = new ReadableStream<Uint8Array>({ cancel: cancelled });
+      init?.signal?.addEventListener("abort", () => void body.cancel());
+      return new Response(body, { status: 503 });
+    };
+    const keys = new IssuerKeys(ISSUER, fetcher);
+    await expect(keys.verify(unknownToken(), Date.now())).rejects.toThrow("status 503");
+    expect(cancelled).toHaveBeenCalledOnce();
+  });
+
+  it("propagates a deadline factory error even with cached keys", async () => {
+    const { fetcher } = fakeIssuer([]);
+    const deadline = vi.fn(() => new AbortController().signal);
+    const keys = new IssuerKeys(ISSUER, fetcher, deadline);
+    const now = Date.now();
+    await expect(keys.verify(unknownToken(), now)).resolves.toBeNull();
+    deadline.mockImplementationOnce(() => {
+      throw new Error("deadline setup failed");
+    });
+    await expect(keys.verify(unknownToken(), now + HOUR)).rejects.toThrow("deadline setup failed");
+  });
+
   it("caches the JWKS for an hour", async () => {
     const a = await signer("a");
     const { state, keys } = fakeIssuer([a.jwk]);

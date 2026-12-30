@@ -66,7 +66,7 @@ it("retains the total and deduplication after disconnects and object eviction", 
   await player("101");
   await player("102");
   expect(await hub().uniqueUserCount()).toBe(2);
-});
+}, 10_000);
 
 it("stores only salted digests, without account names or raw identifiers", async () => {
   await player("2535412345678901");

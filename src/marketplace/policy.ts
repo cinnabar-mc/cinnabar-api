@@ -186,9 +186,11 @@ export function slugFrom(text: string): string {
     .replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, 40).replace(/-+$/, "");
 }
 
+export const LISTING_SLUG = /^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])$/;
+
 /** A typed address that was already valid stays exactly as typed, so existing listings keep theirs; anything else is converted. */
 function listingAddress(typed: string, name: string): string {
-  return /^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])$/.test(typed) ? typed : slugFrom(typed || name);
+  return LISTING_SLUG.test(typed) ? typed : slugFrom(typed || name);
 }
 
 /**

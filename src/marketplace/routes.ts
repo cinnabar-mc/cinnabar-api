@@ -1,16 +1,19 @@
 import { Hono, type Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import { publicCache } from "../public-cache";
+import { revalidateCatalog } from "../cosmetics";
+import { count } from "../metrics";
+import { CATALOGUE_KEY, listingKey, pageKey, type ListingSnapshot } from "./snapshots";
+import { REVOCATIONS_KEY } from "./revocations";
 import { hubFor } from "../routing";
 import { downloadModAsset } from "../mod-assets";
 import { MAX_COMPONENT_BYTES, readComponent } from "./component";
-import { clip, malformedText } from "./policy";
+import { LISTING_SLUG, clip, malformedText } from "./policy";
 import { USERNAME_RULES, linkCode, normalizeLinkCode, randomToken, sha256Base64Url } from "./auth";
 import { authorizeUrl, googleIdentity } from "./google";
 import { MAX_RETURN_TO, OAUTH_STATE_MS, openSignIn, sealSignIn } from "./oauth-state";
-import { SESSION_MS, anonymousResult, type Caller, type MarketCall, type MarketResult, type MediaFile } from "./store";
+import { SESSION_MS, SIGNED_OUT, anonymousResult, type Caller, type MarketCall, type MarketResult, type MediaFile } from "./store";
 import { BodyLimitError, MAX_IMAGES, MAX_UPLOAD_BYTES, imageType, readLimited, sha256, storeComponentIcon } from "./uploads";
-import { isMarketplaceUpdateQuery } from "./updates";
+import { isMarketplaceUpdateQuery, selectUpdate } from "./updates";
 import { OFFICIAL_SLUG } from "./official";
 
 const SESSION_COOKIE = "cinnabar_session";
@@ -22,12 +25,9 @@ const MAX_JSON_BYTES = 64 * 1024;
 const SHA256 = /^[0-9a-f]{64}$/;
 /** Keeps stored images inert even if a browser is tricked into rendering one as a document. */
 const IMAGE_CSP = "default-src 'none'; sandbox";
-/** Edge and browser lifetimes of the public catalogue, a missing listing and the signed revocation list. */
-const CATALOGUE_CACHE = "public, max-age=30";
-const MISSING_LISTING_CACHE = "public, max-age=10";
-const REVOCATIONS_CACHE = "public, max-age=60";
+const REVALIDATE = "public, max-age=0, must-revalidate";
 
-type Ctx = Context<{ Bindings: Env }>;
+export type Ctx = Context<{ Bindings: Env }>;
 
 /** The configured website origin, normalised, or null while the marketplace's web access is unconfigured. */
 function siteOrigin(env: Env): string | null {
@@ -60,11 +60,23 @@ async function forward(c: Ctx, request: MarketCall): Promise<Response> {
   return reply(c, await call(c, { ...request, ...(await caller(c)) }));
 }
 
-/** Like `forward`, adding the bounded JSON body; an oversized or malformed body is a 400 carrying `invalid`. */
-async function forwardJson(c: Ctx, invalid: string, request: (body: unknown) => MarketCall): Promise<Response> {
-  const body = await readJson(c);
-  if (body === null) return c.json({ error: invalid }, 400);
-  return forward(c, request(body));
+/** Answers with `send`'s result for the signed-in caller; anyone else is refused before their body or the Hub is touched. */
+export async function signedIn(c: Ctx, send: (who: Caller) => Promise<MarketResult>): Promise<Response> {
+  const who = await caller(c);
+  return reply(c, who.session ? await send(who) : SIGNED_OUT);
+}
+
+/** Like `signedIn`, adding the bounded JSON body; an oversized or malformed body is a 400 carrying `invalid`. */
+export function signedInJson(c: Ctx, invalid: string, send: (who: Caller, body: unknown) => Promise<MarketResult>): Promise<Response> {
+  return signedIn(c, async who => {
+    const body = await readJson(c);
+    return body === null ? { status: 400, body: { error: invalid } } : send(who, body);
+  });
+}
+
+/** Like `forward`, for session-only operations that take a JSON body. */
+function forwardJson(c: Ctx, invalid: string, request: (body: unknown) => MarketCall): Promise<Response> {
+  return signedInJson(c, invalid, (who, body) => call(c, { ...request(body), ...who }));
 }
 
 /** Whether the store lets anyone download the public file `request` names. */
@@ -95,7 +107,7 @@ const callbackUrl = (c: Ctx) => new URL("/v1/auth/google/callback", c.req.url).t
 /** Marketplace and web sign-in routes, mounted under `/v1`. */
 export const marketplaceRoutes = new Hono<{ Bindings: Env }>();
 
-/** Credentialed CORS for the configured website; anyone may read the public catalogue and clips without credentials. */
+/** Credentialed CORS for the configured website; anyone may read the public catalogue, profiles and clips without credentials. */
 export const cors = async (c: Ctx, next: () => Promise<void>) => {
   const origin = c.req.header("Origin");
   const site = siteOrigin(c.env);
@@ -104,22 +116,25 @@ export const cors = async (c: Ctx, next: () => Promise<void>) => {
     if (!trusted) return c.body(null, 403);
     return c.body(null, 204, {
       "Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true",
-      "Access-Control-Allow-Methods": "GET, POST", "Access-Control-Allow-Headers": `Content-Type, ${CSRF_HEADER}`,
+      "Access-Control-Allow-Methods": "GET, POST", "Access-Control-Allow-Headers": `Content-Type, If-None-Match, ${CSRF_HEADER}`,
       "Access-Control-Max-Age": "600", Vary: "Origin",
     });
   }
-  // Writes from any other browser origin are refused outright; the CSRF token is the second check.
-  if (c.req.method !== "GET" && origin && !trusted) return c.json({ error: "Unknown origin." }, 403);
+  // Cookie-authenticated writes require the website Origin as well as the session's CSRF token.
+  if (c.req.method !== "GET" && c.req.method !== "HEAD" && !trusted && (origin || getCookie(c, SESSION_COOKIE, "host"))) {
+    return c.json({ error: "Unknown origin." }, 403, { "Cache-Control": "no-store" });
+  }
   await next();
   c.res.headers.append("Vary", "Origin");
   if (trusted) {
     c.res.headers.set("Access-Control-Allow-Origin", origin);
     c.res.headers.set("Access-Control-Allow-Credentials", "true");
-  } else if (c.req.method === "GET" && /^\/v1\/(?:mods|clips)/.test(c.req.path)) {
+  } else if (c.req.method === "GET" && /^\/v1\/(?:mods|profiles|clips)/.test(c.req.path)) {
     c.res.headers.set("Access-Control-Allow-Origin", "*");
   }
   // Browsers hide custom headers cross-origin unless they are exposed, and the signature is needed to verify the body.
-  if (c.res.headers.has(SIGNATURE_HEADER)) c.res.headers.set("Access-Control-Expose-Headers", SIGNATURE_HEADER);
+  const expose = [SIGNATURE_HEADER, "ETag", "Link"].filter(name => c.res.headers.has(name));
+  if (expose.length) c.res.headers.set("Access-Control-Expose-Headers", expose.join(", "));
 };
 // Only marketplace paths, so the cached presence routes keep their own headers.
 for (const path of ["/auth/*", "/me", "/me/*", "/mods", "/mods/*", "/submissions", "/staff/*"]) marketplaceRoutes.use(path, cors);
@@ -206,16 +221,66 @@ marketplaceRoutes.post("/me/xbox/link-code", async c => {
 });
 marketplaceRoutes.post("/me/xbox/unlink", c => forward(c, { op: "unlink" }));
 marketplaceRoutes.get("/me/mods", (c) => forward(c, { op: "mine" }));
-marketplaceRoutes.get("/mods", publicCache(CATALOGUE_CACHE), async (c) => {
-  const cache = await hubFor(c.env).hasOfficialMod() ? "no-store" : CATALOGUE_CACHE;
-  return reply(c, await call(c, { op: "mods" }), cache);
+
+/** An R2 metadata check retires stale edge entries globally, including writes still in flight at withdrawal. */
+export async function snapshot(c: Ctx, key: string, head: R2Object) {
+  const url = new URL(`/__snapshots/${key}`, c.req.url);
+  url.searchParams.set("version", head.version);
+  let edge: Cache | undefined;
+  try {
+    edge = await caches.open("cinnabar-api-v1");
+    const cached = await edge.match(url.href);
+    if (cached) return { response: cached, current: head };
+  } catch { count(c.env.METRICS, "cache_failed"); }
+  const object = await c.env.API_CACHE.get(key);
+  if (!object || (head.key === CATALOGUE_KEY && object.customMetadata?.generation !== head.customMetadata?.generation)) {
+    await object?.body.cancel();
+    throw new Error("Marketplace snapshot changed during read.");
+  }
+  // A renewal can land between HEAD and GET. The signature, cache key and ETag must travel with the bytes.
+  const current = head.key === key ? object : head;
+  url.searchParams.set("version", current.version);
+  const response = new Response(object.body, { headers: { "Content-Type": "application/json",
+    "Cache-Control": key === REVOCATIONS_KEY ? "public, max-age=60" : "public, max-age=30" } });
+  if (edge) c.executionCtx.waitUntil(edge.put(url.href, response.clone()).catch(() => count(c.env.METRICS, "cache_failed")));
+  return { response, current };
+}
+
+/** A missing or inconsistent snapshot is never a reason to fan public requests back into the Hub. */
+function unavailable(c: Ctx) {
+  return c.json({ error: "Marketplace snapshot unavailable." }, 503, { "Cache-Control": "no-store", "Retry-After": "30" });
+}
+
+marketplaceRoutes.get("/mods", revalidateCatalog, async c => {
+  const value = c.req.query("page") ?? "1";
+  if (!/^[1-9][0-9]{0,8}$/.test(value)) return c.body(null, 400, { "Cache-Control": "no-store" });
+  try {
+    const head = await c.env.API_CACHE.head(CATALOGUE_KEY);
+    if (!head) return unavailable(c);
+    const page = Number(value), pages = Number(head.customMetadata?.pages);
+    if (!Number.isSafeInteger(pages) || pages < 1 || !head.customMetadata?.generation) return unavailable(c);
+    const revision = c.req.query("revision");
+    if (revision && revision !== head.version) return c.json({ error: "Catalogue changed. Restart at page one." }, 409, { "Cache-Control": "no-store" });
+    if (page > pages) return c.body(null, 404, { "Cache-Control": "no-store" });
+    const { response } = await snapshot(c, pageKey(page, head.customMetadata.slot), head);
+    if (page < pages) c.header("Link", `</v1/mods?page=${page + 1}&revision=${head.version}>; rel="next"`);
+    return c.body(response.body!, 200, { "Content-Type": "application/json", "Cache-Control": REVALIDATE, ETag: `"${head.version}-${page}"` });
+  } catch { return unavailable(c); }
 });
 
-marketplaceRoutes.get("/mods/revocations", publicCache(REVOCATIONS_CACHE), async (c) => {
-  const { body, signature } = await hubFor(c.env).modRevocations();
-  c.header("Cache-Control", REVOCATIONS_CACHE);
-  if (signature) c.header(SIGNATURE_HEADER, signature);
-  return c.body(body, 200, { "Content-Type": "application/json" });
+marketplaceRoutes.get("/mods/revocations", revalidateCatalog, async c => {
+  try {
+    const head = await c.env.API_CACHE.head(REVOCATIONS_KEY);
+    if (!head) return unavailable(c);
+    const { response, current } = await snapshot(c, REVOCATIONS_KEY, head);
+    const metadata = current.customMetadata;
+    if (!metadata?.signature || !(Number(metadata.expires) > Date.now())) {
+      await response.body?.cancel();
+      return unavailable(c);
+    }
+    return c.body(response.body!, 200, { "Content-Type": "application/json", "Cache-Control": REVALIDATE,
+      ETag: current.httpEtag, [SIGNATURE_HEADER]: metadata.signature });
+  } catch { return unavailable(c); }
 });
 
 marketplaceRoutes.get("/mods/assets/:sha256", async (c) => {
@@ -240,26 +305,41 @@ marketplaceRoutes.get("/mods/media/:sha256", async c => {
   return c.body(object.body, 200, { "Content-Type": object.httpMetadata?.contentType ?? "application/octet-stream",
     "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": IMAGE_CSP });
 });
-marketplaceRoutes.get("/mods/:slug", async (c, next) => {
-  // Official pages must observe pulls on the next request, including cached missing pages before first publication.
-  if (c.req.param("slug") === OFFICIAL_SLUG) { c.header("Cache-Control", "no-store"); await next(); }
-  else await publicCache(CATALOGUE_CACHE)(c, next);
-}, async (c) => {
-  const result = await call(c, { op: "mod", slug: c.req.param("slug") });
-  return reply(c, result, c.req.param("slug") === OFFICIAL_SLUG ? "no-store" : result.status === 404 ? MISSING_LISTING_CACHE : CATALOGUE_CACHE);
+/** Cache only the public projection. Installed digests and supported revisions never enter a shared cache key. */
+async function listing(c: Ctx, slug: string) {
+  if (!LISTING_SLUG.test(slug)) return null;
+  const key = listingKey(slug), head = await c.env.API_CACHE.head(key);
+  if (!head) {
+    if (!await c.env.API_CACHE.head(CATALOGUE_KEY)) throw new Error("Marketplace catalogue unavailable.");
+    return null;
+  }
+  const { response, current } = await snapshot(c, key, head);
+  return { ...await response.json<ListingSnapshot>(), etag: current.httpEtag };
+}
+
+marketplaceRoutes.get("/mods/:slug", revalidateCatalog, async c => {
+  try {
+    const data = await listing(c, c.req.param("slug"));
+    if (!data?.detail) return c.json({ error: "No public mod with that name." }, 404, { "Cache-Control": "no-store" });
+    return c.json(data.detail, 200, { "Cache-Control": REVALIDATE, ETag: data.etag });
+  } catch { return unavailable(c); }
 });
 marketplaceRoutes.get("/mods/:slug/releases/:version/:sha256", async c => {
   const hash = c.req.param("sha256");
   return SHA256.test(hash) ? reply(c, await call(c, { op: "release", slug: c.req.param("slug"), version: c.req.param("version"), sha256: hash })) : c.notFound();
 });
-marketplaceRoutes.get("/mods/:slug/update", async c => {
-  // Selection depends on every query identity, and pulls/visibility changes must apply on the next check.
+marketplaceRoutes.get("/mods/:slug/update", revalidateCatalog, async c => {
   c.header("Cache-Control", "no-store");
   const query = { api_revisions: c.req.query("api_revisions") ?? "", host_revision: c.req.query("host_revision") ?? "",
     current_version: c.req.query("current_version") ?? "", current_sha256: c.req.query("current_sha256") ?? "" };
   if (!isMarketplaceUpdateQuery(query)) return c.body(null, 400);
-  const result = await call(c, { op: "update", slug: c.req.param("slug"), query });
-  return result.status === 204 ? c.body(null, 204) : reply(c, result);
+  try {
+    const data = await listing(c, c.req.param("slug"));
+    if (!data) return c.json({ error: "No such mod." }, 404);
+    const release = selectUpdate(data.updates, query);
+    if (!release) return c.body(null, 204);
+    return c.json({ release }, 200, { "Cache-Control": REVALIDATE, ETag: `"${release.signature}"` });
+  } catch { return unavailable(c); }
 });
 
 marketplaceRoutes.post("/mods/:slug/send", (c) => forward(c, { op: "send", slug: c.req.param("slug") }));

@@ -37,10 +37,12 @@ Staff role/suspension writes accept `{account_id, role|suspended, reason}`; exis
 also supply a case-insensitive `username`. Audit role/suspension targets use account IDs.
 
 `POST /v1/me/username` takes `{username: "Player_42"}` with the session, `X-Cinnabar-CSRF`
-and the same trusted-Origin checks as other writes. A username can be chosen exactly once.
+and the same trusted-Origin checks as other writes. This route sets the first username only;
+[`POST /v1/me/profile/username`](profiles.md) can also change it once every 30 days.
 It must contain 3–16 ASCII letters, digits or underscores; case is preserved and uniqueness is
-case-insensitive. Reserved names: cinnabar, admin, administrator, moderator, mod, staff, official,
-support, system, root, owner, null, undefined. Success returns the updated `GET /v1/me` body.
+case-insensitive. Staff, brand and website route names listed in `src/marketplace/auth.ts` are reserved,
+including spellings that read like them, and no name may contain “cinnabar”. Accounts that already hold a newly
+reserved name keep it but can't publish a profile under it. Success returns the updated `GET /v1/me` body.
 Invalid or reserved names return 400 with the rules; taken and already-set names return 409.
 Missing session returns 401, bad CSRF/untrusted Origin or suspension returns 403. Five attempts
 per account per ten minutes are allowed, including invalid and taken names; excess returns 429.
@@ -168,6 +170,27 @@ The code change removes the old binding; it does not delete the old bucket or da
   `/v1/me/mods/<id>/media/<sha256>` for that version, including pending versions;
 - private `icon_error: string | null`, explaining why an embedded icon was ignored.
 
+## Public snapshots
+
+`GET /v1/mods` returns an array of up to 50 summaries ordered by reach, newest
+approval and slug. Follow `Link: </v1/mods?page=2&revision=…>; rel="next"` until
+absent. A changed revision returns 409. Restart at page one to avoid skipping rows.
+Fetch `GET /v1/mods/<slug>` for description, source, gallery, license, grants,
+release history and the signed release.
+
+The Hub queues changed slugs in SQLite and publishes their public details and update
+candidates to `API_CACHE`. It stages new pages separately and switches the live
+revision by publishing `marketplace/catalogue-v1.json` last. The minute cron
+backfills existing listings and retries interrupted writes. A failed edit keeps
+the last good snapshot. Withdrawals retry after one second before deleting stale
+snapshots. A missing catalogue returns 503 with `Retry-After`, including on
+detail and update requests when the listing snapshot is also missing.
+
+Each public read checks the R2 object version before using the edge cache. The edge
+keeps listing and catalogue data for 30 seconds and signed revocations for 60 seconds.
+Clients revalidate with `If-None-Match`. Withdrawals change the version or remove
+the object before the write succeeds. File, exact-release and send checks stay live.
+
 Public summaries (`GET /v1/mods`) and details (`GET /v1/mods/<slug>`) include
 `icon: string | null`, using the root-relative URL `/v1/mods/media/<sha256>` from
 the approved live version's immutable media snapshot. Pending releases cannot
@@ -187,11 +210,12 @@ Clients fetch the exact signed statement and signature from
 Pulled, hidden, unsigned or suspended-creator releases are unavailable. Revocations
 include signed millisecond `issued_at` and `expires_at` timestamps, valid for fifteen
 minutes. Clients must reject expired/rollback snapshots, retain known revocations,
-and hold managed mods when current revocation evidence is unavailable. The Hub reuses
-one signed list for up to thirty seconds until a pull changes it, and the edge caches
-it for sixty, so a list may be up to ninety seconds old when fetched. Clients refuse
-bodies over 1 MiB, so a pull that would make the body exceed 768 KiB returns 409; an
-operator must compact old revocations before more versions can be pulled.
+and hold managed mods when current revocation evidence is unavailable. The Hub signs
+a new snapshot on publication, on pull and every minute. During Hub outages the
+minute cron verifies and renews the last unexpired R2 snapshot only if its ETag
+is unchanged. Missing, unsigned or expired evidence returns 503 with `Retry-After`.
+Clients refuse bodies over 1 MiB. A pull that would exceed 768 KiB returns 409
+until an operator compacts old revocations.
 An authenticated game socket can send `mod_library_remove` with `slug`, `sha256`
 and the exact `sent_at` timestamp. It removes that account's matching selection
 and broadcasts its new library; stale requests cannot remove a later website send.
@@ -247,15 +271,16 @@ queue, so decisions made by an older Worker during a rollback are retried too.
 The catalogue shows the highest published version by SemVer precedence, whatever order versions were approved in.
 Public listing, download and send-to-game paths all require an actual signature.
 
-`GET /v1/mods/<slug>/update` is an anonymous, uncached compatibility check. Supply
-`api_revisions` (1–32 comma-separated full lowercase 40-hex supported stable API
+`GET /v1/mods/<slug>/update` is an anonymous compatibility check. Supply
+`api_revisions` (1–256 comma-separated full lowercase 40-hex supported stable API
 revisions), `host_revision` (full lowercase 40-hex), `current_version` (stable
 `major.minor.patch`) and `current_sha256` (full lowercase 64-hex). It returns
 `{release: {statement, signature}}` for the numerically highest newer published
 version whose digest differs and whose stored API revision is supported, or an
 empty 204. Malformed queries receive 400; missing/hidden listings and suspended
-creators receive 404. `Cache-Control: no-store` applies to all these responses,
-so publication, pulls and visibility changes apply on the next request. The host
+creators receive 404. The Worker selects from a shared per-slug snapshot on each
+request. It keeps the newest two distinct digests for each API revision because
+the caller can exclude only one digest. The host
 commit identifies the caller; selection uses supported API revisions rather than
 requiring an equal client build pin. No account, cookie or compatibility fallback
 is involved. The first-party `/v1/mod/update` response contract is unchanged; it now
@@ -359,12 +384,8 @@ Official objects stay only in `MOD_ASSETS` at `mod-releases/<sha256>` (currently
 `cinnabar-cosmetics` bucket). Marketplace signing and download routes select that
 object directly; they never copy it into `MOD_FILES`. Creator uploads continue to
 use `MOD_FILES` at `mods/<sha256>` unchanged. Staff can inspect unpulled official
-objects through the existing authenticated version-file route. Official detail
-pages and the catalogue after first official publication bypass edge caching,
-including when pulled/hidden, so official signed metadata is never placed in the
-edge cache. A catalogue cached before first official publication can omit the new
-listing for up to the existing thirty-second lifetime.
-The signed revocation endpoint retains its existing bounded cache lifetime.
+objects through the existing authenticated version-file route. Official listings
+use the same versioned public snapshots and withdrawal checks as creator listings.
 
 Deployment needs the existing marketplace signer (with its client public-key pin)
 and access to the existing `MOD_ASSETS` binding; no new secret or bucket is needed.

@@ -2,8 +2,8 @@
 
 The [Cinnabar](https://github.com/cinnabar-mc/cinnabar) client's API: release notifications and player presence, as a Cloudflare Worker
 (Hono) with one Durable Object. [`schema/v1.json`](schema/v1.json) is the machine-readable
-contract (JSON Schema for every HTTP body and WebSocket message); the server validates inbound
-messages against it.
+contract for core HTTP bodies and WebSocket messages. Benchmark uploads use the separate
+[benchmark publication schema](schema/benchmark-run.json).
 
 ## Endpoints
 
@@ -17,6 +17,9 @@ messages against it.
 | `GET /v1/presence/history?range=24h` | Public anonymous player-count history. Ranges: `24h` (one minute), `7d` (ten minutes), `30d` (one hour). Allows cross-origin reads and caching for 60 seconds. |
 | `GET /v1/servers` | Reviewed destinations, up to three active placements, Popular IDs and a revision. |
 | `GET /v1/servers/assets/:sha256` | Server icon or banner by lowercase SHA-256. |
+| `GET /v1/benchmarks` | [Recent runs and verified comparisons](docs/benchmarks.md), grouped by hardware, profile, scene and clients. |
+| `GET /v1/benchmarks/runs/:runId` | Immutable benchmark publication, including the full v1 manifest and frame intervals. |
+| `POST /v1/benchmarks/runs` | Publish a benchmark with the dedicated `BENCHMARK_UPLOAD_TOKEN` bearer credential. Up to 8 MiB of JSON. |
 | `GET /v1/news` | Launcher news as `{items}`, newest first, at most 20 stories. |
 | `POST /v1/releases` | Release hook. `Authorization: Bearer <RELEASE_HOOK_SECRET>`, body `{"channel","version","build"}`; records and broadcasts only a newer (version, build) pair. Repeats and older records are no-ops. Omitted v1 builds mean zero. |
 | `POST /v1/mod/host-revisions` | Requires `RELEASE_HOOK_SECRET`. Body `{"channel","mod_api_revisions"}`, sent after each published host build, replaces that channel's supported mod API revisions, even for a re-run of an older build. |
@@ -31,6 +34,8 @@ Public GET responses use the Cloudflare Cache API with lifetimes declared beside
 
 | Route | Cache lifetime |
 | --- | --- |
+| `/v1/benchmarks` | 30 seconds per R2 snapshot version with ETag revalidation |
+| `/v1/benchmarks/runs/:runId` | One year, immutable, with ETag revalidation |
 | `/v1/servers`, `/v1/news` | 60 seconds with ETag revalidation |
 | `/v1/servers/assets/:sha256` | One year, immutable |
 | `/v1/health` | 60 seconds |
@@ -40,8 +45,8 @@ Public GET responses use the Cloudflare Cache API with lifetimes declared beside
 | `/v1/presence/history` | 60 seconds per supported range |
 | `/v1/cosmetics/catalog` | 300 seconds, with `If-None-Match` revalidation on cache hits and misses |
 | `/v1/cosmetics/assets/:hash` | One year, immutable; static files when mirrored |
-| `/v1/mods`, `/v1/mods/:slug` | 30 seconds; 10 seconds for a missing listing. Official detail pages and catalogue responses after official publication use `no-store`. |
-| `/v1/mods/revocations` | 60 seconds |
+| `/v1/mods`, `/v1/mods/:slug`, `/v1/mods/:slug/update` | 30 seconds per R2 snapshot version, with ETag revalidation |
+| `/v1/mods/revocations` | 60 seconds per signed R2 snapshot version, with ETag revalidation |
 | `/v1/clips/:id`, `/v1/clips?owner=` | 30 seconds; 10 seconds for a missing clip |
 
 The cache is local to each Cloudflare location. Public routes ignore unrelated query parameters and
@@ -77,12 +82,37 @@ so reconnecting clients supply their signed identity again.
   Reconnecting or opening another socket does not reset the bucket.
   Results contain `cinnabar` XUID matches and, when UUIDs were requested, `cinnabar_uuids` UUID
   matches. Each result array contains only identifiers from its corresponding request array.
+  When any match is a contributor, `contributors` repeats those identifiers from both arrays, so the
+  client can mark their badge. It never names a player the result doesn't already report.
+  `unverified` does the same for players connected with a build that did not prove it came from release CI
+  (see [Release proofs](#release-proofs)); it is absent while the check is off.
+  `profiles` names the public profiles among those matches, and is absent when there are none.
 - Welcome advertises `lookup_batch_max`, `lookup_bucket_capacity`, `lookup_refill_per_min`,
   `cache_ttl_ms` (120,000), `ping_interval_ms` (30,000), and `reconnect_max_ms` (300,000).
   These fields and `hello.client_build` are optional in v1. Catch-up compares version, then build.
   Release messages are hints; clients still verify the signed update manifest.
 - Issuer keys: cached for an hour, with at most one refresh attempt per 60 s, including unknown `kid`s
   and failures. Sessions remain authenticated after the original token expires.
+
+## Release proofs
+
+Packages built by the client's release CI prove it when they sign in, so clients can draw a grey badge for players
+using another build. CI derives one key per build from `RELEASE_PROOF_KEY` and stamps it into the package:
+
+```
+build key     = base64url(HMAC-SHA256(RELEASE_PROOF_KEY, "cinnabar-release-key/v1:" + client_build))
+release_proof = base64url(HMAC-SHA256(build key, "cinnabar-api/v1/release:" + nonce))
+```
+
+The Worker derives the same key from `hello.client_build`, so releases need no registration. A missing or wrong proof
+never fails the sign-in. The key ships inside the client and can be extracted, so a proof says which build is probably
+running. It is not an anticheat, and `unverified` does not mean cheating: builds from source are unverified too.
+
+`RELEASE_PROOF_MIN_BUILD` in `wrangler.jsonc` is the oldest build trusted. At 0, or without `RELEASE_PROOF_KEY`, nobody
+is reported. Raising it withdraws trust from older builds, including any whose key leaked; Beta and nightly builds share
+one numbering. One visible unverified connection marks the account, even beside a verified one. Retained presence keeps
+the answer of the last visible connection. The `release_proven` and `release_unproven` metrics show how many sign-ins
+send a valid proof. Builds released before proofs existed send none, so they are unverified at any value above 0.
 
 ## Server directory and launcher news
 
@@ -146,9 +176,10 @@ mod pages, files and revocations are public.
   from the last 10 minutes, or return 401.
 - `GET /v1/me` returns `{account: {id, username: string | null, email, role, suspended, xbox: {xuid, gamertag} | null} | null,
   library, csrf, game_online}`. Marketplace roles, submissions and libraries belong to account IDs.
-- `POST /v1/me/username` (session + CSRF) chooses a username exactly once and returns the updated `/v1/me` body.
+- `POST /v1/me/username` (session + CSRF) chooses the first username and returns the updated `/v1/me` body;
+  `POST /v1/me/profile/username` can also change it once every 30 days.
   Handles use 3–16 ASCII letters, digits or underscores, preserve case and are unique case-insensitively.
-  Staff/project names are reserved; attempts are limited to five per account per ten minutes. Google names are never stored.
+  Staff, brand and website route names, and spellings that read like them, are reserved; attempts are limited to five per account per ten minutes. Google names are never stored.
 - Link Xbox through the game: `POST /v1/me/xbox/link-code` (session + CSRF) returns `{code, expires_in: 600}`.
   Enter the code in Cinnabar; its authenticated game socket sends `{type: "account_link", code}`.
   The API uses the socket's signed Xbox identity, replies with `account_link_result` and pushes the library.
@@ -210,18 +241,23 @@ A source link is optional for every listing.
   client's `crates/mod-api/compatibility-revisions.json`, derived by `pnpm source:fetch` and recorded per version
   at submission. Older versions without this stored revision retain their original statements
   and are excluded from automatic update selection.
+- `GET /v1/mods` returns up to 50 summaries. Follow the `Link` header with `rel="next"` until absent.
+  Restart on 409 if the catalogue changed. Fetch `/v1/mods/:slug` for full details.
 - `GET /v1/mods/:slug/update?api_revisions=<comma-separated revisions>&host_revision=<40-hex>&current_version=<version>&current_sha256=<64-hex>`
   anonymously returns `{release: {statement, signature}}` for the highest published version strictly newer than
-  the installed stable version, with a different digest and a stored `api_revision` in the supplied list (1–32
+  the installed stable version, with a different digest and a stored `api_revision` in the supplied list (1–256
   full lowercase 40-hex revisions). The host revision is required identity, not an equality constraint on the API's
   client pin. No match returns 204, malformed queries 400, unknown/hidden listings or suspended creators 404.
-  Pulled or unsigned releases never match. Responses use `Cache-Control: no-store` so pulls
-  and visibility changes apply on the next check; there is no compatibility fallback. The Official Mod is the
+  A missing listing and catalogue together return 503 with `Retry-After`.
+  Pulled or unsigned releases never match. The Worker checks the current R2 version before using cached
+  metadata so pulls and visibility changes apply on the next check. There is no compatibility fallback. The Official Mod is the
   reserved `cinnabar-mod` listing owned by `system:official`. Its existing mod release hook now signs marketplace
   versions; shipped clients keep their existing `/v1/mod/update`, `/v1/mod/download` and digest URLs with their
   original response formats. Legacy catalogue releases remain available for older API generations.
   See [official publication](docs/marketplace.md#official-mod-publication-and-shipped-clients).
 - Pulled versions appear in `GET /v1/mods/revocations`, signed in `X-Cinnabar-Signature`.
+  The minute cron retries interrupted publication and renews valid signed [snapshots](docs/marketplace.md#public-snapshots)
+  from R2 during Hub outages.
 
 **Send to game.**
 - `POST /v1/mods/:slug/send` adds the current version to the account's library. Without a linked Xbox it returns
@@ -290,6 +326,11 @@ Signed-in players publish short videos exported from their replays; anyone with 
 Uploads answer 503 until the `CLIP_UPLOADS` variable is `on`. Before deploying, create the private bucket, because the
 deploy fails without it: `pnpm exec wrangler r2 bucket create cinnabar-clips`.
 
+## Public profiles
+
+A profile belongs to a Cinnabar account. The account ID is its stable public ID and the username is its handle.
+[docs/profiles.md](docs/profiles.md) describes visibility choices, the rollout default, badges and moderation.
+
 ## Privacy
 
 - Unique-user tracking retains one salted account digest per successfully authenticated and admitted
@@ -297,6 +338,9 @@ deploy fails without it: `pnpm exec wrangler r2 bucket create cinnabar-clips`.
   activity timestamps or IP addresses. Visibility controls presence; it does not opt out of this
   aggregate. Only the total is public. Existing sessions count on their next successful login;
   accounts that have not authenticated since deployment cannot be inferred from past online samples.
+- A release proof describes the client build, not the player or device. Its build number is kept only with the
+  connection and the presence retained after it. Lookups tell other clients whether a visible player's build is
+  unverified, never the build number.
 Mod release metadata is public and retained across deployments. The schema version 1
 manifest declares `package`, stable `version`, mod source `revision`,
 `host: {repository, revision, api_revision}`, and `artifact: {filename, size, sha256}`.
@@ -377,6 +421,13 @@ keep its matching credential in a release environment restricted to release refs
   the XUID, signed gamertag and link time separately. Sessions store only a SHA-256 cookie hash, account ID,
   CSRF token and creation time. Google tokens are never stored or logged. A pending sign-in's random state, PKCE verifier and return address
   are kept only in the browser's encrypted cookie, for at most ten minutes.
+- A saved profile stores its bio, banner, colour, showcased items, visible sections and, while the character section
+  is on, the last outfit worn on the linked Xbox account with presence visible. Unpublishing hides the page on the next
+  read. Deleting erases the saved profile, removes resolved reports and keeps the page private. Staff blocks survive
+  deletion. Open reports keep the reported handle, bio and text until staff resolve them, and lose them then. Deleting
+  while suspended leaves every report in place.
+  A changed username is held from everyone for 30 days, without recording whose it was.
+  Public profiles never contain an XUID, gamertag, email, server or online status.
 - The marketplace also keeps:
   - each player's sent mods
   - the reports they file, with their account ID and text
@@ -430,11 +481,14 @@ own assets and catalog. The job runs in the `production` environment, whose `CLO
 into the Worker before deployment; configure the same value in the administrative consumer.
 It likewise copies the `production` environment's `RELEASE_HOOK_SECRET`; keep the same value in the
 `cinnabar-mc/cinnabar` `release` environment's `CINNABAR_API_RELEASE_HOOK_SECRET`.
+`RELEASE_PROOF_KEY` is copied the same way when it is configured; keep the same value in `cinnabar-mc/cinnabar`'s
+`CINNABAR_RELEASE_PROOF_KEY`. Replacing it makes every build released before unverified.
 A manual deploy runs the Worker deployment after configuring secrets:
 
 ```sh
 pnpm exec wrangler secret put RELEASE_HOOK_SECRET   # same value as the native release publisher
 pnpm exec wrangler secret put PRESENCE_READ_SECRET  # same value as the consumer
+pnpm exec wrangler secret put RELEASE_PROOF_KEY     # same value as the client's release CI
 pnpm exec wrangler deploy
 ```
 
@@ -499,7 +553,8 @@ create legacy sources and direct deletes remove all sources for that grant.
 
 On the currently linked Xbox identity, admins and owners
 also get restricted items tagged `founder`; unlinking or losing the role drops them. Contributor membership adds
-restricted items tagged `contributor` to its Xbox account, linked or not. Direct grants are never affected.
+restricted items tagged `contributor` to its Xbox account, linked or not. Restricted emotes use the same tags, and the
+Hub does not relay one its player does not own. Direct grants are never affected.
 The same authenticated workflow can convert an existing complete Contributor grant once with
 `{operation: "import-contributor", xuid}`. Import never changes staff permissions.
 

@@ -11,14 +11,15 @@ import { ClipStore, type ClipCall } from "./clips/store";
 import { MarketplaceStore, handle, type MarketCall, type MarketResult, type RoleRow } from "./marketplace/store";
 import { findPlayer, gamertagOf, sameGamertag, type XboxPlayer } from "./xbox-profiles";
 import { signText } from "./marketplace/signing";
-import { reusableRevocations, type SignedRevocations } from "./marketplace/revocations";
+import { MarketplaceSnapshots } from "./marketplace/snapshots";
 import { Editorial, type EditorialCall } from "./editorial";
 import { DAY_MS } from "./history-snapshot";
 import type { Dwell } from "./servers/popular";
 import { PresenceHistory } from "./presence-history";
 import { LoginRewards, type LoginReward } from "./login-rewards";
+import { ProfileStore, handleProfile, type ProfileCall, type ProfileResult } from "./profiles/store";
 import { count } from "./metrics";
-import { IssuerUnavailable, encodeBase64Url, identityUuid, issuerKeys, verifyProof } from "./identity";
+import { IssuerUnavailable, encodeBase64Url, identityUuid, issuerKeys, verifyProof, verifyReleaseProof } from "./identity";
 import {
   Close,
   SERVER_PARAMETERS,
@@ -41,6 +42,7 @@ import {
   type ClientMessage,
   type Hello,
   type Lookup,
+  type Proof,
   type ReleaseRecord,
   type ServerMessage,
   type EmoteState,
@@ -65,9 +67,12 @@ type Session =
       visible: boolean;
     }
   | { stage: "ready"; xuid: string; displayName: string; uuid: string; channel: Channel; visible: boolean; lastSeen?: number;
+      provenBuild?: number;
       linkAttempts?: number;
       play?: Dwell;
       loadout?: LoadoutState;
+      profileLoadout?: LoadoutState;
+      privateLoadoutSource?: boolean;
       watching?: string[]; emote?: { id: string; elapsed: number; updated: number }; lookupBudget?: LookupBudget };
 
 interface LookupBudget {
@@ -100,7 +105,8 @@ export class Hub extends DurableObject<Env> {
   private readonly sessions = new Map<WebSocket, Attachment>();
   private readonly byXuid = new Map<string, Set<WebSocket>>();
   private readonly byUuid = new Map<string, Set<WebSocket>>();
-  private readonly linger = new Map<string, number>();
+  /** Retained presence of accounts that left while visible, under both their XUID and their UUID. */
+  private readonly linger = new Map<string, { until: number; xuid: string; provenBuild?: number }>();
   private readonly byChannel = new Map<Channel, Set<WebSocket>>();
   private readonly emoteWatchers = new Map<string, Set<WebSocket>>();
   private readonly sockets = new Set<WebSocket>();
@@ -118,9 +124,9 @@ export class Hub extends DurableObject<Env> {
   private cosmeticCatalog: Catalog = catalog;
   private readonly market: MarketplaceStore;
   private readonly clips: ClipStore;
+  private readonly profiles: ProfileStore;
   private readonly editorial: Editorial;
-  /** The last signed revocation list, see `reusableRevocations`. */
-  private revocationMemo: SignedRevocations | null = null;
+  private readonly marketSnapshots: MarketplaceSnapshots;
   private readonly entitlements = new Map<string, { catalog: Catalog; items: Set<string> }>();
   private readonly loginRewards: LoginRewards;
 
@@ -130,6 +136,17 @@ export class Hub extends DurableObject<Env> {
     this.market = ctx.storage.transactionSync(() => new MarketplaceStore(ctx.storage.sql,
       new Set((env.OWNER_EMAILS ?? "").split(",").map(email => email.trim().toLowerCase()).filter(Boolean))));
     this.clips = ctx.storage.transactionSync(() => new ClipStore(ctx.storage.sql, this.market));
+    // Only a real boolean opts everyone in; the string "false" is truthy.
+    const publicByDefault = env.PUBLIC_PROFILES_BY_DEFAULT === true;
+    this.profiles = new ProfileStore(ctx.storage.sql, this.market, {
+      owned: xuid => xuid ? this.ownedCosmeticIds(xuid) : new Set(),
+      // Slot by slot, so losing one item doesn't undress the rest.
+      admit: (owned, slots) => Object.assign({}, ...Object.entries(slots).map(([slot, item]) =>
+        admitLoadout({ [slot]: item }, id => owned.has(id), this.cosmeticCatalog.items))) as typeof slots,
+      wearable: owned => this.cosmeticCatalog.items.filter(item => item.free || owned.has(item.id)).map(item => item.id),
+      wearing: xuid => this.visibleOutfit(xuid),
+    }, publicByDefault);
+    this.marketSnapshots = new MarketplaceSnapshots(this.market, ctx.storage.sql, env.API_CACHE, env.MARKETPLACE_SIGNING_KEY);
     this.editorial = new Editorial(ctx.storage, env.API_CACHE, this.market, revision => {
       for (const sockets of this.byXuid.values()) {
         for (const ws of sockets) send(ws, { type: "servers_changed", revision });
@@ -312,7 +329,9 @@ export class Hub extends DurableObject<Env> {
     if (hash !== artifact.sha256) return false;
     // A retry was validated when it was committed; the client may have retired one of its permissions since.
     const id = this.market.committedOfficial(release) ?? await this.commitOfficial(release, bytes);
-    return id !== null && (this.market.officialSigned(id) || await this.publishMod(id) || this.market.officialSigned(id));
+    if (id === null || !(this.market.officialSigned(id) || await this.publishMod(id) || this.market.officialSigned(id))) return false;
+    await this.marketSnapshots.publish("refresh");
+    return true;
   }
 
   /** Validates a new official component's declarations and commits its approval; null when they or its metadata are refused. */
@@ -356,9 +375,6 @@ export class Hub extends DurableObject<Env> {
     return this.market.officialReleases(hash)[0]?.manifest.artifact.size ?? null;
   }
 
-  /** Official catalogue state changes must be read live, including after all its versions are pulled. */
-  hasOfficialMod(): boolean { return this.market.hasOfficialListing(); }
-
   async latestRelease(channel: Channel): Promise<ReleaseRecord | null> {
     return (await this.ctx.storage.get<ReleaseRecord>(releaseKey(channel))) ?? null;
   }
@@ -381,9 +397,9 @@ export class Hub extends DurableObject<Env> {
     ).one().oldest;
     if (stored !== null) oldest = oldest === null ? stored : Math.min(oldest, stored);
     const expiry = oldest === null ? null : oldest + LOOKUP_BUDGET_TTL_MS;
-    for (const [xuid, deadline] of this.linger) {
-      if (deadline <= now) this.linger.delete(xuid);
-      else next = next === null ? deadline : Math.min(next, deadline);
+    for (const [identifier, { until }] of this.linger) {
+      if (until <= now) this.linger.delete(identifier);
+      else next = next === null ? until : Math.min(next, until);
     }
     if (expiry !== null) next = next === null ? expiry : Math.min(next, expiry);
     if (next !== null) await this.scheduleAlarm(next);
@@ -483,7 +499,7 @@ export class Hub extends DurableObject<Env> {
       case "verifying":
         return this.reject(ws);
       case "proof":
-        return msg.type === "proof" ? this.onProof(ws, attachment, msg.signature) : this.reject(ws);
+        return msg.type === "proof" ? this.onProof(ws, attachment, msg) : this.reject(ws);
       case "ready":
         if (msg.type === "account_link") return this.onAccountLink(ws, attachment, msg.code, now);
         if (msg.type === "mod_library_remove") {
@@ -556,11 +572,12 @@ export class Hub extends DurableObject<Env> {
     send(ws, { type: "challenge", nonce });
   }
 
-  private async onProof(ws: WebSocket, pending: Extract<Attachment, { stage: "proof" }>, signature: string) {
+  private async onProof(ws: WebSocket, pending: Extract<Attachment, { stage: "proof" }>, proof: Proof) {
     this.save(ws, { stage: "verifying", deadline: pending.deadline });
-    const valid = await verifyProof(pending.cpk, pending.nonce, signature);
+    const valid = await verifyProof(pending.cpk, pending.nonce, proof.signature);
     if (!this.sessions.has(ws)) return;
     if (!valid) return this.reject(ws);
+    const provenBuild = await this.provenBuild(pending, proof.release_proof);
     const { xuid, displayName, channel, visible } = pending;
     const uuid = await identityUuid(xuid);
     const userDigest = await this.uniqueUsers.digest(xuid);
@@ -583,12 +600,13 @@ export class Hub extends DurableObject<Env> {
       this.linger.delete(xuid);
       this.linger.delete(uuid);
     }
-    const loadout = [...(this.byXuid.get(xuid) ?? [])].map((socket) => this.sessions.get(socket))
+    const latestOutfit = [...(this.byXuid.get(xuid) ?? [])].map((socket) => this.sessions.get(socket))
       .filter((session): session is Ready => session?.stage === "ready")
-      .map((session) => session.loadout).filter((value): value is LoadoutState => value !== undefined)
-      .sort((a, b) => b.revision - a.revision)[0];
+      .sort((a, b) => (b.loadout?.revision ?? -1) - (a.loadout?.revision ?? -1))[0];
+    const { loadout, profileLoadout } = latestOutfit ?? {};
     this.uniqueUsers.record(userDigest);
-    this.save(ws, { stage: "ready", xuid, displayName, uuid, channel, visible, loadout, lastSeen: now });
+    this.save(ws, { stage: "ready", xuid, displayName, uuid, channel, visible, loadout, profileLoadout, lastSeen: now, provenBuild });
+    this.count(provenBuild === undefined ? "release_unproven" : "release_proven");
     this.claimLoginRewards(xuid, now, ws);
     this.market.nameContributor(xuid, displayName);
     const modLibrary = this.market.libraryForXbox(xuid);
@@ -600,6 +618,25 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
+  /** The build number a release proof vouches for, or undefined without a valid one. Never fails the sign-in. */
+  private async provenBuild(pending: Extract<Attachment, { stage: "proof" }>, proof?: string): Promise<number | undefined> {
+    const { clientBuild, nonce } = pending;
+    if (!this.env.RELEASE_PROOF_KEY || clientBuild === undefined || proof === undefined) return undefined;
+    return await verifyReleaseProof(this.env.RELEASE_PROOF_KEY, clientBuild, nonce, proof) ? clientBuild : undefined;
+  }
+
+  /**
+   * Whether a visible player runs a build that did not prove it came from release CI, or one too old to trust.
+   * One such visible connection is enough, so an official client running alongside cannot vouch for a modified one.
+   */
+  private unverified(xuid: string): boolean {
+    const oldest = this.env.RELEASE_PROOF_KEY ? this.env.RELEASE_PROOF_MIN_BUILD : 0;
+    if (!oldest) return false;
+    const connected = [...(this.byXuid.get(xuid) ?? [])].map((ws) => this.sessions.get(ws))
+      .filter((state): state is Ready => state?.stage === "ready" && state.visible);
+    return (connected.length ? connected : [this.linger.get(xuid)]).some((state) => (state?.provenBuild ?? 0) < oldest);
+  }
+
   /** Changes this socket's visibility and immediately clears any retained presence on opt-out. */
   private onVisibility(ws: WebSocket, state: Ready, visible: boolean): void {
     if (!visible) {
@@ -609,10 +646,18 @@ export class Hub extends DurableObject<Env> {
     if (state.visible !== visible) {
       const next = { ...state, visible, play: undefined, emote: visible ? state.emote : undefined };
       this.save(ws, next);
+      if (visible && state.privateLoadoutSource && state.loadout) this.shareLoadout(ws, next, state.loadout);
+      this.profiles.recordOutfit(state.xuid);
       if (!visible && state.emote) this.broadcastEmote(next, Date.now());
       // Hiding withdraws from peers who could see the player until now, so it is sent as the visible state.
       if (state.loadout) this.broadcastLoadout(visible ? next : state);
     }
+  }
+
+  /** Refuses only catalog emotes that are restricted and not owned; identifiers outside the catalog pass through. */
+  private mayPlay(xuid: string, id: string): boolean {
+    const emote = this.cosmeticCatalog.emotes.find(item => item.id === id);
+    return !emote || emote.free || this.ownedCosmeticIds(xuid).has(id);
   }
 
   /** Replaces bounded nearby subscriptions and publishes only the authenticated account's emote. */
@@ -620,7 +665,7 @@ export class Hub extends DurableObject<Env> {
     const watching = message.xuids === undefined && message.uuids === undefined
       ? state.watching ?? [] : [...new Set([...(message.xuids ?? []), ...(message.uuids ?? [])])];
     const previous = new Set(state.watching ?? []);
-    const emote = state.visible && message.emote_id !== null
+    const emote = state.visible && message.emote_id !== null && this.mayPlay(state.xuid, message.emote_id)
       ? { id: message.emote_id, elapsed: message.elapsed_ms, updated: now } : undefined;
     const next = { ...state, watching, emote };
     this.save(ws, next);
@@ -709,7 +754,15 @@ export class Hub extends DurableObject<Env> {
       const gamertag = this.market.gamertagToFind(call, call.body, Date.now());
       if (gamertag) call = { ...call, player: this.connectedPlayer(ready => sameGamertag(ready.displayName, gamertag)) ?? await findPlayer(gamertag) };
     }
-    const result = this.ctx.storage.transactionSync(() => handle(this.market, call, Date.now()));
+    const result = this.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      const handled = handle(this.market, call, now);
+      if (call.op === "unlink" && handled.cosmetics) {
+        const session = this.market.session(call, now);
+        if (session) this.profiles.clearOutfit(session.account.id);
+      }
+      return handled;
+    });
     if (call.op === "audit" && result.status === 200) result.body = this.editorial.visibleAudit(call, result.body, Date.now());
     if (call.op === "roles" && result.status === 200) await this.nameContributors(result.body as RoleRow[]);
     if ((call.op === "me" || call.op === "username") && result.status === 200) {
@@ -726,6 +779,11 @@ export class Hub extends DurableObject<Env> {
     }
     for (const xuid of new Set(result.notify ?? [])) {
       this.notifyModLibrary(xuid);
+    }
+    if (result.status === 200 && ["submit", "decide", "pull", "hide", "suspend", "username"].includes(call.op)) {
+      const reason = call.op === "pull" ? "pull" : result.approved !== undefined ? "refresh" : "edit";
+      try { await this.marketSnapshots.publish(reason); }
+      catch { return { status: 503, body: { error: "Saved. Publication is pending and will retry automatically." } }; }
     }
     return { status: result.status, body: result.body };
   }
@@ -771,7 +829,11 @@ export class Hub extends DurableObject<Env> {
       return;
     }
     const hash = await sha256Base64Url(normalizeLinkCode(code));
-    const result = this.ctx.storage.transactionSync(() => this.market.linkXbox(hash, state.xuid, state.displayName, now));
+    const result = this.ctx.storage.transactionSync(() => {
+      const linked = this.market.linkXbox(hash, state.xuid, state.displayName, now);
+      if (linked.ok) this.profiles.recordOutfit(state.xuid, true);
+      return linked;
+    });
     send(ws, { type: "account_link_result", ...result });
     if (result.ok) {
       this.notifyModLibrary(state.xuid);
@@ -808,21 +870,10 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
-  /** Cron recovery for committed decisions interrupted by missing files or signing failures. */
+  /** Recover committed decisions and renew signed revocations even on an idle marketplace. */
   async recoverModPublications(): Promise<void> {
     for (const id of this.market.pendingPublications(Date.now())) await this.publishMod(id);
-  }
-
-  /** The signed list of pulled versions, briefly reused until a pull; the signature is null without a signing key. */
-  async modRevocations(): Promise<{ body: string; signature: string | null }> {
-    const now = Date.now(), revision = this.market.revocationRevision;
-    let signed = reusableRevocations(this.revocationMemo, revision, now);
-    if (!signed) {
-      const body = this.market.revocations(now), key = this.env.MARKETPLACE_SIGNING_KEY;
-      // A pull during signing leaves this list unreusable, because its revision is already behind.
-      this.revocationMemo = signed = { body, signature: key ? await signText(key, body) : null, at: now, revision };
-    }
-    return { body: signed.body, signature: signed.signature };
+    await this.marketSnapshots.publish("refresh");
   }
 
   /** Reads paid ownership from the durable database, including after hibernation. */
@@ -838,8 +889,8 @@ export class Hub extends DurableObject<Env> {
       "SELECT item_id FROM cosmetic_entitlements WHERE xuid = ? ORDER BY item_id", xuid,
     ).toArray().map((row) => row.item_id));
     const tags = this.market.collections(xuid);
-    if (tags.length) for (const item of this.cosmeticCatalog.items) {
-      if (!item.free && item.tags.some(tag => tags.includes(tag))) items.add(item.id);
+    if (tags.length) for (const item of [...this.cosmeticCatalog.items, ...this.cosmeticCatalog.emotes]) {
+      if (!item.free && item.tags?.some(tag => tags.includes(tag))) items.add(item.id);
     }
     if (this.byXuid.has(xuid)) this.entitlements.set(xuid, { catalog: this.cosmeticCatalog, items });
     return items;
@@ -933,20 +984,46 @@ export class Hub extends DurableObject<Env> {
 
   /** Validates ownership atomically before replacing every socket's account snapshot. */
   private onLoadout(ws: WebSocket, state: Ready, message: LoadoutState): void {
-    const sources = [...(this.byXuid.get(state.xuid) ?? [])];
-    if (sources.some((source) => {
+    if ([...(this.byXuid.get(state.xuid) ?? [])].some((source) => {
       const current = this.sessions.get(source);
       return current?.stage === "ready" && (current.loadout?.revision ?? -1) >= message.revision;
     })) return;
     const slots = this.ownedLoadout(state.xuid, message.slots);
     if (slots === null) { send(ws, { type: "error", code: "invalid_loadout" }); return; }
-    for (const source of sources) {
+    this.shareLoadout(ws, state, { type: "loadout", revision: message.revision, slots });
+    if (state.visible) this.profiles.recordOutfit(state.xuid);
+    this.broadcastLoadout(state);
+  }
+
+  /** Syncs the game loadout across sockets. A hidden update can reach the profile only when its source becomes visible. */
+  private shareLoadout(ws: WebSocket, state: Ready, loadout: LoadoutState): void {
+    for (const source of this.byXuid.get(state.xuid) ?? []) {
       const current = this.sessions.get(source);
       if (current?.stage === "ready") this.save(source, {
-        ...current, loadout: { type: "loadout", revision: message.revision, slots },
+        ...current, loadout,
+        profileLoadout: state.visible ? loadout : current.profileLoadout,
+        privateLoadoutSource: !state.visible && source === ws,
       });
     }
-    this.broadcastLoadout(state);
+  }
+
+  /** Returns the last publicly eligible outfit while the account has a visible connection. */
+  private visibleOutfit(xuid: string): Record<string, string | null> | null {
+    for (const ws of this.byXuid.get(xuid) ?? []) {
+      const session = this.sessions.get(ws);
+      if (session?.stage === "ready" && session.visible && session.profileLoadout) return session.profileLoadout.slots;
+    }
+    return null;
+  }
+
+  /** Answers one profile request against the current catalog. */
+  async profile(call: ProfileCall): Promise<ProfileResult> {
+    this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS);
+    const answer = () => handleProfile(this.profiles, call, Date.now());
+    const { renamed, ...result } = call.op === "read" ? answer() : this.ctx.storage.transactionSync(answer);
+    // The new name is saved and its snapshots are queued, so a failed publication waits for cron instead of failing the rename.
+    if (renamed) await this.marketSnapshots.publish("edit").catch(() => {});
+    return result;
   }
 
   /** Rechecks grants for new state and replay so a revoked grant cannot survive hibernation. */
@@ -1017,15 +1094,31 @@ export class Hub extends DurableObject<Env> {
       }
       return;
     }
+    const cinnabar = xuids.filter((xuid) => this.visibleXuid(xuid, now) !== null);
+    const byUuid = uuids.flatMap((id) => {
+      const xuid = this.visibleXuid(id, now);
+      return xuid === null ? [] : [{ id, xuid }];
+    });
+    const matches = [...cinnabar.map((xuid) => ({ id: xuid, xuid })), ...byUuid];
+    const contributors = matches.filter(({ xuid }) => this.market.isContributor(xuid)).map(({ id }) => id);
+    const unverified = matches.filter(({ xuid }) => this.unverified(xuid)).map(({ id }) => id);
+    // Only players this result already reports, so a missing profile says nothing about anyone else.
+    const profiles = matches.flatMap(({ id, xuid }) => {
+      const handle = this.profiles.listedHandle(xuid);
+      return handle ? [{ id, handle }] : [];
+    });
     send(ws, {
-      type: "lookup_result", id: lookup.id,
-      cinnabar: xuids.filter((xuid) => this.isVisible(xuid)),
-      ...(lookup.uuids !== undefined ? { cinnabar_uuids: uuids.filter((uuid) => this.isVisible(uuid)) } : {}),
+      type: "lookup_result", id: lookup.id, cinnabar,
+      ...(lookup.uuids !== undefined ? { cinnabar_uuids: byUuid.map(({ id }) => id) } : {}),
+      ...(contributors.length ? { contributors } : {}),
+      ...(unverified.length ? { unverified } : {}),
+      ...(profiles.length ? { profiles } : {}),
     });
   }
 
   /** Emits one point per counter per invocation; callers aggregate loops, and analytics failures are dropped. */
-  private count(event: "admission_refused" | "authentication_failed" | "overload_closed" | "lookup", value = 1): void {
+  private count(event: "admission_refused" | "authentication_failed" | "overload_closed" | "lookup"
+    | "release_proven" | "release_unproven", value = 1): void {
     count(this.env.METRICS, event, value);
   }
 
@@ -1043,16 +1136,16 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
-  /** Checks active and retained visibility for either kind of identifier. */
-  private isVisible(identifier: string): boolean {
+  /** Resolves a lookup identifier to its XUID only while it has active or retained visible presence. */
+  private visibleXuid(identifier: string, now: number): string | null {
     for (const ws of this.byXuid.get(identifier) ?? this.byUuid.get(identifier) ?? []) {
       const state = this.sessions.get(ws);
-      if (state?.stage === "ready" && state.visible) return true;
+      if (state?.stage === "ready" && state.visible) return state.xuid;
     }
-    const until = this.linger.get(identifier);
-    if (until !== undefined && until > Date.now()) return true;
+    const retained = this.linger.get(identifier);
+    if (retained && retained.until > now) return retained.xuid;
     this.linger.delete(identifier);
-    return false;
+    return null;
   }
 
   private reject(ws: WebSocket): void {
@@ -1151,8 +1244,11 @@ export class Hub extends DurableObject<Env> {
       if (!this.byXuid.has(attachment.xuid)) this.entitlements.delete(attachment.xuid);
       if (attachment.visible || (!this.byXuid.has(attachment.xuid) && this.linger.has(attachment.xuid))) {
         const deadline = Date.now() + PRESENCE_LINGER_MS;
-        this.linger.set(attachment.xuid, deadline);
-        this.linger.set(attachment.uuid, deadline);
+        // A hidden connection only extends what a visible one left, including the build it proved.
+        const provenBuild = attachment.visible ? attachment.provenBuild : this.linger.get(attachment.xuid)?.provenBuild;
+        const retained = { until: deadline, xuid: attachment.xuid, provenBuild };
+        this.linger.set(attachment.xuid, retained);
+        this.linger.set(attachment.uuid, retained);
         this.ctx.waitUntil(this.scheduleAlarm(deadline));
       }
       if (attachment.emote) this.broadcastEmote({ ...attachment, emote: undefined }, Date.now());
