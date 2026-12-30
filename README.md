@@ -300,6 +300,39 @@ Then set the `MARKETPLACE_ORIGIN`, `GOOGLE_CLIENT_ID` and `OWNER_EMAILS` variabl
   are separate from merging the API code.
   See [deployment and recovery](docs/marketplace.md#deployment-and-recovery).
 
+## Clips
+
+Signed-in players publish short videos exported from their replays; anyone with the link can watch them at
+`cinnabar.gg/clip/<id>`. Accounts, sessions, CSRF and allowed origins are the marketplace's.
+
+| Route | Who |
+| --- | --- |
+| `POST /v1/clips?public=1` with an optional `title` (80 characters) and `show_owner=1`; the MP4 is the body | signed in |
+| `GET /v1/clips/:id` | public; `{id, title, owner, seconds, width, height, bytes, created_at}` |
+| `GET /v1/clips/:id/video` | public MP4 with single byte ranges |
+| `GET /v1/clips?owner=<username>` | public `{clips}`, newest first: only the clips that player chose to show their name on |
+| `GET /v1/clips/mine` | signed in; `{clips, limit, max_bytes, max_seconds, removals?}` with up to 20 recent `{clip_id, reason, at}` notices |
+| `POST /v1/clips/:id/delete` | the uploader |
+| `POST /v1/clips/:id/reports` `{reason: private, harassment, sexual, violent, stolen or other, details}` | signed in |
+| `GET /v1/clips/reports` | staff; newest 200 reports, excluding their own clips. Follow the `Link` header for the next page |
+| `POST /v1/clips/:id/remove` `{reason, player_reason?}` | staff with a sign-in from the last ten minutes |
+
+- `public=1` states that the uploader confirmed the clip becomes public. `owner` is null unless they sent `show_owner=1`.
+  The name follows handle changes. Clip attribution is separate from publishing or deleting a profile.
+- Upload the exported web MP4 with a `Content-Length` of at most 50 MiB. The Worker checks up to 1 MiB of header
+  for one H.264 video track (up to 1920 pixels per side), optional AAC-LC audio, a 120-second limit with 100 ms
+  of audio padding, sample byte counts and supported metadata. It does not decode samples or inspect their content.
+- An account can start 10 uploads and send 10 reports per rolling day, and keep 20 clips. Storage stops at 20 GiB.
+  A changed report replaces the previous one and counts again. An identical retry leaves its timestamp unchanged.
+- Staff cannot moderate their own clips. Only owners can remove clips by admins or owners. The audit view shows
+  `reason` to other staff. The uploader sees only `player_reason` or a generic message.
+- Clip responses use `no-store`. Withdrawal, account deletion and suspension stop new playback requests immediately.
+  Suspended players can still delete their uploads. The minute cron retries failed file deletions and clears
+  unfinished uploads after an hour. Suspending an account alone leaves its files intact.
+
+Uploads answer 503 until the `CLIP_UPLOADS` variable is `on`. Before deploying, create the private bucket, because the
+deploy fails without it: `pnpm exec wrangler r2 bucket create cinnabar-clips`.
+
 ## Creator setups
 
 A player can share their cosmetics, packs, mods, HUD, video settings and controls. The public link

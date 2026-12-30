@@ -12,6 +12,7 @@ import { isChannel, isModHostRevisionsRequest, isReleaseHookRequest } from "./pr
 import { hubFor } from "./routing";
 import { editorialRoutes } from "./servers/routes";
 import { marketplaceRoutes } from "./marketplace/routes";
+import { clipRoutes, purgeClips } from "./clips/routes";
 import { setupRoutes } from "./setups";
 import { profileRoutes } from "./profiles/routes";
 import { renewRevocations } from "./marketplace/revocations";
@@ -200,6 +201,7 @@ async function publishOfficial(body: ModRelease, env: Env): Promise<204 | 403 | 
 app.route("/v1/setups", setupRoutes);
 app.route("/v1", profileRoutes);
 app.route("/v1", marketplaceRoutes);
+app.route("/v1", clipRoutes);
 app.route("/v1", editorialRoutes);
 app.route("/v1", benchmarkRoutes);
 
@@ -262,6 +264,7 @@ export default {
       Promise.resolve().then(() => hubFor(env).recordOnlineCount()).catch(error => { count(env.METRICS, "history_publish_failed"); throw error; }),
       recoverMarketplace(env),
       Promise.resolve().then(() => hubFor(env).maintainEditorial()),
+      purgeClips(env),
     ]);
     for (const result of results) if (result.status === "rejected") throw result.reason;
   },

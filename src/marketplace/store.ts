@@ -385,6 +385,47 @@ export class MarketplaceStore {
       `CREATE TRIGGER IF NOT EXISTS profile_reports_erase AFTER UPDATE ON profile_reports WHEN NEW.status != 'open' AND NEW.erase = 1 BEGIN
         UPDATE profile_reports SET ${erased} WHERE id = NEW.id; END`,
       `UPDATE profile_reports SET ${erased} WHERE status != 'open' AND erase = 1`);
+    // Earlier clip builds created the first two tables on startup. Keep their columns intact for rollback.
+    migrate(19,
+      `CREATE TABLE IF NOT EXISTS clips (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, state TEXT NOT NULL, title TEXT NOT NULL,
+        show_owner INTEGER NOT NULL, bytes INTEGER NOT NULL, seconds REAL NOT NULL DEFAULT 0, width INTEGER NOT NULL DEFAULT 0,
+        height INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, purged INTEGER NOT NULL DEFAULT 0)`,
+      "CREATE INDEX IF NOT EXISTS clips_account ON clips (account_id, created_at)",
+      `UPDATE clips SET state = 'removed', title = '', purged = 0
+        WHERE state != 'removed' AND NOT EXISTS (SELECT 1 FROM accounts WHERE id = clips.account_id)`,
+      "CREATE INDEX IF NOT EXISTS clips_unpurged ON clips (state, created_at) WHERE purged = 0",
+      "CREATE INDEX IF NOT EXISTS clips_purged ON clips (created_at) WHERE purged = 1",
+      `CREATE TABLE IF NOT EXISTS clip_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, clip_id TEXT NOT NULL, reporter TEXT NOT NULL,
+        reason TEXT NOT NULL, details TEXT NOT NULL, at INTEGER NOT NULL, UNIQUE (clip_id, reporter))`,
+      "CREATE INDEX IF NOT EXISTS clip_reports_reporter ON clip_reports (reporter, at)",
+      "CREATE INDEX IF NOT EXISTS clip_reports_queue ON clip_reports (at DESC, id DESC)",
+      "CREATE TABLE IF NOT EXISTS clip_report_edits (reporter TEXT NOT NULL, at INTEGER NOT NULL)",
+      "CREATE INDEX IF NOT EXISTS clip_report_edits_reporter ON clip_report_edits (reporter, at)",
+      "CREATE INDEX IF NOT EXISTS clip_report_edits_at ON clip_report_edits (at)",
+      `CREATE TRIGGER IF NOT EXISTS clips_account_deleted AFTER DELETE ON accounts BEGIN
+        UPDATE clips SET state = 'removed', title = '', purged = 0 WHERE account_id = OLD.id AND state != 'removed';
+      END`,
+      `CREATE TABLE IF NOT EXISTS clip_removals (clip_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, at INTEGER NOT NULL,
+        reason TEXT NOT NULL, staff_note TEXT NOT NULL)`,
+      "CREATE INDEX IF NOT EXISTS clip_removals_account ON clip_removals (account_id, at DESC)",
+      `INSERT OR IGNORE INTO clip_removals (clip_id, account_id, at, reason, staff_note)
+        SELECT a.target, COALESCE(c.account_id, ''), a.at, '${HIDDEN_BY_STAFF}', a.note
+        FROM staff_audit a LEFT JOIN clips c ON c.id = a.target WHERE a.action = 'removed clip'`,
+      `UPDATE staff_audit SET note = (SELECT reason FROM clip_removals WHERE clip_id = target)
+        WHERE action = 'removed clip' AND target IN (SELECT clip_id FROM clip_removals)`);
+    // A withdrawn clip can have many reports. Schedule only its oldest one and let each batch advance the queue.
+    migrate(20,
+      ...(lacks("clips", "purge_token") ? ["ALTER TABLE clips ADD COLUMN purge_token TEXT NOT NULL DEFAULT ''"] : []),
+      "CREATE INDEX IF NOT EXISTS clip_reports_clip_at ON clip_reports (clip_id, at)",
+      "CREATE TABLE IF NOT EXISTS clip_report_cleanup (clip_id TEXT PRIMARY KEY, at INTEGER NOT NULL)",
+      "CREATE INDEX IF NOT EXISTS clip_report_cleanup_at ON clip_report_cleanup (at)",
+      `CREATE TRIGGER IF NOT EXISTS clip_reports_withdrawn AFTER UPDATE OF state ON clips
+        WHEN OLD.state = 'public' AND NEW.state = 'removed' BEGIN
+        INSERT OR IGNORE INTO clip_report_cleanup SELECT clip_id, at FROM clip_reports
+          WHERE clip_id = NEW.id ORDER BY at LIMIT 1;
+      END`,
+      `INSERT OR IGNORE INTO clip_report_cleanup SELECT r.clip_id, MIN(r.at) FROM clip_reports r
+        WHERE NOT EXISTS (SELECT 1 FROM clips c WHERE c.id = r.clip_id AND c.state = 'public') GROUP BY r.clip_id`);
   }
 
   /** The version already committed from exactly this official release, or null. */
@@ -489,6 +530,7 @@ export class MarketplaceStore {
     return ok({});
   }
 
+  /** An account with its effective role, or null when it doesn't exist. */
   account(id: string): Account | null {
     const row = this.sql.exec<{ id: string; username: string | null; email: string; email_verified: number; role: string; suspended: number }>(
       "SELECT id, username, email, email_verified, role, suspended FROM accounts WHERE id = ?", id).toArray()[0];
@@ -528,6 +570,7 @@ export class MarketplaceStore {
     return session;
   }
 
+  /** Resolves a moderator, admin or owner, checking the CSRF token when they are about to `write`. */
   staff(caller: Caller, now: number, write: boolean): (Account & { created_at: number }) | MarketResult {
     const session = write ? this.writer(caller, now) : this.session(caller, now);
     if (!session) return fail(401, SIGN_IN_FIRST);
@@ -536,6 +579,7 @@ export class MarketplaceStore {
     return { ...session.account, created_at: session.created_at };
   }
 
+  /** The public name of an account. */
   name(id: string): string {
     return this.sql.exec<{ username: string | null }>("SELECT username FROM accounts WHERE id = ?", id)
       .toArray()[0]?.username ?? "Cinnabar player";
@@ -1355,12 +1399,16 @@ export class MarketplaceStore {
     if ("status" in staff) return staff;
     const admin = managesStaff(staff);
     if (rolesOnly && !admin) return fail(403, DASHBOARD_ONLY);
-    return ok(this.sql.exec<{ at: number; actor: string; action: string; target: string; note: string }>(
-      `SELECT at, actor, action, target, note FROM staff_audit WHERE (owner_only = 0 OR ?)
-        ${rolesOnly ? "AND (action LIKE 'changed role%' OR action LIKE '% contributor')" : ""} ORDER BY id DESC LIMIT 200`, Number(admin)).toArray()
-      .map((e) => ({ ...e, actor_name: e.actor === "system" ? "Cinnabar" : this.name(e.actor), target_name: this.targetName(e.target),
-        // A note about the reader's own profile can name who reported it.
-        note: e.target === staff.id && e.action.includes("profile") ? "" : e.note })));
+    return ok(this.sql.exec<{ at: number; actor: string; actor_name: string; action: string; target: string; note: string }>(
+      `SELECT a.at, a.actor, a.action, a.target,
+        CASE WHEN a.actor = 'system' THEN 'Cinnabar' ELSE COALESCE(u.username, 'Cinnabar player') END AS actor_name,
+        CASE WHEN a.action = 'removed clip' THEN IIF(r.account_id != '' AND r.account_id != ?1, r.staff_note, '')
+          WHEN a.target = ?1 AND a.action LIKE '%profile%' THEN '' ELSE a.note END AS note
+        FROM staff_audit a LEFT JOIN accounts u ON u.id = a.actor
+        LEFT JOIN clip_removals r ON a.action = 'removed clip' AND r.clip_id = a.target
+        WHERE (a.owner_only = 0 OR ?2)
+        ${rolesOnly ? "AND (a.action LIKE 'changed role%' OR a.action LIKE '% contributor')" : ""} ORDER BY a.id DESC LIMIT 200`,
+      staff.id, Number(admin)).toArray().map(e => ({ ...e, target_name: e.action === "removed clip" ? null : this.targetName(e.target) })));
   }
 
   /** Decided versions due to publish at `now`, longest overdue first, for the same gate immediate publication uses. */

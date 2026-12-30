@@ -7,6 +7,7 @@ import { readComponent } from "./marketplace/component";
 import { storeComponentIcon } from "./marketplace/uploads";
 import { modAssetKey, MAX_MOD_ASSET_BYTES } from "./mod-assets";
 import { DurableObject } from "cloudflare:workers";
+import { ClipStore, type ClipCall, type ClipPurge, type ClipResult } from "./clips/store";
 import { MarketplaceStore, handle, type MarketCall, type MarketResult, type RoleRow } from "./marketplace/store";
 import { findPlayer, gamertagOf, sameGamertag, type XboxPlayer } from "./xbox-profiles";
 import { signText } from "./marketplace/signing";
@@ -123,6 +124,7 @@ export class Hub extends DurableObject<Env> {
   private readonly lookupBudgets = new Map<string, LookupBudget>();
   private cosmeticCatalog: Catalog = catalog;
   private readonly market: MarketplaceStore;
+  private readonly clips: ClipStore;
   private readonly profiles: ProfileStore;
   private readonly editorial: Editorial;
   private readonly marketSnapshots: MarketplaceSnapshots;
@@ -135,6 +137,7 @@ export class Hub extends DurableObject<Env> {
     this.history = new PresenceHistory(ctx.storage.sql, env.API_CACHE, env.METRICS);
     this.market = ctx.storage.transactionSync(() => new MarketplaceStore(ctx.storage.sql,
       new Set((env.OWNER_EMAILS ?? "").split(",").map(email => email.trim().toLowerCase()).filter(Boolean))));
+    this.clips = new ClipStore(ctx.storage.sql, this.market);
     // Only a real boolean opts everyone in; the string "false" is truthy.
     const publicByDefault = env.PUBLIC_PROFILES_BY_DEFAULT === true;
     this.profiles = new ProfileStore(ctx.storage.sql, this.market, {
@@ -827,6 +830,21 @@ export class Hub extends DurableObject<Env> {
       catch { return { status: 503, body: { error: "Saved. Publication is pending and will retry automatically." } }; }
     }
     return { status: result.status, body: result.body };
+  }
+
+  /** Answers one clip request. */
+  clip(call: ClipCall): ClipResult {
+    return this.ctx.storage.transactionSync(() => this.clips.handle(call, Date.now()));
+  }
+
+  /** Clips whose files must be deleted, a bounded batch at a time. */
+  clipGarbage(): ClipPurge[] {
+    return this.ctx.storage.transactionSync(() => this.clips.garbage(Date.now()));
+  }
+
+  /** Records that the files of these clips are gone. */
+  clipsPurged(batch: ClipPurge[]): void {
+    this.ctx.storage.transactionSync(() => this.clips.purged(batch));
   }
 
   /** A connected player's signed identity, which is fresher than any public lookup. */

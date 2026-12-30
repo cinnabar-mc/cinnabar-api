@@ -4,13 +4,15 @@ import worker from "../src/index";
 import { publishRevocations, revocationBody, REVOCATIONS_KEY } from "../src/marketplace/revocations";
 import { signText } from "../src/marketplace/signing";
 
-const maintenance = vi.hoisted(() => ({ maintainEditorial: vi.fn(), recordOnlineCount: vi.fn(), recoverModPublications: vi.fn() }));
+const maintenance = vi.hoisted(() => ({ clipGarbage: vi.fn(), clipsPurged: vi.fn(), maintainEditorial: vi.fn(), recordOnlineCount: vi.fn(), recoverModPublications: vi.fn() }));
 vi.mock("../src/routing", () => ({ hubFor: () => maintenance }));
 afterEach(() => vi.restoreAllMocks());
 beforeEach(() => {
   maintenance.maintainEditorial.mockReset().mockResolvedValue(undefined);
   maintenance.recordOnlineCount.mockReset().mockResolvedValue(undefined);
   maintenance.recoverModPublications.mockReset().mockResolvedValue(undefined);
+  maintenance.clipsPurged.mockReset();
+  maintenance.clipGarbage.mockReset().mockResolvedValue([]);
 });
 
 it("still recovers marketplace publications when the history cache fails", async () => {
@@ -19,6 +21,17 @@ it("still recovers marketplace publications when the history cache fails", async
   await expect(worker.scheduled(createScheduledController(), env)).rejects.toBe(failure);
   expect(maintenance.recoverModPublications).toHaveBeenCalledOnce();
   expect(maintenance.maintainEditorial).toHaveBeenCalledOnce();
+  expect(maintenance.clipGarbage).toHaveBeenCalledOnce();
+});
+
+it("keeps other cron jobs running when the clip queue is unavailable", async () => {
+  const failure = new Error("clip queue unavailable");
+  maintenance.clipGarbage.mockRejectedValueOnce(failure);
+  await expect(worker.scheduled(createScheduledController(), env)).rejects.toBe(failure);
+  expect(maintenance.recordOnlineCount).toHaveBeenCalledOnce();
+  expect(maintenance.recoverModPublications).toHaveBeenCalledOnce();
+  expect(maintenance.maintainEditorial).toHaveBeenCalledOnce();
+  expect(maintenance.clipsPurged).not.toHaveBeenCalled();
 });
 
 it("still publishes presence history when marketplace recovery fails", async () => {

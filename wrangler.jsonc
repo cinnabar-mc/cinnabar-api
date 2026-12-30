@@ -28,6 +28,8 @@
     "RELEASE_PROOF_MIN_BUILD": 227,
     "GOOGLE_CLIENT_ID": "662205004327-ea4m7qoli4fdnulrcash7q9in385s557.apps.googleusercontent.com",
     "OWNER_EMAILS": "google@restartfu.com",
+    // Clip uploads answer 503 until this is "on"; watching, deleting and moderating clips never depend on it.
+    "CLIP_UPLOADS": "off",
     // The authorization service's OIDC issuer for Minecraft multiplayer tokens.
     "ISSUER": "https://authorization.franchise.minecraft-services.net/"
   },
@@ -37,6 +39,8 @@
     { "binding": "COSMETIC_ASSETS", "bucket_name": "cinnabar-cosmetics" },
     // Submitted mod components, keyed by SHA-256. Create it before deploying: `wrangler r2 bucket create cinnabar-mods`.
     { "binding": "MOD_FILES", "bucket_name": "cinnabar-mods" },
+    // Uploaded clips. Create it before deploying: `wrangler r2 bucket create cinnabar-clips`.
+    { "binding": "CLIP_FILES", "bucket_name": "cinnabar-clips" },
     { "binding": "API_CACHE", "bucket_name": "cinnabar-api-cache" }
   ],
   "durable_objects": {
