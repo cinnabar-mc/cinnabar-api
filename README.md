@@ -487,6 +487,9 @@ cp .dev.vars.example .dev.vars && pnpm dev
 `ISSUER` (in `wrangler.jsonc`) is the multiplayer-token OIDC issuer; its JWKS is found through
 `<issuer>/.well-known/openid-configuration`.
 
+The `Review record` check stays red until a maintainer reviews your latest commit. That is expected,
+and you don't need to do anything about it.
+
 ## Deploy
 
 The Worker is configured for the `api.cinnabar.gg` custom domain and keeps
