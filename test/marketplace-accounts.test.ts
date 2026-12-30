@@ -207,7 +207,7 @@ describe("one-time usernames", () => {
     expect((await (await b.get("/me")).json() as Me).account.username).toBeNull();
   });
 
-  it.each(["cinnabar", "admin", "administrator", "moderator", "mod", "staff", "official", "support", "system", "root", "owner", "null", "undefined"])("reserves %s case-insensitively", async username => {
+  it.each(["cinnabar", "admin", "administrator", "moderator", "mod", "staff", "official", "support", "system", "root", "owner", "partner", "partners", "null", "undefined"])("reserves %s case-insensitively", async username => {
     const b = await browser();
     const response = await b.post("/me/username", { username: username.toUpperCase() });
     expect(response.status).toBe(400);

@@ -811,11 +811,11 @@ export class Hub extends DurableObject<Env> {
    */
   async marketplace(call: MarketCall): Promise<MarketResult> {
     // Load before mutating so no socket can replay a revoked grant between commit and cache invalidation.
-    if (this.byXuid.size && ["contributor", "role", "signin", "unlink"].includes(call.op)) {
+    if (this.byXuid.size && ["contributor", "partner", "role", "signin", "unlink"].includes(call.op)) {
       this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS);
     }
-    if (call.op === "contributor") {
-      const gamertag = this.market.gamertagToFind(call, call.body, Date.now());
+    if (call.op === "contributor" || call.op === "partner") {
+      const gamertag = this.market.gamertagToFind(call, call.op, call.body, Date.now());
       if (gamertag) call = { ...call, player: this.connectedPlayer(ready => sameGamertag(ready.displayName, gamertag)) ?? await findPlayer(gamertag) };
     }
     const result = this.ctx.storage.transactionSync(() => {
@@ -862,7 +862,7 @@ export class Hub extends DurableObject<Env> {
     return null;
   }
 
-  /** Fills in and remembers the gamertags of contributors added by XUID; a failed lookup leaves the name empty. */
+  /** Fills in and remembers the missing Xbox membership names; a failed lookup leaves the name empty. */
   private async nameContributors(rows: RoleRow[]): Promise<void> {
     await Promise.all(rows.filter(row => row.xuid && !row.gamertag).slice(0, 10).map(async (row) => {
       const xuid = row.xuid!;
@@ -1024,11 +1024,23 @@ export class Hub extends DurableObject<Env> {
     this.entitlements.delete(xuid);
     const items = this.ownedCosmetics(xuid);
     if (!force && previous?.size === items.length && items.every(id => previous.has(id))) return items;
+    const now = Date.now();
+    const stopped: Ready[] = [];
     for (const ws of this.byXuid.get(xuid) ?? []) {
-      if (this.sessions.get(ws)?.stage !== "ready") continue;
-      send(ws, { type: "cosmetic_ownership", owned_cosmetics: items });
       const state = this.sessions.get(ws);
-      if (state?.stage === "ready") this.broadcastLoadout(state);
+      if (state?.stage !== "ready") continue;
+      send(ws, { type: "cosmetic_ownership", owned_cosmetics: items });
+      if (state.emote && !this.mayPlay(xuid, state.emote.id)) {
+        const next = { ...state, emote: undefined };
+        this.save(ws, next);
+        stopped.push(next);
+      }
+    }
+    // A stop falls back to the account's other sockets, so every revoked emote must be cleared first.
+    for (const state of stopped) this.broadcastEmote(state, now);
+    for (const ws of this.byXuid.get(xuid) ?? []) {
+      const current = this.sessions.get(ws);
+      if (current?.stage === "ready") this.broadcastLoadout(current);
     }
     return items;
   }
@@ -1151,6 +1163,7 @@ export class Hub extends DurableObject<Env> {
       return xuid === null ? [] : [{ id, xuid }];
     });
     const matches = [...cinnabar.map((xuid) => ({ id: xuid, xuid })), ...byUuid];
+    const partners = matches.filter(({ xuid }) => this.market.isPartner(xuid)).map(({ id }) => id);
     const contributors = matches.filter(({ xuid }) => this.market.isContributor(xuid)).map(({ id }) => id);
     const unverified = matches.filter(({ xuid }) => this.unverified(xuid)).map(({ id }) => id);
     // Only players this result already reports, so a missing profile says nothing about anyone else.
@@ -1162,6 +1175,7 @@ export class Hub extends DurableObject<Env> {
       type: "lookup_result", id: lookup.id, cinnabar,
       ...(lookup.uuids !== undefined ? { cinnabar_uuids: byUuid.map(({ id }) => id) } : {}),
       ...(contributors.length ? { contributors } : {}),
+      ...(partners.length ? { partners } : {}),
       ...(unverified.length ? { unverified } : {}),
       ...(profiles.length ? { profiles } : {}),
     });

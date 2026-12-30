@@ -254,6 +254,12 @@ their signed statements. The `mod_trust` table and old scan columns stay in plac
 but are no longer read.
 
 Staff cannot hide or restore their own listing or resolve reports about their own mod.
+Admins and owners can manage Contributor and Media Partner memberships at `/v1/staff/roles`.
+GET returns one row per account, including unlinked Xbox members, with nullable `contributor_id` and `partner_id`.
+POST takes a reason, an optional `kind` (`contributor` by default or `partner`), and either
+`action: "grant"` with a gamertag or `action: "revoke"` with that membership's numeric `id`.
+Writes require CSRF and a sign-in within ten minutes. Both audit views restrict these changes to admins and owners.
+
 Any staff member can hide a listing, but only admins can hide the Official Mod or restore a listing.
 Approving, pulling and suspending need a sign-in from the last ten minutes, like role changes; an older
 one gets a 401 asking the person to sign in again. `GET /v1/staff/people` includes emails only for admins. The hide route's

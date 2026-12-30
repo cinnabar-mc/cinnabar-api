@@ -15,7 +15,7 @@ import { marketplaceRoutes } from "../src/marketplace/routes";
 import { CLIENT_REVISION, REVIEW_POLICY } from "../src/marketplace/review";
 import { BodyLimitError, readLimited } from "../src/marketplace/uploads";
 import { OAUTH_STATE_MS, sealSignIn } from "../src/marketplace/oauth-state";
-import { MarketplaceStore, SESSION_OPS, anonymousResult, type MarketCall } from "../src/marketplace/store";
+import { MarketplaceStore, SESSION_OPS, anonymousResult, type MarketCall, type RoleRow } from "../src/marketplace/store";
 import { signText } from "../src/marketplace/signing";
 import { hub, installFakeIssuer, login, type Client } from "./helpers";
 import { component, pngIcon } from "./component-fixtures";
@@ -1558,8 +1558,7 @@ describe("listing addresses", () => {
 
 describe("admin role dashboard", () => {
   const path = "/staff/roles";
-  type Row = { account_id: string | null; username: string | null; xuid: string | null; gamertag: string | null; contributor_id: number | null; role: string | null };
-  const roster = async (browser: Browser) => await (await browser.get(path)).json() as Row[];
+  const roster = async (browser: Browser) => await (await browser.get(path)).json() as RoleRow[];
   /** Answers public Xbox lookups from `names` (XUID to gamertag) and counts them; `stale` maps an old name to an XUID. */
   function fakeProfiles(names: Record<string, string>, stale: Record<string, string> = {}): string[] {
     const spy = vi.mocked(globalThis.fetch), previous = spy.getMockImplementation()!, asked: string[] = [];
@@ -1580,9 +1579,9 @@ describe("admin role dashboard", () => {
   const restore: (() => void)[] = [];
   afterEach(() => restore.splice(0).forEach(undo => undo()));
 
-  it("is for admins and owners, behind CSRF, a recent sign-in and a reason", async () => {
+  it.each([undefined, "partner"])("checks authority, CSRF, recent sign-in and reason before resolving a %s grant", async kind => {
     const asked = fakeProfiles({ "99101": "Artist One" });
-    const grant = { gamertag: "artistone", action: "grant", reason: "Created a model" };
+    const grant = { kind, gamertag: "artistone", action: "grant", reason: "Created a model" };
     const owner = await signIn(OWNER, "OreKeeper");
     const player = await signIn("99012", "DashPlayer"), moderator = await signIn("99015", "DashMod"), admin = await signIn("99013", "DashAdmin");
     await promote(owner, "DashAdmin", "admin");
@@ -1593,6 +1592,17 @@ describe("admin role dashboard", () => {
     }
     expect((await api(path)).status).toBe(401);
     expect((await api(path + "/audit")).status).toBe(401);
+    expect((await api(path, { method: "POST", headers: { Origin: SITE, "Content-Type": "application/json" },
+      body: JSON.stringify(grant) })).status).toBe(401);
+    await runInDurableObject(hub(), (_: Hub, state) => {
+      state.storage.sql.exec("UPDATE accounts SET suspended = 1 WHERE username = 'DashAdmin'");
+    });
+    expect((await admin.post(path, grant)).status).toBe(403);
+    await runInDurableObject(hub(), (_: Hub, state) => {
+      state.storage.sql.exec("UPDATE accounts SET suspended = 0 WHERE username = 'DashAdmin'");
+    });
+    for (const kind of [null, "", "admin", 1]) expect((await admin.post(path, { ...grant, kind })).status).toBe(400);
+    expect((await admin.post(path, { ...grant, reason: "\ud800" })).status).toBe(422);
     expect((await api(path, { method: "POST", headers: { Cookie: admin.cookie, Origin: SITE,
       "Content-Type": "application/json" }, body: JSON.stringify(grant) })).status).toBe(403);
     expect((await admin.post(path, { ...grant, reason: "" })).status).toBe(400);
@@ -1600,6 +1610,7 @@ describe("admin role dashboard", () => {
     // Nothing above may reach the lookup service.
     expect(asked).toEqual([]);
 
+    expect((await admin.post(path, { ...grant, gamertag: "Absent" })).status).toBe(404);
     const added = await admin.post(path, grant);
     expect(added.status).toBe(200);
     expect(await added.json()).toEqual({ gamertag: "Artist One" });
@@ -1608,7 +1619,8 @@ describe("admin role dashboard", () => {
     for (const page of ["/staff/audit", path + "/audit"]) expect(await (await admin.get(page)).text()).toContain(grant.reason);
     const history = await (await admin.get(path + "/audit")).json() as { action: string; target_name: string | null }[];
     expect(history).toContainEqual(expect.objectContaining({ action: "changed role to admin", target_name: "DashAdmin" }));
-    expect(history.every(entry => /^changed role|contributor$/.test(entry.action))).toBe(true);
+    expect(history.map(entry => entry.action)).toContain(`added ${kind ?? "contributor"}`);
+    expect(history.every(entry => /^changed role|contributor$|partner$/.test(entry.action))).toBe(true);
     expect(await (await admin.get(path)).text()).not.toContain("@test.invalid");
     // Contributors aside, an admin's authority over staff is unchanged.
     expect((await admin.post("/staff/people/role", { username: "DashPlayer", role: "admin", reason: "No" })).status).toBe(403);
@@ -1617,6 +1629,152 @@ describe("admin role dashboard", () => {
     });
     expect((await owner.post(path, { ...grant, gamertag: "Someone" })).status).toBe(401);
     expect(asked).not.toContain("xuid/Someone");
+  });
+
+  it("combines both Xbox memberships before and after linking and revokes only the selected one", async () => {
+    const owner = await signIn(OWNER, "OreKeeper"), mod = await signIn("99022", "MediaMod");
+    await promote(owner, "MediaMod", "moderator");
+    fakeProfiles({ "99021": "Media Player" });
+    const grant = { gamertag: "Media Player", action: "grant", reason: "Media program" };
+    const rows = async () => (await roster(owner)).filter(row => row.xuid === "99021");
+    expect((await owner.post(path, { ...grant, kind: "partner" })).status).toBe(200);
+    expect(await rows()).toMatchObject([{ account_id: null, contributor_id: null, partner_id: expect.any(Number), gamertag: "Media Player" }]);
+    expect((await owner.post(path, grant)).status).toBe(200);
+    const both = { contributor_id: expect.any(Number), partner_id: expect.any(Number) };
+    expect(await rows()).toMatchObject([{ ...both, account_id: null, role: null }]);
+    await signIn("99021", "MediaPlayer");
+    expect(await rows()).toMatchObject([{ ...both, username: "MediaPlayer", role: "player" }]);
+    await promote(owner, "MediaPlayer", "admin");
+    expect(await rows()).toMatchObject([{ ...both, role: "admin" }]);
+    const revoke = { action: "revoke", kind: "partner", id: (await rows())[0]!.partner_id, reason: "Media retired" };
+    expect((await owner.post(path, { ...revoke, id: "1" })).status).toBe(400);
+    expect((await owner.post(path, revoke)).status).toBe(200);
+    expect((await owner.post(path, revoke)).status).toBe(404);
+    expect(await rows()).toMatchObject([{ contributor_id: expect.any(Number), partner_id: null, role: "admin" }]);
+    const audit = await (await owner.get(path + "/audit")).json() as { action: string; target: string }[];
+    expect(audit.filter(row => row.target.includes("99021") && row.action.endsWith(" partner")).map(row => row.action)).toEqual(["removed partner", "added partner"]);
+    expect(await (await mod.get("/staff/audit")).text()).not.toContain("Media retired");
+  });
+
+  it("sends partner writes as their own operation, so a Hub without partners can't change a contributor instead", async () => {
+    const owner = await signIn(OWNER, "OreKeeper");
+    fakeProfiles({ "99051": "Shared Number", "99052": "New Partner" });
+    const id = 990510;
+    await runInDurableObject(hub(), (_: Hub, state) => {
+      for (const table of ["contributors", "partners"]) state.storage.sql.exec(`INSERT INTO ${table} (id, xuid) VALUES (?, '99051')`, id);
+    });
+    const members = () => runInDurableObject(hub(), (_: Hub, state) => Object.fromEntries(["contributors", "partners"].map(table =>
+      [table, state.storage.sql.exec<{ xuid: string }>(`SELECT xuid FROM ${table} WHERE xuid IN ('99051', '99052')`).toArray().map(row => row.xuid)])));
+    const both = { contributors: ["99051"], partners: ["99051"] };
+    const ops: string[] = [];
+    /** Posts through a Worker whose Hub predates partners: it ignores `kind` and has no `partner` operation. */
+    const postToOlderHub = (body: object) => marketplaceRoutes.request(`https://api.test${path}`, {
+      method: "POST", body: JSON.stringify(body),
+      headers: { Cookie: owner.cookie, Origin: SITE, "X-Cinnabar-CSRF": owner.csrf, "Content-Type": "application/json" },
+    }, { ...env, HUB: { idFromName: () => "older", get: () => ({ marketplace: async (call: MarketCall & { body: object }) => {
+      ops.push(call.op);
+      if (call.op !== "contributor") throw new Error(`No such operation: ${call.op}`);
+      return hub().marketplace({ ...call, body: { ...call.body, kind: undefined } });
+    } }) } } as unknown as Env);
+    const revoke = { action: "revoke", id, reason: "Retired" }, grant = { action: "grant", gamertag: "New Partner", reason: "Welcome" };
+    for (const change of [revoke, grant]) expect((await postToOlderHub({ ...change, kind: "partner" })).status).toBe(500);
+    expect(await members()).toEqual(both);
+    expect((await postToOlderHub(grant)).status).toBe(200);
+    expect((await postToOlderHub({ ...revoke, kind: "contributor" })).status).toBe(200);
+    expect(await members()).toEqual({ contributors: ["99052"], partners: ["99051"] });
+    expect(ops).toEqual(["partner", "partner", "contributor", "contributor"]);
+
+    // The Hub refuses a body that names the other membership, so neither operation can write the other's table.
+    const who = { session: await sha256Base64Url(owner.cookie.split("=")[1]!), csrf: owner.csrf };
+    for (const [op, kind] of [["contributor", "partner"], ["partner", "contributor"], ["partner", undefined]] as const) {
+      for (const change of [revoke, grant]) expect(await hub().marketplace({ ...who, op, body: { ...change, kind } }), `${op} ${kind}`).toMatchObject({ status: 400 });
+    }
+    expect((await owner.post(path, { ...revoke, kind: "partner" })).status).toBe(200);
+    expect(await members()).toEqual({ contributors: ["99052"], partners: [] });
+  });
+
+  it("refreshes partner ownership live and strips revoked cosmetics and emotes from nearby viewers", async () => {
+    const item = { ...catalog.items[0]!, id: "fixture:partner", free: false, tags: ["partner"] };
+    const emote = { ...catalog.emotes[0]!, id: "fixture:partner_dance", free: false, tags: ["partner"] };
+    await env.COSMETIC_ASSETS.put(CATALOG_KEY, JSON.stringify({
+      ...catalog, version: catalog.version + 1, items: [...catalog.items, item], emotes: [...catalog.emotes, emote],
+    }));
+    try {
+      const owner = await signIn(OWNER, "OreKeeper");
+      await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
+      const xuid = "99031", watcher = "99032", lateWatcher = "99033";
+      const { client } = await login({ xuid, xname: "Media Star" });
+      const { client: peer } = await login({ xuid: watcher });
+      const { client: late } = await login({ xuid: lateWatcher });
+      open.push(client, peer, late);
+      expect(await peer.lookup([xuid], 1)).toEqual({ type: "lookup_result", id: 1, cinnabar: [xuid] });
+      expect((await owner.post(path, { kind: "partner", action: "grant", gamertag: "Media Star", reason: "Welcome" })).status).toBe(200);
+      expect(await next(client, "grant")).toEqual({ type: "cosmetic_ownership", owned_cosmetics: [item.id, emote.id] });
+      expect(await peer.lookup([xuid], 2)).toMatchObject({ partners: [xuid] });
+      const reads = await runInDurableObject(hub(), (_: Hub, state) => {
+        const exec = vi.spyOn(state.storage.sql, "exec");
+        return () => { const count = exec.mock.calls.length; exec.mockRestore(); return count; };
+      });
+      expect(await peer.lookup([xuid], 5)).toMatchObject({ partners: [xuid] });
+      expect(reads()).toBe(0);
+      client.send({ type: "emote_state", emote_id: emote.id, elapsed_ms: 0, xuids: [watcher, lateWatcher] });
+      const slots = { [item.slot]: item.id };
+      client.send({ type: "loadout", revision: 1, slots });
+      await client.lookup([], 3);
+      peer.send({ type: "emote_state", emote_id: null, elapsed_ms: 0, xuids: [xuid] });
+      expect(await next(peer, "dancing")).toMatchObject({ type: "emote", emote_id: emote.id });
+      expect(await next(peer, "equipped")).toMatchObject({ type: "loadout", slots });
+      const id = (await roster(owner)).find(row => row.xuid === xuid)!.partner_id;
+      expect((await owner.post(path, { kind: "partner", action: "revoke", id, reason: "Retired" })).status).toBe(200);
+      expect(await next(client, "revoke")).toEqual({ type: "cosmetic_ownership", owned_cosmetics: [] });
+      expect(await next(peer, "emote stopped")).toMatchObject({ type: "emote", emote_id: null });
+      expect((await next(peer, "withdrawn")).slots).toEqual({});
+      late.send({ type: "emote_state", emote_id: null, elapsed_ms: 0, xuids: [xuid] });
+      expect((await next(late, "late loadout only")).type).toBe("loadout");
+      expect(await peer.lookup([xuid], 4)).toEqual({ type: "lookup_result", id: 4, cinnabar: [xuid] });
+    } finally {
+      await env.COSMETIC_ASSETS.delete(CATALOG_KEY);
+      await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
+    }
+  });
+
+  it("never replays a revoked emote from an account's other connection", async () => {
+    const emote = { ...catalog.emotes[0]!, id: "fixture:partner_duet", free: false, tags: ["partner"] };
+    await env.COSMETIC_ASSETS.put(CATALOG_KEY, JSON.stringify({ ...catalog, version: catalog.version + 1, emotes: [...catalog.emotes, emote] }));
+    try {
+      const owner = await signIn(OWNER, "OreKeeper");
+      await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
+      const xuid = "99061", watcher = "99062";
+      const first = await login({ xuid, xname: "Duet Star" }), second = await login({ xuid, xname: "Duet Star" });
+      const { client: peer } = await login({ xuid: watcher });
+      open.push(first.client, second.client, peer);
+      expect((await owner.post(path, { kind: "partner", action: "grant", gamertag: "Duet Star", reason: "Welcome" })).status).toBe(200);
+      /** The emotes the watcher received before a marker lookup, which the Hub answers in order. */
+      const watched = async (id: number) => {
+        peer.send({ type: "lookup", id, xuids: [] });
+        const seen: unknown[] = [];
+        for (let message = await next(peer, "marker"); message.type !== "lookup_result"; message = await next(peer, "marker")) {
+          if (message.type === "emote") seen.push(message.emote_id);
+        }
+        return seen;
+      };
+      peer.send({ type: "emote_state", emote_id: null, elapsed_ms: 0, xuids: [xuid] });
+      await watched(1);
+      for (const { client } of [first, second]) {
+        expect(await next(client, "grant")).toMatchObject({ type: "cosmetic_ownership", owned_cosmetics: [emote.id] });
+        client.send({ type: "emote_state", emote_id: emote.id, elapsed_ms: 0, xuids: [watcher] });
+        await client.lookup([], 1);
+      }
+      expect(await watched(2)).toEqual([emote.id, emote.id]);
+      const id = (await roster(owner)).find(row => row.xuid === xuid)!.partner_id;
+      expect((await owner.post(path, { kind: "partner", action: "revoke", id, reason: "Retired" })).status).toBe(200);
+      const stopped = await watched(3);
+      expect(stopped).toContain(null);
+      expect(stopped).not.toContain(emote.id);
+    } finally {
+      await env.COSMETIC_ASSETS.delete(CATALOG_KEY);
+      await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
+    }
   });
 
   it("gives contributors restricted emotes and relays them for nobody else", async () => {
@@ -1754,6 +1912,25 @@ describe("admin role dashboard", () => {
       await env.COSMETIC_ASSETS.delete(CATALOG_KEY);
       await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
     }
+  });
+
+  it("preserves partners on migration replay and only fills missing names from public guesses", async () => {
+    await runInDurableObject(env.HUB.get(env.HUB.idFromName("partner-migration")), (_: Hub, state) => {
+      const sql = state.storage.sql;
+      sql.exec("INSERT INTO partners (xuid) VALUES ('99041')");
+      sql.exec("DELETE FROM market_schema WHERE version = 19");
+      const store = new MarketplaceStore(sql, new Set());
+      expect(store.collections("99041")).toEqual(["partner"]);
+      store.nameContributor("99041", "Guessed", true);
+      expect(sql.exec("SELECT gamertag FROM partners").one().gamertag).toBe("Guessed");
+      store.nameContributor("99041", "Signed");
+      store.nameContributor("99041", "Stale", true);
+      const exec = vi.spyOn(sql, "exec");
+      store.nameContributor("99042", "Nonmember");
+      expect(exec).not.toHaveBeenCalled();
+      exec.mockRestore();
+      expect(sql.exec("SELECT xuid, gamertag FROM partners").toArray()).toEqual([{ xuid: "99041", gamertag: "Signed" }]);
+    });
   });
 
   it("moves linked and unlinked memberships to their Xbox account and records any without one", async () => {
