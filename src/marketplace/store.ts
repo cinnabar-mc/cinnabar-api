@@ -1236,7 +1236,8 @@ export class MarketplaceStore {
    * A public lookup is only a `guess`: it fills an empty name and never replaces a signed one.
    */
   nameContributor(xuid: string, gamertag: string, guess = false): void {
-    for (const table of ["contributors", "partners"]) {
+    const tables = [...(this.isContributor(xuid) ? ["contributors"] : []), ...(this.isPartner(xuid) ? ["partners"] : [])];
+    for (const table of tables) {
       this.sql.exec(`UPDATE ${table} SET gamertag = ? WHERE xuid = ? AND ${guess ? "gamertag IS NULL" : "gamertag IS NOT ?"}`,
         gamertag, xuid, ...(guess ? [] : [gamertag]));
     }

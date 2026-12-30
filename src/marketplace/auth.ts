@@ -42,7 +42,7 @@ export const HANDLE = new RegExp(schema.$defs.ProfileHandle.pattern);
 export const USERNAME_RULES = "Use 3–16 ASCII letters, digits or underscores. Staff and project names are reserved.";
 /** Staff titles, other brands, and names the website uses or may use as routes. The project's own name is refused anywhere in a handle. */
 const RESERVED_USERNAMES = new Set(["admin", "administrator", "moderator", "mod", "staff", "official", "support", "system", "root", "owner",
-  "developer", "dev", "contributor", "founder", "team", "help", "security", "null", "undefined", "anonymous",
+  "developer", "dev", "contributor", "partner", "partners", "founder", "team", "help", "security", "null", "undefined", "anonymous",
   "mojang", "minecraft", "microsoft", "xbox",
   "about", "account", "api", "app", "clip", "clips", "dashboard", "docs", "download", "downloads", "legal", "login", "logout", "marketplace",
   "me", "mods", "news", "privacy", "profile", "profiles", "report", "reports", "search", "servers", "settings", "setup", "setups", "shop",

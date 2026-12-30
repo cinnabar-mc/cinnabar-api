@@ -1841,7 +1841,10 @@ describe("admin role dashboard", () => {
       expect(sql.exec("SELECT gamertag FROM partners").one().gamertag).toBe("Guessed");
       store.nameContributor("99041", "Signed");
       store.nameContributor("99041", "Stale", true);
+      const exec = vi.spyOn(sql, "exec");
       store.nameContributor("99042", "Nonmember");
+      expect(exec).not.toHaveBeenCalled();
+      exec.mockRestore();
       expect(sql.exec("SELECT xuid, gamertag FROM partners").toArray()).toEqual([{ xuid: "99041", gamertag: "Signed" }]);
     });
   });
