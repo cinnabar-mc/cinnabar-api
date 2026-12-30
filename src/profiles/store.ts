@@ -49,8 +49,10 @@ export type ProfileResult = MarketResult & { renamed?: boolean; next?: string };
 export class ProfileStore {
   /** Handles linked from in-game player lists by XUID, kept until a profile or identity changes so lookups read no storage. */
   private listed?: { identities: number; handles: Map<string, string> };
-/** A later edit or unlink invalidates a client or HTTP skin write while its object is in flight. */
-  private readonly syncing = new Map<string, { hash: string; slim: boolean; token?: number }>();
+  /** A later edit or unlink invalidates a client write while its object is in flight. */
+  private readonly syncing = new Map<string, { hash: string; slim: boolean }>();
+  /** A delete or newer upload invalidates an HTTP skin write while its object is in flight. */
+  private readonly uploads = new Map<string, number>();
   private uploadSeq = 0;
 
   constructor(private readonly sql: SqlStorage, private readonly market: MarketplaceStore, private readonly wardrobe: Wardrobe,
@@ -197,6 +199,7 @@ export class ProfileStore {
   /** Points the profile at a successfully stored object, retaining the source for unlink and manual priority. */
   private recordSkin(id: string, hash: string, slim: boolean, xuid: string | null, now: number): void {
     this.syncing.delete(id);
+    if (xuid === null) this.uploads.delete(id);
     this.sql.exec("INSERT OR REPLACE INTO profile_skins (account_id, sha256, slim, source_xuid, updated_at) VALUES (?, ?, ?, ?, ?)",
       id, hash, Number(slim), xuid, now);
   }
@@ -204,6 +207,7 @@ export class ProfileStore {
   /** Forgets the account's reference without deleting bytes another profile may use. */
   private deleteSkin(id: string): void {
     this.syncing.delete(id);
+    this.uploads.delete(id);
     this.sql.exec("DELETE FROM profile_skins WHERE account_id = ?", id);
   }
 
@@ -216,11 +220,12 @@ export class ProfileStore {
     if (typeof edit === "string" && !this.admitEdit(id, now)) return TOO_MANY_EDITS;
     if (edit === "admit") {
       const token = ++this.uploadSeq;
-      this.syncing.set(id, { hash: "", slim: false, token });
+      this.syncing.delete(id);
+      this.uploads.set(id, token);
       return ok({ token });
     }
     if (edit === "delete") this.deleteSkin(id);
-    else if (this.syncing.get(id)?.token === edit.token) this.recordSkin(id, edit.sha256, edit.slim, null, now);
+    else if (this.uploads.get(id) === edit.token) this.recordSkin(id, edit.sha256, edit.slim, null, now);
     return this.mine(caller, now);
   }
 

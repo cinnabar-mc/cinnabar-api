@@ -811,6 +811,16 @@ describe("profile skins", () => {
       expect(profiles.editSkin(player.caller, "delete", now).status).toBe(200);
       expect(profiles.editSkin(player.caller, { sha256: "c".repeat(64), slim: true, token }, now).status).toBe(200);
       expect((profiles.mine(player.caller, now).body as Mine).skin).toBeNull();
+      // Client sync or Xbox unlink during an in-flight HTTP upload never discards the manual upload.
+      const admitted2 = profiles.editSkin(player.caller, "admit", now);
+      expect(admitted2.status).toBe(200);
+      const { token: token2 } = admitted2.body as { token: number };
+      profiles.clearOutfit(player.id);
+      await profiles.syncSkin(player.id, xuid, "d".repeat(64), false, now, async () => true);
+      expect(profiles.editSkin(player.caller, { sha256: "e".repeat(64), slim: false, token: token2 }, now).status).toBe(200);
+      expect((profiles.mine(player.caller, now).body as Mine).skin).toEqual({
+        url: "/v1/me/profile/skin/" + "e".repeat(64), slim: false, source: "upload",
+      });
     });
   });
 
