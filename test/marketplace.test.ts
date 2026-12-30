@@ -1656,6 +1656,43 @@ describe("admin role dashboard", () => {
     expect(await (await mod.get("/staff/audit")).text()).not.toContain("Media retired");
   });
 
+  it("sends partner writes as their own operation, so a Hub without partners can't change a contributor instead", async () => {
+    const owner = await signIn(OWNER, "OreKeeper");
+    fakeProfiles({ "99051": "Shared Number", "99052": "New Partner" });
+    const id = 990510;
+    await runInDurableObject(hub(), (_: Hub, state) => {
+      for (const table of ["contributors", "partners"]) state.storage.sql.exec(`INSERT INTO ${table} (id, xuid) VALUES (?, '99051')`, id);
+    });
+    const members = () => runInDurableObject(hub(), (_: Hub, state) => Object.fromEntries(["contributors", "partners"].map(table =>
+      [table, state.storage.sql.exec<{ xuid: string }>(`SELECT xuid FROM ${table} WHERE xuid IN ('99051', '99052')`).toArray().map(row => row.xuid)])));
+    const both = { contributors: ["99051"], partners: ["99051"] };
+    const ops: string[] = [];
+    /** Posts through a Worker whose Hub predates partners: it ignores `kind` and has no `partner` operation. */
+    const postToOlderHub = (body: object) => marketplaceRoutes.request(`https://api.test${path}`, {
+      method: "POST", body: JSON.stringify(body),
+      headers: { Cookie: owner.cookie, Origin: SITE, "X-Cinnabar-CSRF": owner.csrf, "Content-Type": "application/json" },
+    }, { ...env, HUB: { idFromName: () => "older", get: () => ({ marketplace: async (call: MarketCall & { body: object }) => {
+      ops.push(call.op);
+      if (call.op !== "contributor") throw new Error(`No such operation: ${call.op}`);
+      return hub().marketplace({ ...call, body: { ...call.body, kind: undefined } });
+    } }) } } as unknown as Env);
+    const revoke = { action: "revoke", id, reason: "Retired" }, grant = { action: "grant", gamertag: "New Partner", reason: "Welcome" };
+    for (const change of [revoke, grant]) expect((await postToOlderHub({ ...change, kind: "partner" })).status).toBe(500);
+    expect(await members()).toEqual(both);
+    expect((await postToOlderHub(grant)).status).toBe(200);
+    expect((await postToOlderHub({ ...revoke, kind: "contributor" })).status).toBe(200);
+    expect(await members()).toEqual({ contributors: ["99052"], partners: ["99051"] });
+    expect(ops).toEqual(["partner", "partner", "contributor", "contributor"]);
+
+    // The Hub refuses a body that names the other membership, so neither operation can write the other's table.
+    const who = { session: await sha256Base64Url(owner.cookie.split("=")[1]!), csrf: owner.csrf };
+    for (const [op, kind] of [["contributor", "partner"], ["partner", "contributor"], ["partner", undefined]] as const) {
+      for (const change of [revoke, grant]) expect(await hub().marketplace({ ...who, op, body: { ...change, kind } }), `${op} ${kind}`).toMatchObject({ status: 400 });
+    }
+    expect((await owner.post(path, { ...revoke, kind: "partner" })).status).toBe(200);
+    expect(await members()).toEqual({ contributors: ["99052"], partners: [] });
+  });
+
   it("refreshes partner ownership live and strips revoked cosmetics and emotes from nearby viewers", async () => {
     const item = { ...catalog.items[0]!, id: "fixture:partner", free: false, tags: ["partner"] };
     const emote = { ...catalog.emotes[0]!, id: "fixture:partner_dance", free: false, tags: ["partner"] };
@@ -1695,6 +1732,45 @@ describe("admin role dashboard", () => {
       late.send({ type: "emote_state", emote_id: null, elapsed_ms: 0, xuids: [xuid] });
       expect((await next(late, "late loadout only")).type).toBe("loadout");
       expect(await peer.lookup([xuid], 4)).toEqual({ type: "lookup_result", id: 4, cinnabar: [xuid] });
+    } finally {
+      await env.COSMETIC_ASSETS.delete(CATALOG_KEY);
+      await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
+    }
+  });
+
+  it("never replays a revoked emote from an account's other connection", async () => {
+    const emote = { ...catalog.emotes[0]!, id: "fixture:partner_duet", free: false, tags: ["partner"] };
+    await env.COSMETIC_ASSETS.put(CATALOG_KEY, JSON.stringify({ ...catalog, version: catalog.version + 1, emotes: [...catalog.emotes, emote] }));
+    try {
+      const owner = await signIn(OWNER, "OreKeeper");
+      await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);
+      const xuid = "99061", watcher = "99062";
+      const first = await login({ xuid, xname: "Duet Star" }), second = await login({ xuid, xname: "Duet Star" });
+      const { client: peer } = await login({ xuid: watcher });
+      open.push(first.client, second.client, peer);
+      expect((await owner.post(path, { kind: "partner", action: "grant", gamertag: "Duet Star", reason: "Welcome" })).status).toBe(200);
+      /** The emotes the watcher received before a marker lookup, which the Hub answers in order. */
+      const watched = async (id: number) => {
+        peer.send({ type: "lookup", id, xuids: [] });
+        const seen: unknown[] = [];
+        for (let message = await next(peer, "marker"); message.type !== "lookup_result"; message = await next(peer, "marker")) {
+          if (message.type === "emote") seen.push(message.emote_id);
+        }
+        return seen;
+      };
+      peer.send({ type: "emote_state", emote_id: null, elapsed_ms: 0, xuids: [xuid] });
+      await watched(1);
+      for (const { client } of [first, second]) {
+        expect(await next(client, "grant")).toMatchObject({ type: "cosmetic_ownership", owned_cosmetics: [emote.id] });
+        client.send({ type: "emote_state", emote_id: emote.id, elapsed_ms: 0, xuids: [watcher] });
+        await client.lookup([], 1);
+      }
+      expect(await watched(2)).toEqual([emote.id, emote.id]);
+      const id = (await roster(owner)).find(row => row.xuid === xuid)!.partner_id;
+      expect((await owner.post(path, { kind: "partner", action: "revoke", id, reason: "Retired" })).status).toBe(200);
+      const stopped = await watched(3);
+      expect(stopped).toContain(null);
+      expect(stopped).not.toContain(emote.id);
     } finally {
       await env.COSMETIC_ASSETS.delete(CATALOG_KEY);
       await loadCatalog(env.COSMETIC_ASSETS, Date.now(), true);

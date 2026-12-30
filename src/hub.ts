@@ -811,11 +811,11 @@ export class Hub extends DurableObject<Env> {
    */
   async marketplace(call: MarketCall): Promise<MarketResult> {
     // Load before mutating so no socket can replay a revoked grant between commit and cache invalidation.
-    if (this.byXuid.size && ["contributor", "role", "signin", "unlink"].includes(call.op)) {
+    if (this.byXuid.size && ["contributor", "partner", "role", "signin", "unlink"].includes(call.op)) {
       this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS);
     }
-    if (call.op === "contributor") {
-      const gamertag = this.market.gamertagToFind(call, call.body, Date.now());
+    if (call.op === "contributor" || call.op === "partner") {
+      const gamertag = this.market.gamertagToFind(call, call.op, call.body, Date.now());
       if (gamertag) call = { ...call, player: this.connectedPlayer(ready => sameGamertag(ready.displayName, gamertag)) ?? await findPlayer(gamertag) };
     }
     const result = this.ctx.storage.transactionSync(() => {
@@ -1025,6 +1025,7 @@ export class Hub extends DurableObject<Env> {
     const items = this.ownedCosmetics(xuid);
     if (!force && previous?.size === items.length && items.every(id => previous.has(id))) return items;
     const now = Date.now();
+    const stopped: Ready[] = [];
     for (const ws of this.byXuid.get(xuid) ?? []) {
       const state = this.sessions.get(ws);
       if (state?.stage !== "ready") continue;
@@ -1032,8 +1033,12 @@ export class Hub extends DurableObject<Env> {
       if (state.emote && !this.mayPlay(xuid, state.emote.id)) {
         const next = { ...state, emote: undefined };
         this.save(ws, next);
-        this.broadcastEmote(next, now);
+        stopped.push(next);
       }
+    }
+    // A stop falls back to the account's other sockets, so every revoked emote must be cleared first.
+    for (const state of stopped) this.broadcastEmote(state, now);
+    for (const ws of this.byXuid.get(xuid) ?? []) {
       const current = this.sessions.get(ws);
       if (current?.stage === "ready") this.broadcastLoadout(current);
     }

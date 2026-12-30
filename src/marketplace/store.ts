@@ -1282,9 +1282,9 @@ export class MarketplaceStore {
     })));
   }
 
-  /** Checks a membership change up to its target, so nobody else can make the API look up gamertags. */
-  private contributorChange(caller: Caller, input: unknown, now: number):
-    { actor: string; body: Record<string, unknown>; reason: string; kind: "contributor" | "partner" } | MarketResult {
+  /** Checks a membership change up to its target, so nobody else can make the API look up gamertags. Refuses a body naming another `kind`. */
+  private membershipChange(caller: Caller, kind: Membership, input: unknown, now: number):
+    { actor: string; body: Record<string, unknown>; reason: string } | MarketResult {
     const session = this.writer(caller, now);
     if ("status" in session) return session;
     if (!managesStaff(session.account)) return fail(403, DASHBOARD_ONLY);
@@ -1293,22 +1293,22 @@ export class MarketplaceStore {
     const body = fieldsOf(input);
     if (malformedText(body.reason)) return fail(422, MALFORMED_TEXT);
     const reason = trimmed(body.reason);
-    const { kind = "contributor" } = body;
-    if (kind !== "contributor" && kind !== "partner") return fail(400, "Choose a contributor or partner.");
-    return reason ? { actor: session.account.id, body, reason, kind } : fail(400, "Note why, for the audit log.");
+    const { kind: named = "contributor" } = body;
+    if (named !== kind) return fail(400, "Choose a contributor or partner.");
+    return reason ? { actor: session.account.id, body, reason } : fail(400, "Note why, for the audit log.");
   }
 
-  /** The gamertag an authorized grant names, for the Hub to resolve before `contributor`; null when there's nothing to look up. */
-  gamertagToFind(caller: Caller, input: unknown, now: number): string | null {
-    const change = this.contributorChange(caller, input, now);
+  /** The gamertag an authorized grant names, for the Hub to resolve before `membership`; null when there's nothing to look up. */
+  gamertagToFind(caller: Caller, kind: Membership, input: unknown, now: number): string | null {
+    const change = this.membershipChange(caller, kind, input, now);
     return "status" in change || change.body.action !== "grant" ? null : parseGamertag(change.body.gamertag);
   }
 
   /** Adds the Xbox account `player` that the Hub resolved, or removes the exact membership the admin reviewed. */
-  contributor(caller: Caller, input: unknown, now: number, player?: XboxPlayer | null): MarketResult {
-    const change = this.contributorChange(caller, input, now);
+  membership(caller: Caller, kind: Membership, input: unknown, now: number, player?: XboxPlayer | null): MarketResult {
+    const change = this.membershipChange(caller, kind, input, now);
     if ("status" in change) return change;
-    const { actor, body, reason, kind } = change;
+    const { actor, body, reason } = change;
     const table = kind === "partner" ? "partners" : "contributors";
     if (body.action === "grant") {
       if (!parseGamertag(body.gamertag)) return fail(400, "Enter an Xbox gamertag.");
@@ -1415,11 +1415,14 @@ export class MarketplaceStore {
   }
 }
 
+/** An Xbox membership and the operation that changes it. Separate operations make a Hub without partners refuse their writes. */
+type Membership = "contributor" | "partner";
+
 /** One marketplace request from the Worker, carrying the caller's session hash and CSRF header. */
 export type MarketCall = Caller & (
   | { op: "release"; slug: string; version: string; sha256: string }
   | { op: "me" } | { op: "mine" } | { op: "queue" } | { op: "reports" }
-  | { op: "roles" } | { op: "role-audit" } | { op: "contributor"; body: unknown; player?: XboxPlayer | null }
+  | { op: "roles" } | { op: "role-audit" } | { op: Membership; body: unknown; player?: XboxPlayer | null }
   | { op: "people" } | { op: "audit" } | { op: "signout" }
   | { op: "send"; slug: string } | { op: "remove"; slug: string; body: unknown } | { op: "report"; slug: string; body: unknown }
   | { op: "upload-auth" } | { op: "precheck"; body: unknown } | { op: "submit"; body: unknown; file: SubmittedFile }
@@ -1436,7 +1439,7 @@ export type MarketCall = Caller & (
  * the same answer from them. A test checks every one against the Hub's actual anonymous answer.
  */
 export const SESSION_OPS = ["me", "mine", "signout", "username", "link-code", "unlink", "send", "remove", "report", "upload-auth", "precheck", "submit", "version",
-  "decide", "pull", "hide", "resolve", "role", "suspend", "queue", "reports", "people", "roles", "role-audit", "contributor", "audit", "private-media",
+  "decide", "pull", "hide", "resolve", "role", "suspend", "queue", "reports", "people", "roles", "role-audit", "contributor", "partner", "audit", "private-media",
 ] as const satisfies readonly MarketCall["op"][];
 
 /** What a request that needs a session answers without one. */
@@ -1467,7 +1470,7 @@ export function handle(store: MarketplaceStore, call: MarketCall, now: number): 
     case "reports": return store.reports(call, now);
     case "roles": return store.roles(call, now);
     case "role-audit": return store.audit(call, now, true);
-    case "contributor": return store.contributor(call, call.body, now, call.player);
+    case "contributor": case "partner": return store.membership(call, call.op, call.body, now, call.player);
     case "people": return store.people(call, now);
     case "audit": return store.audit(call, now);
     case "send": return store.send(call, call.slug, now);
