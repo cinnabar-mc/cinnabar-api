@@ -63,6 +63,7 @@ Badges are computed on each read and never accepted from a client.
 | --- | --- |
 | `developer` | account role `admin` or `owner` |
 | `contributor` | linked Xbox account in `contributors` |
+| `partner` | linked Xbox account in `partners` (Media Partner) |
 | `verified_creator` | at least one reviewed, public marketplace mod |
 | `early_adopter` | account created before `EARLY_ADOPTER_BEFORE` |
 

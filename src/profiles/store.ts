@@ -118,6 +118,7 @@ export class ProfileStore {
     const earned: Record<Badge, boolean> = {
       developer: atLeast(account, "admin"),
       contributor: !!subject.xuid && this.market.isContributor(subject.xuid),
+      partner: !!subject.xuid && this.market.isPartner(subject.xuid),
       verified_creator: this.market.hasPublicMod(subject.id),
       early_adopter: subject.created_at < EARLY_ADOPTER_BEFORE,
     };

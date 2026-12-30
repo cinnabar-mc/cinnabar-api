@@ -467,7 +467,7 @@
       }
     },
     "LookupResult": {
-      "description": "Each array contains only matches from the corresponding request array. cinnabar_uuids may be omitted when no UUID array was requested. contributors repeats the matches that belong to contributors. unverified repeats the matches connected with a client build that did not prove it came from the project's release CI. profiles names the matches whose public profiles can be opened from the player list. Each optional array can be omitted when empty.",
+      "description": "Each array contains only matches from the corresponding request array. cinnabar_uuids may be omitted when no UUID array was requested. contributors and partners repeat the matches with each membership. A match can appear in both. unverified repeats the matches connected with a client build that did not prove it came from the project's release CI. profiles names the matches whose public profiles can be opened from the player list. Each optional array can be omitted when empty.",
       "type": "object",
       "required": [
         "type",
@@ -496,6 +496,20 @@
           }
         },
         "contributors": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Xuid"
+              },
+              {
+                "$ref": "#/$defs/Uuid"
+              }
+            ]
+          }
+        },
+        "partners": {
           "type": "array",
           "maxItems": 256,
           "items": {
@@ -2627,6 +2641,7 @@
       "enum": [
         "developer",
         "contributor",
+        "partner",
         "verified_creator",
         "early_adopter"
       ]

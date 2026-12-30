@@ -862,7 +862,7 @@ export class Hub extends DurableObject<Env> {
     return null;
   }
 
-  /** Fills in and remembers the gamertags of contributors added by XUID; a failed lookup leaves the name empty. */
+  /** Fills in and remembers the missing Xbox membership names; a failed lookup leaves the name empty. */
   private async nameContributors(rows: RoleRow[]): Promise<void> {
     await Promise.all(rows.filter(row => row.xuid && !row.gamertag).slice(0, 10).map(async (row) => {
       const xuid = row.xuid!;
@@ -1151,6 +1151,7 @@ export class Hub extends DurableObject<Env> {
       return xuid === null ? [] : [{ id, xuid }];
     });
     const matches = [...cinnabar.map((xuid) => ({ id: xuid, xuid })), ...byUuid];
+    const partners = matches.filter(({ xuid }) => this.market.isPartner(xuid)).map(({ id }) => id);
     const contributors = matches.filter(({ xuid }) => this.market.isContributor(xuid)).map(({ id }) => id);
     const unverified = matches.filter(({ xuid }) => this.unverified(xuid)).map(({ id }) => id);
     // Only players this result already reports, so a missing profile says nothing about anyone else.
@@ -1162,6 +1163,7 @@ export class Hub extends DurableObject<Env> {
       type: "lookup_result", id: lookup.id, cinnabar,
       ...(lookup.uuids !== undefined ? { cinnabar_uuids: byUuid.map(({ id }) => id) } : {}),
       ...(contributors.length ? { contributors } : {}),
+      ...(partners.length ? { partners } : {}),
       ...(unverified.length ? { unverified } : {}),
       ...(profiles.length ? { profiles } : {}),
     });
