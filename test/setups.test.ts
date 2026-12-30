@@ -66,8 +66,13 @@ async function account(o: { role?: string; xuid?: string; username?: string } = 
   if (o.xuid) await sql("INSERT INTO xbox_links (xuid, account_id, gamertag, linked_at) VALUES (?, ?, 'Private', 0)", o.xuid, id);
   const hide = async (body: object) => (await post("/staff/setups/hide", { hidden: true, reason: "Rude name", ...body })).status;
   const reports = async (owner: string) => (await (await get("/staff/setups/reports")).json() as Report[]).filter(row => row.owner === owner);
+  const resolve = async (report: number, note?: string) => (await post(`/staff/setups/reports/${report}/resolve`, { note })).status;
+  /** The audit notes this staff member can read about one publisher. */
+  const notes = async (owner: string) => (await (await get("/staff/audit")).json() as { target: string; note: string }[])
+    .filter(entry => entry.target === owner).map(entry => entry.note);
+  const unlink = async () => (await post("/me/xbox/unlink")).status;
   const suspend = (suspended: boolean) => sql("UPDATE accounts SET suspended = ? WHERE id = ?", Number(suspended), id);
-  return { id, get, post, hide, reports, suspend };
+  return { id, get, post, hide, reports, resolve, notes, unlink, suspend };
 }
 interface Report { id: number; owner: string; setup_id: string; reporter: string | null; reporter_name: string | null; reason: string; details: string;
   creator: string; document: SetupDocument; hidden: boolean; blocked: boolean }
@@ -277,20 +282,22 @@ describe("suspension and staff moderation", () => {
       [[`restored setup ${id}`, "Fixed"], [`hid setup ${id}`, "Rude name"]]);
   });
 
-  it("keeps a publisher blocked through unlinking, deleting everything and cleanup", async () => {
+  it("keeps a publisher blocked through relinking, deleting everything and cleanup", async () => {
     const creator = await player(), moderator = await account({ role: "moderator" }), admin = await account({ role: "admin" });
     const site = await account({ xuid: creator.xuid });
     const { id, owner } = await creator.publish();
+    expect(await site.unlink()).toBe(204);
+    await creator.client.next();
     expect(await moderator.hide({ owner })).toBe(200);
     const blocked = async () => {
       expect(await listed(owner)).toEqual([]);
       expect(await creator.save(full)).toMatchObject({ ok: false, error: "suspended" });
     };
     expect((await read(`/${id}`)).status).toBe(404);
+    // A block hides setups that were never hidden themselves, and the publisher can tell.
+    expect(await creator.list()).toMatchObject([{ id, hidden: true }]);
     await blocked();
-    expect((await site.post("/me/xbox/unlink")).status).toBe(204);
-    await creator.client.next();
-    expect((await read(`/${id}`)).status).toBe(404);
+    await account({ xuid: creator.xuid });
     await blocked();
     expect(await creator.remove(id)).toMatchObject({ ok: true, setups: [] });
     await cleanup();
@@ -299,6 +306,76 @@ describe("suspension and staff moderation", () => {
     expect(await admin.hide({ owner, hidden: false })).toBe(200);
     // The same owner id publishes again, so staff never lose track of who was blocked.
     expect((await creator.publish()).owner).toBe(owner);
+  });
+
+  it("keeps Xbox linked while staff are reviewing or hiding its setups", async () => {
+    const creator = await player(), site = await account({ xuid: creator.xuid }), reporter = await account(), admin = await account({ role: "admin" });
+    const { id, owner } = await creator.publish();
+    expect((await reporter.post(`/setups/${id}/reports`, { reason: "spam" })).status).toBe(200);
+    const refused = await site.post("/me/xbox/unlink");
+    expect([refused.status, await refused.json()]).toEqual([409, { error: "You can't unlink Xbox while staff are reviewing or hiding your setups." }]);
+    expect((await site.post("/me/xbox/unlink", {}, { "X-Cinnabar-CSRF": "wrong" })).status).toBe(403);
+    expect(await admin.resolve((await admin.reports(owner))[0]!.id, "Fine")).toBe(200);
+    for (const target of [{ id }, { owner }]) {
+      expect(await admin.hide(target)).toBe(200);
+      expect(await site.unlink()).toBe(409);
+      expect(await sql("SELECT account_id FROM xbox_links WHERE xuid = ?", creator.xuid)).toEqual([{ account_id: site.id }]);
+      expect(await admin.hide({ ...target, hidden: false })).toBe(200);
+    }
+    expect(await site.unlink()).toBe(204);
+  });
+
+  it.each([["moderator", "unlinked"], ["moderator", "moved"], ["admin", "unlinked"], ["admin", "moved"]])(
+    "never lets a %s act on their own setups once Xbox is %s", async (role, link) => {
+      const creator = await player(), staff = await account({ role, xuid: creator.xuid }), owner = await account({ role: "owner" });
+      const peer = await account({ role: "admin" }), reporter = await account({ username: `Witness${serial}` });
+      const setup = await creator.publish();
+      // Nothing is reported yet, so nothing holds the link.
+      expect(await staff.unlink()).toBe(204);
+      if (link === "moved") await account({ xuid: creator.xuid });
+      expect((await reporter.post(`/setups/${setup.id}/reports`, { reason: "abusive", details: "Rude" })).status).toBe(200);
+      const [report] = await staff.reports(setup.owner);
+      expect(report).toMatchObject({ reporter: null, reporter_name: null, details: "Rude" });
+      expect(await owner.reports(setup.owner)).toMatchObject([{ reporter: reporter.id }]);
+      expect((await staff.post(`/setups/${setup.id}/reports`, { reason: "spam" })).status).toBe(409);
+
+      const note = `${reporter.id} is right`;
+      expect(await owner.hide({ id: setup.id, reason: note })).toBe(200);
+      for (const target of [{ id: setup.id }, { owner: setup.owner }]) for (const hidden of [true, false]) {
+        expect(await staff.hide({ ...target, hidden })).toBe(403);
+        // An admin's setups stay out of a peer's reach too.
+        if (role === "admin") expect(await peer.hide({ ...target, hidden })).toBe(403);
+      }
+      expect(await staff.resolve(report!.id, "Nothing here")).toBe(403);
+      expect(await owner.resolve(report!.id, note)).toBe(200);
+      expect(await staff.notes(setup.owner)).toEqual(["", ""]);
+      expect(await owner.notes(setup.owner)).toEqual([note, note]);
+    });
+
+  it.each([["linked", false], ["unlinked", true]])("keeps notes redacted for a %s staff member after their setups are deleted and forgotten", async (_, leaves) => {
+    const creator = await player(), moderator = await account({ role: "moderator", xuid: creator.xuid }), other = await account({ role: "admin" });
+    const reporter = await account(), { id, owner } = await creator.publish(), note = `${reporter.id} is right`;
+    expect((await reporter.post(`/setups/${id}/reports`, { reason: "spam" })).status).toBe(200);
+    expect(await other.resolve((await other.reports(owner))[0]!.id, note)).toBe(200);
+    await creator.remove(id);
+    if (leaves) expect(await moderator.unlink()).toBe(204);
+    await cleanup();
+    expect(await sql("SELECT * FROM setup_owners WHERE owner = ?", owner)).toEqual([]);
+    expect(await sql("SELECT * FROM setup_accounts WHERE owner = ?", owner)).toEqual([{ owner, account_id: moderator.id }]);
+    expect(await moderator.notes(owner)).toEqual([""]);
+    expect(await other.notes(owner)).toEqual([note]);
+  });
+
+  it("forgets which accounts were linked once a publisher staff never acted on is cleaned up", async () => {
+    const creator = await player(), first = await account({ xuid: creator.xuid }), { id, owner } = await creator.publish();
+    expect(await first.unlink()).toBe(204);
+    await creator.client.next();
+    const second = await account({ xuid: creator.xuid });
+    const linked = await sql<{ account_id: string }>("SELECT account_id FROM setup_accounts WHERE owner = ?", owner);
+    expect(linked.map(row => row.account_id).sort()).toEqual([first.id, second.id].sort());
+    await creator.remove(id);
+    await cleanup();
+    expect(await sql("SELECT * FROM setup_accounts WHERE owner = ?", owner)).toEqual([]);
   });
 
   it("needs a recent staff sign-in, a reason and authority over the publisher", async () => {
@@ -313,7 +390,9 @@ describe("suspension and staff moderation", () => {
     expect(await visitor.hide({ id: target.id })).toBe(403);
     expect((await visitor.get("/staff/setups/reports")).status).toBe(403);
     for (const [body, status] of [
-      [{}, 422], [{ id: target.id, owner: target.owner }, 422], [{ id: "AAAAAAAAAAAA" }, 404], [{ owner: "AAAAAAAAAAAAAAAA" }, 404],
+      [{}, 422], [{ id: target.id, owner: target.owner }, 422], [{ id: 123 }, 422], [{ owner: [] }, 422],
+      ...[{}, [], false, 123, null].flatMap(wrong => [[{ id: wrong, owner: target.owner }, 422], [{ id: target.id, owner: wrong }, 422]] as const),
+      [{ id: "AAAAAAAAAAAA" }, 404], [{ owner: "AAAAAAAAAAAAAAAA" }, 404],
       [{ id: target.id, reason: " " }, 400], [{ id: target.id, reason: "\ud800" }, 422], [{ id: target.id, hidden: "yes" }, 422],
       [{ id: own.id }, 403], [{ owner: own.owner }, 403],
     ] as const) expect(await moderator.hide(body), JSON.stringify(body)).toBe(status);
@@ -327,15 +406,22 @@ describe("suspension and staff moderation", () => {
   });
 
   it("accepts reports and moderation only from the website's own pages", async () => {
-    const { id } = await (await player()).publish(), reporter = await account(), path = `/setups/${id}/reports`;
+    const { id } = await (await player()).publish(), reporter = await account(), moderator = await account({ role: "moderator" });
+    const path = `/setups/${id}/reports`;
     const preflight = await exports.default.fetch(`https://api.test/v1${path}`, { method: "OPTIONS", headers: { Origin: SITE } });
     expect([preflight.status, preflight.headers.get("Access-Control-Allow-Credentials")]).toEqual([204, "true"]);
-    for (const target of [path, "/staff/setups/hide"]) {
-      expect((await reporter.post(target, { reason: "spam" }, { Origin: "https://evil.test" })).status).toBe(403);
-      expect((await reporter.post(target, { reason: "spam" }, { "X-Cinnabar-CSRF": "wrong" })).status).toBe(403);
+    // Both callers may do this from the website, so only the origin or token can be why they are refused.
+    for (const send of [(headers: Record<string, string>) => reporter.post(path, { reason: "spam" }, headers),
+      (headers: Record<string, string>) => moderator.post("/staff/setups/hide", { id, hidden: true, reason: "Rude name" }, headers)]) {
+      for (const [headers, error] of [[{ Origin: "https://evil.test" }, "Unknown origin."], [{ "X-Cinnabar-CSRF": "wrong" }, "Refresh the page and try again."]] as const) {
+        const refused = await send(headers);
+        expect([refused.status, await refused.json()]).toEqual([403, { error }]);
+      }
     }
+    expect((await read(`/${id}`)).status).toBe(200);
     const accepted = await reporter.post(path, { reason: "spam" });
     expect([accepted.status, accepted.headers.get("Access-Control-Allow-Origin")]).toEqual([200, SITE]);
+    expect(await moderator.hide({ id })).toBe(200);
   });
 
   it("keeps what was reported through edits and deletion until staff resolve it", async () => {
@@ -360,9 +446,8 @@ describe("suspension and staff moderation", () => {
     expect(await moderator.hide({ owner })).toBe(200);
     expect((await moderator.reports(owner)).every(row => row.blocked)).toBe(true);
 
-    const resolve = async (report: number, note?: string) => (await moderator.post(`/staff/setups/reports/${report}/resolve`, { note })).status;
-    expect(await resolve(open[0]!.id)).toBe(400);
-    for (const { id: number } of open) expect([await resolve(number, "Blocked"), await resolve(number, "Again")]).toEqual([200, 404]);
+    expect(await moderator.resolve(open[0]!.id)).toBe(400);
+    for (const { id: number } of open) expect([await moderator.resolve(number, "Blocked"), await moderator.resolve(number, "Again")]).toEqual([200, 404]);
     expect((await moderator.post("/staff/setups/reports/x/resolve", { note: "Bad id" })).status).toBe(404);
     expect(await sql("SELECT * FROM setup_reports WHERE owner = ?", owner)).toEqual([]);
     expect(await (await account({ role: "admin" })).hide({ owner, hidden: false })).toBe(200);
@@ -388,12 +473,10 @@ describe("suspension and staff moderation", () => {
     const [seen] = await moderator.reports(owner);
     expect(seen).toMatchObject({ reporter: null, reporter_name: null, details: "Power trip" });
     expect(await other.reports(owner)).toMatchObject([{ reporter: reporter.id, reporter_name: "BraveVisitor" }]);
-    const resolve = (by: typeof other) => by.post(`/staff/setups/reports/${seen!.id}/resolve`, { note: "BraveVisitor is right" });
-    expect([(await resolve(moderator)).status, (await resolve(await account({ role: "owner" }))).status]).toEqual([403, 200]);
-    const notes = async (by: typeof other) => (await (await by.get("/staff/audit")).json() as { target: string; note: string }[])
-      .filter(entry => entry.target === owner).map(entry => entry.note);
-    expect(await notes(moderator)).toEqual([""]);
-    expect(await notes(other)).toEqual(["BraveVisitor is right"]);
+    expect(await moderator.resolve(seen!.id, "BraveVisitor is right")).toBe(403);
+    expect(await other.resolve(seen!.id, "BraveVisitor is right")).toBe(200);
+    expect(await moderator.notes(owner)).toEqual([""]);
+    expect(await other.notes(owner)).toEqual(["BraveVisitor is right"]);
   });
 });
 
@@ -408,7 +491,11 @@ describe("storage", () => {
         "CREATE INDEX setups_owner ON setups (owner, updated_at DESC)",
         "CREATE INDEX setup_expiry ON setup_owners (window_started) WHERE creator = ''"]) sql.exec(statement);
       const versions = sql.exec("SELECT * FROM market_schema").toArray();
-      sql.exec("INSERT INTO setup_owners VALUES ('1', 'legacy-owner', 'Player', 0, 1)");
+      sql.exec("INSERT INTO setup_owners VALUES ('1', 'legacy-owner', 'Player', 0, 1), ('2', 'damaged-owner', 'Player', 0, 1)");
+      sql.exec("INSERT INTO xbox_links (xuid, account_id, gamertag, linked_at) VALUES ('1', 'legacy-account', 'Player', 0)");
+      for (const [id, document] of [["broken", "{"], ["nameless", '{"schema":1,"packs":[]}'], ["null", "null"]] as const) {
+        sql.exec("INSERT INTO setups VALUES (?, 'damaged-owner', ?, 5, 5)", id, document);
+      }
       const { gui_scale_percent, ...hud } = full.hud;
       for (const [id, document] of [["shared", { ...full, hud: { ...hud, gui_scale: -1 } }], ["undressed", { ...small("Old look"), cosmetics: {} }],
         ["dressed", { ...small("Dressed"), cosmetics: { head: "fixture:hat" } }]] as const) {
@@ -420,10 +507,11 @@ describe("storage", () => {
           ["dressed", "Dressed", ["cosmetics"]], ["shared", "Bridging", ["packs", "mods", "hud", "video", "controls"]], ["undressed", "Old look", []]]);
         expect(store.find("shared")!.document).toEqual({ ...full, hud });
         expect(store.find("undressed")!.document).toEqual(small("Old look"));
+        expect(store.byOwner("damaged-owner").map(({ id, name, parts }) => [id, name, parts])).toEqual([["broken", "", []], ["nameless", "", ["packs"]], ["null", "", []]]);
+        expect(sql.exec("SELECT * FROM setup_accounts WHERE owner = 'legacy-owner'").toArray()).toEqual([{ owner: "legacy-owner", account_id: "legacy-account" }]);
       }
       expect(sql.exec("SELECT * FROM market_schema").toArray()).toEqual(versions);
-      sql.exec("DELETE FROM setups");
-      sql.exec("DELETE FROM setup_owners");
+      for (const statement of ["DELETE FROM setups", "DELETE FROM setup_owners", "DELETE FROM xbox_links WHERE xuid = '1'"]) sql.exec(statement);
     });
   });
 
@@ -586,10 +674,13 @@ describe("untrusted documents", () => {
     }
   });
 
-  it("accepts the client's whole GUI scale range and nothing else", () => {
-    const scaled = (gui_scale_percent: unknown) => admitSetup({ ...full, hud: { ...full.hud, gui_scale_percent } })?.hud?.gui_scale_percent;
-    expect([1, 100, 200].map(scaled)).toEqual([1, 100, 200]);
-    for (const value of [0, -1, 201, 99.5, "100", null]) expect(scaled(value), String(value)).toBeUndefined();
+  it("accepts the client's whole GUI scale range and refuses a setup with any other", async () => {
+    const scaled = (gui_scale_percent: unknown) => ({ ...full, hud: { ...full.hud, gui_scale_percent } });
+    for (const value of [1, 100, 200]) expect(admitSetup(scaled(value))?.hud?.gui_scale_percent).toBe(value);
+    for (const value of [0, -1, 201, 99.5, "100", null]) expect(admitSetup(scaled(value)), String(value)).toBeNull();
+    const { save, list } = await player();
+    for (const value of [0, 201]) expect(await save(scaled(value))).toMatchObject({ ok: false, error: "invalid" });
+    expect(await list()).toEqual([]);
   });
 
   it("trims displayed text and keeps each pack's first entry", () => {

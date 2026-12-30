@@ -189,7 +189,8 @@ mod pages, files and revocations are public.
   Codes are single-use, stored hashed, replace the previous code and expire after ten minutes. Issuance is limited
   to five per account per ten minutes; redemption to ten attempts per connection.
 - `POST /v1/me/xbox/unlink` (session + CSRF) returns 204, clears pending codes and clears delivery to that Xbox.
-  A suspended account gets 403, so its suspension keeps covering what that Xbox account publishes.
+  A suspended account gets 403, so its suspension keeps covering what that Xbox account publishes. The answer is 409
+  while one of its setups is reported or hidden, or staff block it from publishing.
   An Xbox and a Cinnabar account each have at most one link. Unlink on the website before relinking.
   Library selections stay on the Cinnabar account across unlink/relink.
 
@@ -335,12 +336,13 @@ Writes need the session cookie, the website `Origin` and `X-Cinnabar-CSRF`. The 
   unresolved reports from the last day. The report keeps the setup as it was. Staff read the 50 newest open reports.
 - Moderators hide with `{id, hidden, reason}` for one setup, or `{owner, hidden, reason}` for everything a publisher shares
   now or later. A hidden setup answers like an unused ID, even after edits; its publisher still sees it, marked `hidden`.
-- Hiding by `owner` belongs to the publisher's Xbox account. Unlinking the website account, deleting every setup or
-  waiting for cleanup doesn't lift it. Only admins restore, and only owners touch an admin's or owner's setups.
+- Hiding by `owner` belongs to the publisher's Xbox account. Deleting every setup, unlinking or waiting for cleanup
+  doesn't lift it. Only admins restore, and only owners touch an admin's or owner's setups.
 - Suspending the linked website account hides its setups and refuses new ones. A suspended account can't unlink Xbox.
   The player can still list and delete their own setups.
 - Resolving a report needs a `{note}` for the audit log and erases the report. Staff can't act on their own setups, and
-  see neither who reported them nor the notes about them.
+  see neither who reported them nor the notes about them. This covers every account linked while the
+  publisher had a record, even after it unlinks or the setups are gone.
 
 ## Public profiles
 
@@ -355,6 +357,8 @@ A profile belongs to a Cinnabar account. The account ID is its stable public ID 
   ends, unless staff blocked the publisher or a report about them is still open.
 - A setup report stores its reporter, reason and details with the setup's gamertag and document as they were. Resolving
   it erases them; the staff audit log keeps the public owner ID and the staff note.
+- A publisher's record lists the IDs of the Cinnabar accounts linked to it, so staff can't moderate themselves after
+  unlinking. The list goes with the record, or stays without the XUID when the audit log names that publisher.
 - Unique-user tracking retains one salted account digest per successfully authenticated and admitted
   account, indefinitely, separately from online presence. It stores no display names, raw XUIDs,
   activity timestamps or IP addresses. Visibility controls presence; it does not opt out of this

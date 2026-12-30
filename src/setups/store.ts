@@ -18,9 +18,9 @@ export interface PublicSetup {
 }
 export type SetupError = "invalid" | "unowned" | "suspended" | "not_found" | "limit" | "rate_limited";
 
-type Row = { id: string; owner: string; creator: string; xuid: string; created_at: number; updated_at: number; document: string };
+type Row = { id: string; owner: string; creator: string; created_at: number; updated_at: number; document: string };
 type ReportRow = { id: number; owner: string; setup_id: string; reporter: string; reason: string; details: string; creator: string; document: string;
-  at: number; reporter_name: string; hidden: number; blocked: number; xuid: string };
+  at: number; reporter_name: string; hidden: number; blocked: number; own: number };
 
 /** SQL for whether the account linked to `xuid` is suspended. A suspended account can't unlink, so it can't shed this. */
 const suspended = (xuid: string) => `EXISTS (SELECT 1 FROM xbox_links x JOIN accounts a ON a.id = x.account_id WHERE a.suspended = 1 AND x.xuid = ${xuid})`;
@@ -59,6 +59,12 @@ export class Setups {
         reporter TEXT NOT NULL, reason TEXT NOT NULL, details TEXT NOT NULL, creator TEXT NOT NULL, document TEXT NOT NULL, at INTEGER NOT NULL)`,
       "CREATE INDEX IF NOT EXISTS setup_reports_reporter ON setup_reports (reporter, at)",
       "CREATE INDEX IF NOT EXISTS setup_reports_owner ON setup_reports (owner)",
+      // Every account linked to a publisher while they had a record, so unlinking or moving an Xbox account never makes
+      // its setups look like somebody else's to a staff member. The first save adds the current link, the trigger later ones.
+      "CREATE TABLE IF NOT EXISTS setup_accounts (owner TEXT NOT NULL, account_id TEXT NOT NULL, PRIMARY KEY (owner, account_id))",
+      "CREATE INDEX IF NOT EXISTS setup_accounts_account ON setup_accounts (account_id)",
+      `CREATE TRIGGER IF NOT EXISTS setup_accounts_linked AFTER INSERT ON xbox_links BEGIN
+        INSERT OR IGNORE INTO setup_accounts SELECT owner, NEW.account_id FROM setup_owners WHERE xuid = NEW.xuid; END`,
     ]) sql.exec(statement);
     if (!sql.exec("SELECT 1 FROM pragma_table_info('setups') WHERE name = 'parts'").toArray().length) {
       for (const statement of [
@@ -67,10 +73,12 @@ export class Setups {
         "ALTER TABLE setups ADD COLUMN name TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE setups ADD COLUMN parts TEXT NOT NULL DEFAULT '[]'",
         // The first release also stored a GUI scale offset the client no longer uses, and cosmetics left empty.
-        "UPDATE setups SET document = json_remove(document, '$.hud.gui_scale')",
-        "UPDATE setups SET document = json_remove(document, '$.cosmetics') WHERE document -> '$.cosmetics' = '{}'",
-        `UPDATE setups SET name = document ->> '$.name',
-          parts = (SELECT json_group_array(key) FROM json_each(document) WHERE key NOT IN ('schema', 'name'))`,
+        // A damaged document keeps the defaults, because an error here would stop the whole Hub from starting.
+        "UPDATE setups SET document = json_remove(document, '$.hud.gui_scale') WHERE json_valid(document)",
+        "UPDATE setups SET document = json_remove(document, '$.cosmetics') WHERE json_valid(document) AND document -> '$.cosmetics' = '{}'",
+        `UPDATE setups SET name = COALESCE(document ->> '$.name', ''),
+          parts = (SELECT json_group_array(key) FROM json_each(document) WHERE key NOT IN ('schema', 'name')) WHERE json_valid(document)`,
+        "INSERT OR IGNORE INTO setup_accounts SELECT o.owner, x.account_id FROM setup_owners o JOIN xbox_links x ON x.xuid = o.xuid",
         "DROP INDEX IF EXISTS setups_owner",
         // Covers whole listings, so one never reads the pages that hold its documents.
         "CREATE INDEX setups_listing ON setups (owner, updated_at DESC, id, name, parts, hidden)",
@@ -99,6 +107,7 @@ export class Setups {
     } else {
       owner = allocate(12, token => this.sql.exec(`INSERT INTO setup_owners (xuid, owner, creator, window_started, writes)
         VALUES (?, ?, ?, ?, 1) ON CONFLICT(owner) DO NOTHING`, xuid, token, creator, now).rowsWritten > 0);
+      this.sql.exec("INSERT OR IGNORE INTO setup_accounts SELECT ?, account_id FROM xbox_links WHERE xuid = ?", owner, xuid);
     }
     if (id !== undefined) {
       this.sql.exec("UPDATE setups SET name = ?, parts = ?, document = ?, updated_at = ? WHERE id = ?", document.name, parts, text, now, id);
@@ -119,7 +128,11 @@ export class Setups {
 
   /** Drops unused publisher records once their write window ends and returns the next cleanup deadline. */
   expire(now: number): number | null {
-    this.sql.exec(`DELETE FROM setup_owners WHERE ${UNUSED} AND window_started <= ?`, now - SETUP_WRITE_WINDOW_MS);
+    for (const { owner } of this.sql.exec<{ owner: string }>(`DELETE FROM setup_owners WHERE ${UNUSED} AND window_started <= ? RETURNING owner`,
+      now - SETUP_WRITE_WINDOW_MS).toArray()) {
+      // The audit log keeps naming a publisher staff acted on, so it still has to know whose notes those are.
+      this.sql.exec("DELETE FROM setup_accounts WHERE owner = ?1 AND NOT EXISTS (SELECT 1 FROM staff_audit WHERE target = ?1)", owner);
+    }
     const { oldest } = this.sql.exec<{ oldest: number | null }>(
       `SELECT MIN(window_started) AS oldest FROM setup_owners WHERE ${UNUSED}`).one();
     return oldest === null ? null : oldest + SETUP_WRITE_WINDOW_MS;
@@ -132,7 +145,7 @@ export class Setups {
 
   /** The stored row of a setup anyone may open. */
   private shown(id: string): Row | undefined {
-    return this.sql.exec<Row>(`SELECT s.id, s.owner, o.creator, o.xuid, s.created_at, s.updated_at, s.document
+    return this.sql.exec<Row>(`SELECT s.id, s.owner, o.creator, s.created_at, s.updated_at, s.document
       FROM setups s JOIN setup_owners o ON o.owner = s.owner WHERE s.id = ? AND ${PUBLIC}`, id).toArray()[0];
   }
 
@@ -155,11 +168,28 @@ export class Setups {
 
   /** Returns one publisher's summaries in stable newest-first order, without reading their documents. */
   private summaries(condition: string, key: string): SetupSummary[] {
-    return this.sql.exec<{ id: string; name: string; parts: string; hidden: number; updated_at: number }>(`SELECT s.id, s.name, s.parts, s.hidden, s.updated_at
+    return this.sql.exec<{ id: string; name: string; parts: string; hidden: number; updated_at: number }>(`SELECT s.id, s.name, s.parts,
+        (s.hidden OR o.blocked) AS hidden, s.updated_at
       FROM setup_owners o JOIN setups s ON s.owner = o.owner WHERE ${condition}
       ORDER BY s.updated_at DESC, s.id LIMIT ?`, key, MAX_SETUPS_PER_ACCOUNT).toArray().map(row => ({
       id: row.id, name: row.name, updated_at: timestamp(row.updated_at), parts: JSON.parse(row.parts) as SetupPart[], ...(row.hidden ? { hidden: true } : {}),
     }));
+  }
+
+  /** The accounts linked to a publisher now or at any earlier time in the life of their record. */
+  private accounts(owner: string): string[] {
+    return this.sql.exec<{ account_id: string }>("SELECT account_id FROM setup_accounts WHERE owner = ?", owner).toArray().map(row => row.account_id);
+  }
+
+  /** Refuses to unlink an Xbox account whose setups are reported or hidden, or null when nothing holds the link. */
+  heldLink(caller: Caller, now: number): MarketResult | null {
+    const session = this.market.writer(caller, now);
+    if ("status" in session) return null;
+    const xuid = this.market.xbox(session.account.id)?.xuid;
+    return xuid && this.sql.exec(`SELECT 1 FROM setup_owners o WHERE o.xuid = ? AND (o.blocked = 1
+      OR EXISTS (SELECT 1 FROM setups s WHERE s.owner = o.owner AND s.hidden = 1)
+      OR EXISTS (SELECT 1 FROM setup_reports r WHERE r.owner = o.owner))`, xuid).toArray().length
+      ? fail(409, "You can't unlink Xbox while staff are reviewing or hiding your setups.") : null;
   }
 
   /** Keeps what the setup said when it was reported. Only a repeat of an open report with the same evidence is dropped. */
@@ -169,7 +199,7 @@ export class Setups {
     if (session.account.suspended) return SUSPENDED;
     const setup = this.shown(id), reporter = session.account.id;
     if (!setup) return NO_SETUP;
-    if (this.market.accountForXbox(setup.xuid) === reporter) return fail(409, "This is your own setup.");
+    if (this.accounts(setup.owner).includes(reporter)) return fail(409, "This is your own setup.");
     const body = fieldsOf(input);
     if (typeof body.reason !== "string" || !PROFILE_REPORT_REASONS.includes(body.reason)) return fail(400, "Choose a reason.");
     if (malformedText(body.details)) return fail(400, MALFORMED_TEXT);
@@ -187,23 +217,22 @@ export class Setups {
   reports(caller: Caller, now: number): MarketResult {
     const staff = this.market.staff(caller, now, false);
     if ("status" in staff) return staff;
-    const own = this.market.xbox(staff.id)?.xuid;
     return ok(this.sql.exec<ReportRow>(`SELECT r.*, COALESCE(author.username, 'Cinnabar player') AS reporter_name,
-        COALESCE(s.hidden, 0) AS hidden, o.blocked, o.xuid
+        COALESCE(s.hidden, 0) AS hidden, o.blocked,
+        EXISTS (SELECT 1 FROM setup_accounts a WHERE a.owner = r.owner AND a.account_id = ?) AS own
       FROM setup_reports r JOIN setup_owners o ON o.owner = r.owner LEFT JOIN setups s ON s.id = r.setup_id
-      LEFT JOIN accounts author ON author.id = r.reporter ORDER BY r.id DESC LIMIT ?`, REPORT_PAGE).toArray()
-      .map(({ xuid, ...report }) => ({ ...report, document: JSON.parse(report.document) as SetupDocument, hidden: !!report.hidden, blocked: !!report.blocked,
-        ...(xuid === own ? { reporter: null, reporter_name: null } : {}) })));
+      LEFT JOIN accounts author ON author.id = r.reporter ORDER BY r.id DESC LIMIT ?`, staff.id, REPORT_PAGE).toArray()
+      .map(({ own, ...report }) => ({ ...report, document: JSON.parse(report.document) as SetupDocument, hidden: !!report.hidden, blocked: !!report.blocked,
+        ...(own ? { reporter: null, reporter_name: null } : {}) })));
   }
 
   /** Erases an open report about somebody else, leaving a note in the audit log. */
   resolve(caller: Caller, id: number, input: unknown, now: number): MarketResult {
     const staff = this.market.staff(caller, now, true);
     if ("status" in staff) return staff;
-    const report = this.sql.exec<{ owner: string; xuid: string }>(
-      "SELECT r.owner, o.xuid FROM setup_reports r JOIN setup_owners o ON o.owner = r.owner WHERE r.id = ?", id).toArray()[0];
+    const report = this.sql.exec<{ owner: string }>("SELECT owner FROM setup_reports WHERE id = ?", id).toArray()[0];
     if (!report) return fail(404, "No such report.");
-    if (this.market.accountForXbox(report.xuid) === staff.id) return fail(403, "You can't resolve reports about yourself.");
+    if (this.accounts(report.owner).includes(staff.id)) return fail(403, "You can't resolve reports about yourself.");
     const note = staffNote(fieldsOf(input).note, "Write what you found.");
     if (typeof note !== "string") return note;
     this.sql.exec("DELETE FROM setup_reports WHERE id = ?", id);
@@ -221,30 +250,28 @@ export class Setups {
     const stale = staleSignIn(staff, "hiding or restoring setups", now);
     if (stale) return stale;
     const { id, owner, hidden, reason: note } = fieldsOf(input);
-    if ((typeof id === "string") === (typeof owner === "string")) return fail(422, "Supply either a setup id or an owner.");
-    const target = this.sql.exec<{ owner: string; xuid: string }>(typeof id === "string"
-      ? "SELECT o.owner, o.xuid FROM setups s JOIN setup_owners o ON o.owner = s.owner WHERE s.id = ?"
-      : "SELECT owner, xuid FROM setup_owners WHERE owner = ?", (id ?? owner) as string).toArray()[0];
+    const single = owner === undefined, key = single ? id : owner;
+    if (typeof key !== "string" || (!single && id !== undefined)) return fail(422, "Supply either a setup id or an owner.");
+    const target = this.sql.exec<{ owner: string }>(`SELECT owner FROM ${single ? "setups WHERE id" : "setup_owners WHERE owner"} = ?`, key).toArray()[0];
     if (!target) return fail(404, "No such setup or owner.");
-    const publisher = this.market.accountForXbox(target.xuid);
-    if (publisher === staff.id) return fail(403, "You can't hide or restore your own setups.");
-    if (publisher && atLeast(this.market.account(publisher), "admin") && !atLeast(staff, "owner")) return fail(403, "Only owners can hide or restore these setups.");
+    const publishers = this.accounts(target.owner);
+    if (publishers.includes(staff.id)) return fail(403, "You can't hide or restore your own setups.");
+    if (!atLeast(staff, "owner") && publishers.some(account => atLeast(this.market.account(account), "admin"))) return fail(403, "Only owners can hide or restore these setups.");
     const reason = staffNote(note, "Note why, for the audit log.");
     if (typeof reason !== "string") return reason;
     if (typeof hidden !== "boolean") return fail(422, "Supply hidden as true or false.");
     if (!hidden && !atLeast(staff, "admin")) return fail(403, "Only admins can restore hidden setups.");
-    if (typeof id === "string") this.sql.exec("UPDATE setups SET hidden = ? WHERE id = ?", Number(hidden), id);
-    else this.sql.exec("UPDATE setup_owners SET blocked = ? WHERE xuid = ?", Number(hidden), target.xuid);
-    this.market.log(staff.id, `${hidden ? "hid" : "restored"} ${typeof id === "string" ? `setup ${id}` : "all setups"}`, target.owner, reason, now);
+    this.sql.exec(single ? "UPDATE setups SET hidden = ? WHERE id = ?" : "UPDATE setup_owners SET blocked = ? WHERE owner = ?", Number(hidden), key);
+    this.market.log(staff.id, `${hidden ? "hid" : "restored"} ${single ? `setup ${key}` : "all setups"}`, target.owner, reason, now);
     return ok({ hidden });
   }
 
   /** Blanks the notes about a reader's own setups in the audit log, since a note can name who reported them. */
   visibleAudit(caller: Caller, body: unknown, now: number): unknown {
     const reader = this.market.session(caller, now)?.account.id;
-    const own = reader && this.sql.exec<{ owner: string }>(
-      "SELECT o.owner FROM setup_owners o JOIN xbox_links x ON x.xuid = o.xuid WHERE x.account_id = ?", reader).toArray()[0]?.owner;
-    return own ? (body as { target: string }[]).map(entry => entry.target === own ? { ...entry, note: "" } : entry) : body;
+    if (!reader) return body;
+    const own = new Set(this.sql.exec<{ owner: string }>("SELECT owner FROM setup_accounts WHERE account_id = ?", reader).toArray().map(row => row.owner));
+    return (body as { target: string }[]).map(entry => own.has(entry.target) ? { ...entry, note: "" } : entry);
   }
 }
 

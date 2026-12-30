@@ -175,6 +175,8 @@ export class MarketplaceStore {
       `CREATE INDEX IF NOT EXISTS mod_upload_creator ON mod_upload_attempts (creator, at)`,
       // Public file checks look a digest up directly instead of scanning every release.
       `CREATE INDEX IF NOT EXISTS mod_versions_sha256 ON mod_versions (sha256)`,
+      // Setup cleanup asks whether staff ever acted on a publisher.
+      `CREATE INDEX IF NOT EXISTS staff_audit_target ON staff_audit (target)`,
       `CREATE TABLE IF NOT EXISTS mod_media (sha256 TEXT NOT NULL, version_id INTEGER NOT NULL, PRIMARY KEY (sha256, version_id))`,
       `CREATE TABLE IF NOT EXISTS username_changes (account_id TEXT PRIMARY KEY, at INTEGER NOT NULL)`,
       // Names given up recently. The previous owner is deliberately not recorded.
