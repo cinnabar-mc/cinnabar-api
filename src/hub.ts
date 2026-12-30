@@ -820,7 +820,7 @@ export class Hub extends DurableObject<Env> {
     }
     const result = this.ctx.storage.transactionSync(() => {
       const now = Date.now();
-      const handled = (call.op === "unlink" && this.setups.heldLink(call, now)) || handle(this.market, call, now);
+      const handled = handle(this.market, call, now);
       if (call.op === "unlink" && handled.cosmetics) {
         const session = this.market.session(call, now);
         if (session) this.profiles.clearOutfit(session.account.id);

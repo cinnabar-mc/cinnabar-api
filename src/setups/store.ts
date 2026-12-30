@@ -77,7 +77,8 @@ export class Setups {
         "UPDATE setups SET document = json_remove(document, '$.hud.gui_scale') WHERE json_valid(document)",
         "UPDATE setups SET document = json_remove(document, '$.cosmetics') WHERE json_valid(document) AND document -> '$.cosmetics' = '{}'",
         `UPDATE setups SET name = COALESCE(document ->> '$.name', ''),
-          parts = (SELECT json_group_array(key) FROM json_each(document) WHERE key NOT IN ('schema', 'name')) WHERE json_valid(document)`,
+          parts = (SELECT json_group_array(key) FROM json_each(document) WHERE key NOT IN ('schema', 'name'))
+          WHERE json_valid(document) AND json_type(document) = 'object'`,
         "INSERT OR IGNORE INTO setup_accounts SELECT o.owner, x.account_id FROM setup_owners o JOIN xbox_links x ON x.xuid = o.xuid",
         "DROP INDEX IF EXISTS setups_owner",
         // Covers whole listings, so one never reads the pages that hold its documents.
@@ -179,17 +180,6 @@ export class Setups {
   /** The accounts linked to a publisher now or at any earlier time in the life of their record. */
   private accounts(owner: string): string[] {
     return this.sql.exec<{ account_id: string }>("SELECT account_id FROM setup_accounts WHERE owner = ?", owner).toArray().map(row => row.account_id);
-  }
-
-  /** Refuses to unlink an Xbox account whose setups are reported or hidden, or null when nothing holds the link. */
-  heldLink(caller: Caller, now: number): MarketResult | null {
-    const session = this.market.writer(caller, now);
-    if ("status" in session) return null;
-    const xuid = this.market.xbox(session.account.id)?.xuid;
-    return xuid && this.sql.exec(`SELECT 1 FROM setup_owners o WHERE o.xuid = ? AND (o.blocked = 1
-      OR EXISTS (SELECT 1 FROM setups s WHERE s.owner = o.owner AND s.hidden = 1)
-      OR EXISTS (SELECT 1 FROM setup_reports r WHERE r.owner = o.owner))`, xuid).toArray().length
-      ? fail(409, "You can't unlink Xbox while staff are reviewing or hiding your setups.") : null;
   }
 
   /** Keeps what the setup said when it was reported. Only a repeat of an open report with the same evidence is dropped. */

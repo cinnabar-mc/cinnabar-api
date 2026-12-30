@@ -56,7 +56,7 @@ issuing another replaces it. The limit is five issues/account per ten minutes, r
 when exhausted. Already linked accounts get 409 and must unlink first. Suspended accounts
 cannot issue codes. `POST /v1/me/xbox/unlink` uses the same session and CSRF checks and returns
 empty 204; it removes the binding and pending code, and pushes an empty library to the old Xbox.
-A suspended account gets 403, and one whose setups staff are reviewing or hiding gets 409. Both stay linked.
+A suspended account gets 403 and stays linked.
 Unlinking retains account-owned selections, so a newly linked Xbox receives them.
 
 Enter the code in Cinnabar. On the existing authenticated `/v1/connect` socket the client sends

@@ -189,8 +189,7 @@ mod pages, files and revocations are public.
   Codes are single-use, stored hashed, replace the previous code and expire after ten minutes. Issuance is limited
   to five per account per ten minutes; redemption to ten attempts per connection.
 - `POST /v1/me/xbox/unlink` (session + CSRF) returns 204, clears pending codes and clears delivery to that Xbox.
-  A suspended account gets 403, so its suspension keeps covering what that Xbox account publishes. The answer is 409
-  while one of its setups is reported or hidden, or staff block it from publishing.
+  A suspended account gets 403, so its suspension keeps covering what that Xbox account publishes.
   An Xbox and a Cinnabar account each have at most one link. Unlink on the website before relinking.
   Library selections stay on the Cinnabar account across unlink/relink.
 

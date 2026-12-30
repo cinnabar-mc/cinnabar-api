@@ -308,21 +308,25 @@ describe("suspension and staff moderation", () => {
     expect((await creator.publish()).owner).toBe(owner);
   });
 
-  it("keeps Xbox linked while staff are reviewing or hiding its setups", async () => {
+  it("lets a reported, hidden or blocked player unlink Xbox without lifting any of it", async () => {
     const creator = await player(), site = await account({ xuid: creator.xuid }), reporter = await account(), admin = await account({ role: "admin" });
-    const { id, owner } = await creator.publish();
+    const { id, owner } = await creator.publish(), other = await creator.publish(small("Harmless"));
+    const relink = () => sql("INSERT INTO xbox_links (xuid, account_id, gamertag, linked_at) VALUES (?, ?, 'Private', 0)", creator.xuid, site.id);
     expect((await reporter.post(`/setups/${id}/reports`, { reason: "spam" })).status).toBe(200);
-    const refused = await site.post("/me/xbox/unlink");
-    expect([refused.status, await refused.json()]).toEqual([409, { error: "You can't unlink Xbox while staff are reviewing or hiding your setups." }]);
-    expect((await site.post("/me/xbox/unlink", {}, { "X-Cinnabar-CSRF": "wrong" })).status).toBe(403);
-    expect(await admin.resolve((await admin.reports(owner))[0]!.id, "Fine")).toBe(200);
-    for (const target of [{ id }, { owner }]) {
-      expect(await admin.hide(target)).toBe(200);
-      expect(await site.unlink()).toBe(409);
-      expect(await sql("SELECT account_id FROM xbox_links WHERE xuid = ?", creator.xuid)).toEqual([{ account_id: site.id }]);
-      expect(await admin.hide({ ...target, hidden: false })).toBe(200);
-    }
     expect(await site.unlink()).toBe(204);
+    expect(await admin.reports(owner)).toMatchObject([{ setup_id: id }]);
+    await relink();
+    expect(await admin.hide({ id })).toBe(200);
+    expect(await site.unlink()).toBe(204);
+    expect(await listed(owner)).toEqual([other.id]);
+    await relink();
+    expect(await admin.hide({ owner })).toBe(200);
+    expect(await site.unlink()).toBe(204);
+    expect(await listed(owner)).toEqual([]);
+    // A suspension still holds the link, whatever staff decided about the setups.
+    await relink();
+    await site.suspend(true);
+    expect(await site.unlink()).toBe(403);
   });
 
   it.each([["moderator", "unlinked"], ["moderator", "moved"], ["admin", "unlinked"], ["admin", "moved"]])(
@@ -330,7 +334,6 @@ describe("suspension and staff moderation", () => {
       const creator = await player(), staff = await account({ role, xuid: creator.xuid }), owner = await account({ role: "owner" });
       const peer = await account({ role: "admin" }), reporter = await account({ username: `Witness${serial}` });
       const setup = await creator.publish();
-      // Nothing is reported yet, so nothing holds the link.
       expect(await staff.unlink()).toBe(204);
       if (link === "moved") await account({ xuid: creator.xuid });
       expect((await reporter.post(`/setups/${setup.id}/reports`, { reason: "abusive", details: "Rude" })).status).toBe(200);
@@ -493,7 +496,7 @@ describe("storage", () => {
       const versions = sql.exec("SELECT * FROM market_schema").toArray();
       sql.exec("INSERT INTO setup_owners VALUES ('1', 'legacy-owner', 'Player', 0, 1), ('2', 'damaged-owner', 'Player', 0, 1)");
       sql.exec("INSERT INTO xbox_links (xuid, account_id, gamertag, linked_at) VALUES ('1', 'legacy-account', 'Player', 0)");
-      for (const [id, document] of [["broken", "{"], ["nameless", '{"schema":1,"packs":[]}'], ["null", "null"]] as const) {
+      for (const [id, document] of [["broken", "{"], ["nameless", '{"schema":1,"packs":[]}'], ["null", "null"], ["list", '["packs"]']] as const) {
         sql.exec("INSERT INTO setups VALUES (?, 'damaged-owner', ?, 5, 5)", id, document);
       }
       const { gui_scale_percent, ...hud } = full.hud;
@@ -507,7 +510,8 @@ describe("storage", () => {
           ["dressed", "Dressed", ["cosmetics"]], ["shared", "Bridging", ["packs", "mods", "hud", "video", "controls"]], ["undressed", "Old look", []]]);
         expect(store.find("shared")!.document).toEqual({ ...full, hud });
         expect(store.find("undressed")!.document).toEqual(small("Old look"));
-        expect(store.byOwner("damaged-owner").map(({ id, name, parts }) => [id, name, parts])).toEqual([["broken", "", []], ["nameless", "", ["packs"]], ["null", "", []]]);
+        expect(store.byOwner("damaged-owner").map(({ id, name, parts }) => [id, name, parts])).toEqual(
+          [["broken", "", []], ["list", "", []], ["nameless", "", ["packs"]], ["null", "", []]]);
         expect(sql.exec("SELECT * FROM setup_accounts WHERE owner = 'legacy-owner'").toArray()).toEqual([{ owner: "legacy-owner", account_id: "legacy-account" }]);
       }
       expect(sql.exec("SELECT * FROM market_schema").toArray()).toEqual(versions);

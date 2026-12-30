@@ -1771,7 +1771,7 @@
       }
     },
     "XboxLinkCodeResponse": {
-      "description": "POST /v1/me/xbox/link-code, session + CSRF. Five issues per account per ten minutes; replaces the previous code. POST /v1/me/xbox/unlink uses session + CSRF and returns empty 204, or 403 while the account is suspended and 409 while staff are reviewing or hiding the linked player's setups.",
+      "description": "POST /v1/me/xbox/link-code, session + CSRF. Five issues per account per ten minutes; replaces the previous code. POST /v1/me/xbox/unlink uses session + CSRF and returns empty 204, or 403 while the account is suspended.",
       "type": "object",
       "required": [
         "code",
