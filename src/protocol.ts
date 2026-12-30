@@ -37,6 +37,10 @@ export const PRESENCE_LINGER_MS = 30 * 60_000;
 export const LOOKUP_BUDGET_TTL_MS = 300_000;
 export const RATE_LIMITED_REPLY_MAX = 3;
 export const PROOF_CONTEXT = "cinnabar-api/v1/auth:";
+/** Precedes the build number when deriving a release build's key from RELEASE_PROOF_KEY. */
+export const RELEASE_KEY_CONTEXT = "cinnabar-release-key/v1:";
+/** Precedes the nonce in the release proof made with that key. */
+export const RELEASE_PROOF_CONTEXT = "cinnabar-api/v1/release:";
 
 /** WebSocket close codes the server uses. */
 export const Close = {
@@ -62,6 +66,7 @@ export interface Hello {
 export interface Proof {
   type: "proof";
   signature: string;
+  release_proof?: string;
 }
 export interface Visibility {
   type: "visibility";
@@ -116,6 +121,7 @@ export interface ModHostRevisionsRequest {
 }
 
 export type ServerMessage =
+  | { type: "servers_changed"; revision: number }
   | ({ xuid: string; uuid: string } & LoadoutState)
   | { type: "challenge"; nonce: string }
   | { type: "cosmetic_ownership"; owned_cosmetics: string[] }
@@ -127,11 +133,13 @@ export type ServerMessage =
   | ({ type: "setup_result"; id: number } & ({ ok: true; saved?: string; setups: SetupSummary[] } | { ok: false; error: SetupError }))
   | { type: "error"; code: "unauthorized" | "invalid_loadout" }
   | { type: "error"; code: "rate_limited"; id: number }
-  | { type: "lookup_result"; id: number; cinnabar: string[]; cinnabar_uuids?: string[] }
+  | { type: "lookup_result"; id: number; cinnabar: string[]; cinnabar_uuids?: string[];
+      contributors?: string[]; unverified?: string[]; profiles?: { id: string; handle: string }[] }
   | ({ type: "release" } & ReleaseRecord)
   | { type: "emote"; xuid: string; uuid: string; emote_id: string | null; elapsed_ms: number; valid_for_ms: number };
 
 interface ClientMessages {
+  server_play: { type: "server_play"; server: string | null; placed: boolean };
   account_link: { type: "account_link"; code: string };
   mod_library_remove: { type: "mod_library_remove"; slug: string; sha256: string; sent_at: string };
   hello: Hello;
@@ -148,10 +156,10 @@ interface ClientMessages {
 export interface SetupSave { type: "setup_save"; id: number; setup_id?: string; document: object }
 export type ClientMessage = ClientMessages[keyof ClientMessages];
 
-const defNames = { account_link: "AccountLink", hello: "Hello", proof: "Proof", visibility: "Visibility", lookup: "Lookup", emote_state: "EmoteState", loadout: "LoadoutState", mod_library_remove: "ModLibraryRemove", setup_save: "SetupSave", setup_delete: "SetupDelete", setup_list: "SetupList" } as const;
+const defNames = { server_play: "ServerPlay", account_link: "AccountLink", hello: "Hello", proof: "Proof", visibility: "Visibility", lookup: "Lookup", emote_state: "EmoteState", loadout: "LoadoutState", mod_library_remove: "ModLibraryRemove", setup_save: "SetupSave", setup_delete: "SetupDelete", setup_list: "SetupList" } as const;
 
 /** Returns a validator for one `$defs` entry of schema/v1.json, so the schema stays the single source of limits. */
-function validatorFor(def: string): Validator {
+export function validatorFor(def: string): Validator {
   const validator = new Validator({ $ref: `${schema.$id}#/$defs/${def}` }, "2020-12");
   validator.addSchema(schema);
   return validator;

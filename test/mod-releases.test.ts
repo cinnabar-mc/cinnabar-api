@@ -3,6 +3,8 @@ import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { hub } from "./helpers";
 import type { ModRelease, ModUpdateQuery } from "../src/mod-releases";
+import { listingKey } from "../src/marketplace/snapshots";
+import { OFFICIAL_POLICY, OFFICIAL_SLUG } from "../src/marketplace/official";
 import { validateListing } from "../src/marketplace/policy";
 import { MarketplaceStore, type MarketCall, type MarketResult } from "../src/marketplace/store";
 import { sha256Base64Url } from "../src/marketplace/auth";
@@ -10,6 +12,7 @@ import { component, pngIcon } from "./component-fixtures";
 import { ICON_SECTION } from "../src/marketplace/icon";
 import { sha256 } from "../src/marketplace/uploads";
 
+const revisions = Array.from({ length: 256 }, (_, index) => index.toString(16).padStart(40, "0"));
 const HOST_A = "a".repeat(40);
 const HOST_B = "b".repeat(40);
 const REPOSITORY = "https://github.com/example/host.git";
@@ -59,8 +62,15 @@ function update(overrides: Partial<ModUpdateQuery> = {}): Promise<Response> {
 /** Preserve the HTTP-shaped result type across the test RPC structured-clone boundary. */
 async function market(call: MarketCall): Promise<MarketResult> { return hub().marketplace(call); }
 
+/** Reads the same public snapshot a client sees after publication. */
+async function officialListing(): Promise<MarketResult> {
+  const response = await exports.default.fetch("https://api.test/v1/mods/cinnabar-mod");
+  return { status: response.status, body: await response.json() };
+}
+
 beforeEach(async () => {
   await runInDurableObject(hub(), (_, state) => state.storage.deleteAll());
+  await env.API_CACHE.delete(listingKey(OFFICIAL_SLUG));
   await evictDurableObject(hub());
   await env.MOD_ASSETS.put(`mod-releases/${HASH}`, BYTES, { customMetadata: { sha256: HASH } });
 });
@@ -91,7 +101,7 @@ describe("revision-aware mod releases", () => {
     const body = release(); body.manifest.artifact = { ...body.manifest.artifact, size: bytes.length, sha256: hash };
     await env.MOD_ASSETS.put(`mod-releases/${hash}`, bytes, { customMetadata: { sha256: hash } });
     expect((await publish(body)).status).toBe(204);
-    const listing = (await market({ op: "mod", slug: "cinnabar-mod" })).body as { release: { statement: string } };
+    const listing = (await officialListing()).body as { release: { statement: string } };
     expect(JSON.parse(listing.release.statement)).toMatchObject({ grants: { hud: true }, metadata: { license: "Fixture license notice" } });
     // The same valid bytes cannot be declared as a different version.
     const wrongVersion = release("2.0.0"); wrongVersion.manifest.artifact = body.manifest.artifact;
@@ -111,10 +121,10 @@ describe("revision-aware mod releases", () => {
     const body = release(); body.manifest.artifact = { ...body.manifest.artifact, size: bytes.length, sha256: hash };
     await env.MOD_ASSETS.put(`mod-releases/${hash}`, bytes, { customMetadata: { sha256: hash } });
     expect((await publish(body)).status).toBe(204);
-    const listing = (await market({ op: "mod", slug: "cinnabar-mod" })).body as any;
+    const listing = (await officialListing()).body as any;
     const iconHash = await sha256(png), icon = valid ? `/v1/mods/media/${iconHash}` : null;
     expect(listing).toMatchObject({ icon, gallery: [], publication: "official" });
-    expect((await market({ op: "mods" })).body).toEqual(expect.arrayContaining([expect.objectContaining({ slug: "cinnabar-mod", icon })]));
+    expect(await (await exports.default.fetch("https://api.test/v1/mods")).json()).toEqual(expect.arrayContaining([expect.objectContaining({ slug: "cinnabar-mod", icon })]));
     const media = JSON.parse(listing.release.statement).media;
     expect(media).toEqual(valid ? [{ sha256: iconHash, bytes: png.length, type: "image/png", caption: "", role: "icon" }] : []);
     await market({ op: "signin", identity: { provider: "google", subject: "2535400000009001", email: "2535400000009001@test.invalid", email_verified: true }, newSession: "icon-owner", newCsrf: "icon-csrf" });
@@ -130,7 +140,7 @@ describe("revision-aware mod releases", () => {
       expect(new Uint8Array(await response.arrayBuffer())).toEqual(png);
     }
     expect((await publish(body)).status).toBe(204);
-    expect((await market({ op: "mod", slug: "cinnabar-mod" })).body).toEqual(listing);
+    expect((await officialListing()).body).toEqual(listing);
     expect((await market({ op: "pull", session: "icon-owner", csrf: "icon-csrf", id: Number(listing.version_id), body: { reason: "Withdraw fixture" } })).status).toBe(200);
     if (icon) expect((await exports.default.fetch(`https://api.test${icon}`)).status).toBe(404);
   });
@@ -139,17 +149,18 @@ describe("revision-aware mod releases", () => {
     const body = release();
     body.manifest.host.revision = HOST_B;
     expect((await publish(body)).status).toBe(204);
-    const result = await market({ op: "mod", slug: "cinnabar-mod" });
+    const result = await officialListing();
     expect(result.status).toBe(200);
     const listing = result.body as { creator: string; release: { statement: string; signature: string } };
     expect(listing.creator).toBe("system:official");
     expect(listing).toMatchObject({ icon: null, gallery: [] });
     expect(JSON.parse(listing.release.statement)).toMatchObject({ slug: "cinnabar-mod", version: "1.0.0", api_revision: HOST_A,
-      client_revision: HOST_B, publication: "official", sha256: HASH, approvers: ["system:official"] });
+      client_revision: HOST_B, publication: "automatic", policy: OFFICIAL_POLICY, sha256: HASH, approvers: ["system:official"] });
+    expect(listing).toMatchObject({ publication: "official" });
     const key = await crypto.subtle.importKey("spki", Uint8Array.from(atob("MCowBQYDK2VwAyEAlSb5YEqBeXmlmyc5Xg5zqHKLWklg3zlZbCj4GAVu/TQ="), c => c.charCodeAt(0)), "Ed25519", false, ["verify"]);
     const signature = Uint8Array.from(atob(listing.release.signature.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
     expect(await crypto.subtle.verify("Ed25519", key, signature, new TextEncoder().encode(listing.release.statement))).toBe(true);
-    expect((await market({ op: "mods" })).body).toEqual(expect.arrayContaining([expect.objectContaining({ slug: "cinnabar-mod" })]));
+    expect(await (await exports.default.fetch("https://api.test/v1/mods")).json()).toEqual(expect.arrayContaining([expect.objectContaining({ slug: "cinnabar-mod" })]));
     expect(await (await update()).json()).toEqual(served(body));
     const query = new URLSearchParams({ api_revisions: HOST_A, host_revision: HOST_B, current_version: "0.1.0", current_sha256: "0".repeat(64) });
     const marketplaceUpdate = await exports.default.fetch(`https://api.test/v1/mods/cinnabar-mod/update?${query}`);
@@ -161,20 +172,21 @@ describe("revision-aware mod releases", () => {
   });
 
   it("leaves the native release hook for native notifications only", async () => {
+    await hub().recoverModPublications();
     const response = await exports.default.fetch("https://api.test/v1/releases", {
       method: "POST", headers: { Authorization: "Bearer test-hook-secret" }, body: JSON.stringify(release()),
     });
     expect(response.status).toBe(400);
-    expect((await market({ op: "mod", slug: "cinnabar-mod" })).status).toBe(404);
+    expect((await officialListing()).status).toBe(404);
   });
 
   it("keeps original manifests and signatures stable across retries and rejects every immutable metadata change", async () => {
     const body = release();
     expect((await Promise.all([publish(body), publish(body)])).map(r => r.status)).toEqual([204, 204]);
-    const first = (await market({ op: "mod", slug: "cinnabar-mod" })).body;
+    const first = (await officialListing()).body;
     await evictDurableObject(hub());
     expect((await publish(body)).status).toBe(204);
-    expect((await market({ op: "mod", slug: "cinnabar-mod" })).body).toEqual(first);
+    expect((await officialListing()).body).toEqual(first);
     for (const mutate of [
       (r: ModRelease) => { r.manifest.revision = "3".repeat(40); },
       (r: ModRelease) => { r.manifest.host.revision = HOST_B; },
@@ -201,10 +213,10 @@ describe("revision-aware mod releases", () => {
     for (const path of ["/v1/mods", "/v1/mods/cinnabar-mod"]) {
       const response = await exports.default.fetch(`https://api.test${path}`);
       expect(response.status).toBe(200);
-      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      expect(response.headers.get("Cache-Control")).toContain("must-revalidate");
       await response.json();
     }
-    const listing = (await market({ op: "mod", slug: "cinnabar-mod" })).body as { version_id: string };
+    const listing = (await officialListing()).body as { version_id: string };
     await market({ op: "signin", identity: { provider: "google", subject: "2535400000009001", email: "2535400000009001@test.invalid", email_verified: true }, newSession: "owner-session", newCsrf: "owner-csrf" });
     expect((await market({ op: "pull", session: "owner-session", csrf: "owner-csrf", id: Number(listing.version_id), body: { reason: "Withdraw test release" } })).status).toBe(200);
     expect((await update()).status).toBe(204);
@@ -216,9 +228,8 @@ describe("revision-aware mod releases", () => {
       expect((await exports.default.fetch(`https://api.test${path}`)).status, path).toBe(404);
     }
     expect((await exports.default.fetch(`https://api.test/v1/mods/cinnabar-mod/update?${query}`)).status).toBe(204);
-    expect((await market({ op: "mods" })).body).toEqual([]);
     expect(await (await exports.default.fetch("https://api.test/v1/mods")).json()).toEqual([]);
-    expect(JSON.parse((await hub().modRevocations()).body)).toMatchObject({ revoked: [expect.objectContaining({ slug: "cinnabar-mod", sha256: HASH })] });
+    expect(await (await exports.default.fetch("https://api.test/v1/mods/revocations")).json()).toMatchObject({ revoked: [expect.objectContaining({ slug: "cinnabar-mod", sha256: HASH })] });
     // A retry acknowledges publication but never clears withdrawal.
     expect((await publish(body)).status).toBe(204);
     await evictDurableObject(hub());
@@ -246,6 +257,8 @@ describe("revision-aware mod releases", () => {
     expect((await publish(next)).status).toBe(204);
     await evictDurableObject(hub());
     expect(await (await update()).json()).toEqual(legacy);
+    const supported = [...revisions.slice(1), HOST_B].join(",");
+    expect(await (await update({ api_revisions: supported })).json()).toEqual(served(next));
     expect(await (await update({ api_revisions: HOST_B })).json()).toEqual(served(next));
     expect((await update({ api_revisions: "f".repeat(40) })).status).toBe(204);
     expect((await update({ api_revisions: HOST_B, current_revision: next.manifest.revision })).status).toBe(204);
@@ -255,7 +268,7 @@ describe("revision-aware mod releases", () => {
     expect((await publish(changed)).status).toBe(409);
     expect((await publish(release())).status).toBe(204);
     expect(await (await update()).json()).toEqual(legacy);
-    expect((await market({ op: "mod", slug: "cinnabar-mod" })).body).toMatchObject({ version: "2.0.0" });
+    expect((await officialListing()).body).toMatchObject({ version: "2.0.0" });
   });
 
   it("does not republish revoked official bytes under another version", async () => {
@@ -263,7 +276,7 @@ describe("revision-aware mod releases", () => {
     expect((await publish(release("2.0.0", HOST_A, "2".repeat(40)))).status).toBe(204);
     const id = await runInDurableObject(hub(), (_, state) => state.storage.sql.exec<{ id: number }>(
       "SELECT id FROM mod_versions WHERE slug = 'cinnabar-mod' AND version = '1.0.0'").one().id);
-    const latest = (await market({ op: "mod", slug: "cinnabar-mod" })).body as { version_id: string };
+    const latest = (await officialListing()).body as { version_id: string };
     const session = await sha256Base64Url("owner-token");
     await market({ op: "signin", identity: { provider: "google", subject: "2535400000009001", email: "2535400000009001@test.invalid", email_verified: true }, newSession: session, newCsrf: "owner-csrf" });
     const staffFile = () => exports.default.fetch(`https://api.test/v1/staff/versions/${latest.version_id}/file`,
@@ -273,13 +286,35 @@ describe("revision-aware mod releases", () => {
     expect(new Uint8Array(await inspected.arrayBuffer())).toEqual(BYTES);
     expect((await market({ op: "pull", session, csrf: "owner-csrf", id, body: { reason: "Withdraw identical bytes" } })).status).toBe(200);
     expect((await update()).status).toBe(204);
-    expect((await market({ op: "mod", slug: "cinnabar-mod" })).status).toBe(404);
+    expect((await officialListing()).status).toBe(404);
     expect((await publish(release("3.0.0", HOST_A, "3".repeat(40)))).status).toBe(409);
     expect((await exports.default.fetch(`https://api.test/v1/mods/assets/${HASH}`)).status).toBe(404);
     expect((await staffFile()).status).toBe(404);
   });
 
+  it.each([true, false])("acknowledges a retry of a release holding a permission since retired, but refuses new ones (signed: %s)", async signed => {
+    const bytes = component([["cinnabar:grants", '{"hud":true,"packet_delay":false}']]), hash = await sha256(bytes);
+    await env.MOD_ASSETS.put(`mod-releases/${hash}`, bytes, { customMetadata: { sha256: hash } });
+    const body = release(); body.manifest.artifact = { ...body.manifest.artifact, size: bytes.length, sha256: hash };
+    // Committed while the client still declared the permission, before or after signing finished.
+    await runInDurableObject(hub(), (_, state) => {
+      const id = new MarketplaceStore(state.storage.sql, new Set()).officialRelease(served(body), { hud: true }, "", Date.now());
+      state.storage.sql.exec("UPDATE mod_versions SET grants = ? WHERE id = ?", '{"hud":true,"packet_delay":false}', id);
+    });
+    if (signed) await hub().recoverModPublications();
+    const before = (await officialListing()).body;
+    expect((await publish(body)).status).toBe(204);
+    const listing = await officialListing();
+    expect(listing).toMatchObject({ status: 200, body: { version: "1.0.0", capabilities: ["hud"] } });
+    if (signed) expect(listing.body).toEqual(before);
+    const changed = structuredClone(body); changed.manifest.revision = "3".repeat(40);
+    expect((await publish(changed)).status).toBe(409);
+    const next = release("2.0.0", HOST_A, "2".repeat(40)); next.manifest.artifact = body.manifest.artifact;
+    expect((await publish(next)).status).toBe(409);
+  });
+
   it("holds unsigned official publications privately and recovers them through the durable outbox", async () => {
+    await hub().recoverModPublications();
     // Stage a validated decision directly, as a crash before signing would leave it.
     await runInDurableObject(hub(), (_, state) => {
       const store = new MarketplaceStore(state.storage.sql, new Set());
@@ -287,7 +322,7 @@ describe("revision-aware mod releases", () => {
     });
     expect((await update()).status).toBe(204);
     expect((await exports.default.fetch(`https://api.test/v1/mod/assets/${HASH}`)).status).toBe(404);
-    expect((await market({ op: "mod", slug: "cinnabar-mod" })).status).toBe(404);
+    expect((await officialListing()).status).toBe(404);
     await hub().recoverModPublications();
     expect(await (await update()).json()).toEqual(served(release()));
   });
@@ -479,8 +514,8 @@ describe("revision-aware mod releases", () => {
         headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json" },
         body: JSON.stringify({ channel, mod_api_revisions }),
       });
-    expect((await report("nightly", Array(32).fill(HOST_A))).status).toBe(204);
-    expect((await report("nightly", Array(33).fill(HOST_A))).status).toBe(400);
+    expect((await report("nightly", revisions)).status).toBe(204);
+    expect((await report("nightly", [...revisions, HOST_A])).status).toBe(400);
     expect((await report("nightly", ["not-a-revision"])).status).toBe(400);
     expect((await report("nightly", undefined)).status).toBe(400);
     expect((await report("unknown", [HOST_A])).status).toBe(400);
@@ -605,9 +640,9 @@ describe("revision-aware mod releases", () => {
     expect((await exports.default.fetch(`https://api.test/v1/mod/update`)).status).toBe(400);
   });
 
-  it("accepts thirty-two complete API revisions and rejects longer or malformed lists", async () => {
-    expect((await update({ api_revisions: Array(32).fill(HOST_A).join(",") })).status).toBe(204);
-    for (const api_revisions of [Array(33).fill(HOST_A).join(","), `${HOST_A},`, `${HOST_A},abc`]) {
+  it("accepts a full list of distinct API revisions and rejects longer or malformed lists", async () => {
+    expect((await update({ api_revisions: revisions.join(",") })).status).toBe(204);
+    for (const api_revisions of [[...revisions, HOST_A].join(","), `${HOST_A},`, `${HOST_A},abc`]) {
       expect((await update({ api_revisions })).status).toBe(400);
     }
   });

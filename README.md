@@ -2,19 +2,25 @@
 
 The [Cinnabar](https://github.com/cinnabar-mc/cinnabar) client's API: release notifications and player presence, as a Cloudflare Worker
 (Hono) with one Durable Object. [`schema/v1.json`](schema/v1.json) is the machine-readable
-contract (JSON Schema for every HTTP body and WebSocket message); the server validates inbound
-messages against it.
+contract for core HTTP bodies and WebSocket messages. Benchmark uploads use the separate
+[benchmark publication schema](schema/benchmark-run.json).
 
 ## Endpoints
 
 | Route | Purpose |
 | --- | --- |
-| `GET /v1/downloads/count` | Public `{"downloads":0}` total of installer and update-package downloads from GitHub client releases. Allows cross-origin reads. |
+| `GET /v1/downloads/count` | Public `{"downloads":0}` total of installer and update-package downloads from GitHub client releases. Serves the last good total when GitHub fails, and 503 only before the first one. Allows cross-origin reads. |
 | `GET /v1/health` | `{"ok":true,"api":"v1"}` |
 | `GET /v1/presence/count` | Public `{"online":0}` count of unique connected, authenticated accounts with visibility on. Allows cross-origin reads and caching for 30 seconds. No identifiers or retained offline presence. |
 | `GET /v1/users/count` | Public `{"unique":0}` total of verified accounts since tracking was deployed. Deduplicates reconnects and devices, includes visibility-off accounts, and persists after disconnects and restarts. Allows cross-origin reads and caching for 60 seconds; no historical backfill. |
 | `GET /v1/presence/players` | Private `{"names":[]}` list of verified names for those same online accounts. Requires a bearer token matching the `PRESENCE_READ_SECRET` Worker secret; never cached or exposed through CORS. |
 | `GET /v1/presence/history?range=24h` | Public anonymous player-count history. Ranges: `24h` (one minute), `7d` (ten minutes), `30d` (one hour). Allows cross-origin reads and caching for 60 seconds. |
+| `GET /v1/servers` | Reviewed destinations, up to three active placements, Popular IDs and a revision. |
+| `GET /v1/servers/assets/:sha256` | Server icon or banner by lowercase SHA-256. |
+| `GET /v1/benchmarks` | [Recent runs and verified comparisons](docs/benchmarks.md), grouped by hardware, profile, scene and clients. |
+| `GET /v1/benchmarks/runs/:runId` | Immutable benchmark publication, including the full v1 manifest and frame intervals. |
+| `POST /v1/benchmarks/runs` | Publish a benchmark with the dedicated `BENCHMARK_UPLOAD_TOKEN` bearer credential. Up to 8 MiB of JSON. |
+| `GET /v1/news` | Launcher news as `{items}`, newest first, at most 20 stories. |
 | `POST /v1/releases` | Release hook. `Authorization: Bearer <RELEASE_HOOK_SECRET>`, body `{"channel","version","build"}`; records and broadcasts only a newer (version, build) pair. Repeats and older records are no-ops. Omitted v1 builds mean zero. |
 | `POST /v1/mod/host-revisions` | Requires `RELEASE_HOOK_SECRET`. Body `{"channel","mod_api_revisions"}`, sent after each published host build, replaces that channel's supported mod API revisions, even for a re-run of an older build. |
 | `POST /v1/mod/releases` | Requires a dedicated `MOD_RELEASE_HOOK_SECRET` bearer credential; the native release-hook credential is rejected. Publishes `{manifest, download_url}` for an immutable stable mod version. Identical retries return 204; changed metadata for that package/version returns 409. |
@@ -30,6 +36,10 @@ Public GET responses use the Cloudflare Cache API with lifetimes declared beside
 
 | Route | Cache lifetime |
 | --- | --- |
+| `/v1/benchmarks` | 30 seconds per R2 snapshot version with ETag revalidation |
+| `/v1/benchmarks/runs/:runId` | One year, immutable, with ETag revalidation |
+| `/v1/servers`, `/v1/news` | 60 seconds with ETag revalidation |
+| `/v1/servers/assets/:sha256` | One year, immutable |
 | `/v1/health` | 60 seconds |
 | `/v1/downloads/count` | 300 seconds |
 | `/v1/presence/count` | 30 seconds |
@@ -37,8 +47,8 @@ Public GET responses use the Cloudflare Cache API with lifetimes declared beside
 | `/v1/presence/history` | 60 seconds per supported range |
 | `/v1/cosmetics/catalog` | 300 seconds, with `If-None-Match` revalidation on cache hits and misses |
 | `/v1/cosmetics/assets/:hash` | One year, immutable; static files when mirrored |
-| `/v1/mods`, `/v1/mods/:slug` | 30 seconds; 10 seconds for a missing listing. Official detail pages and catalogue responses after official publication use `no-store`. |
-| `/v1/mods/revocations` | 60 seconds |
+| `/v1/mods`, `/v1/mods/:slug`, `/v1/mods/:slug/update` | 30 seconds per R2 snapshot version, with ETag revalidation |
+| `/v1/mods/revocations` | 60 seconds per signed R2 snapshot version, with ETag revalidation |
 | `/v1/setups`, `/v1/setups/:id` | 30 seconds; 10 seconds for a missing setup |
 
 The cache is local to each Cloudflare location. Public routes ignore unrelated query parameters and
@@ -74,12 +84,74 @@ so reconnecting clients supply their signed identity again.
   Reconnecting or opening another socket does not reset the bucket.
   Results contain `cinnabar` XUID matches and, when UUIDs were requested, `cinnabar_uuids` UUID
   matches. Each result array contains only identifiers from its corresponding request array.
+  When any match is a contributor, `contributors` repeats those identifiers from both arrays, so the
+  client can mark their badge. It never names a player the result doesn't already report.
+  `unverified` does the same for players connected with a build that did not prove it came from release CI
+  (see [Release proofs](#release-proofs)); it is absent while the check is off.
+  `profiles` names the public profiles among those matches, and is absent when there are none.
 - Welcome advertises `lookup_batch_max`, `lookup_bucket_capacity`, `lookup_refill_per_min`,
   `cache_ttl_ms` (120,000), `ping_interval_ms` (30,000), and `reconnect_max_ms` (300,000).
   These fields and `hello.client_build` are optional in v1. Catch-up compares version, then build.
   Release messages are hints; clients still verify the signed update manifest.
 - Issuer keys: cached for an hour, with at most one refresh attempt per 60 s, including unknown `kid`s
   and failures. Sessions remain authenticated after the original token expires.
+
+## Release proofs
+
+Packages built by the client's release CI prove it when they sign in, so clients can draw a grey badge for players
+using another build. CI derives one key per build from `RELEASE_PROOF_KEY` and stamps it into the package:
+
+```
+build key     = base64url(HMAC-SHA256(RELEASE_PROOF_KEY, "cinnabar-release-key/v1:" + client_build))
+release_proof = base64url(HMAC-SHA256(build key, "cinnabar-api/v1/release:" + nonce))
+```
+
+The Worker derives the same key from `hello.client_build`, so releases need no registration. A missing or wrong proof
+never fails the sign-in. The key ships inside the client and can be extracted, so a proof says which build is probably
+running. It is not an anticheat, and `unverified` does not mean cheating: builds from source are unverified too.
+
+`RELEASE_PROOF_MIN_BUILD` in `wrangler.jsonc` is the oldest build trusted. At 0, or without `RELEASE_PROOF_KEY`, nobody
+is reported. Raising it withdraws trust from older builds, including any whose key leaked; Beta and nightly builds share
+one numbering. One visible unverified connection marks the account, even beside a verified one. Retained presence keeps
+the answer of the last visible connection. The `release_proven` and `release_unproven` metrics show how many sign-ins
+send a valid proof. Builds released before proofs existed send none, so they are unverified at any value above 0.
+
+## Server directory and launcher news
+
+Public reads use the edge cache and `API_CACHE` R2, without calling the Hub.
+Both feeds start empty. Staff edits commit to Hub SQLite with a `staff_audit` entry
+and publish immediately. A 503 reporting a saved edit means the minute job will retry.
+It also publishes schedule changes. No Worker deployment is needed.
+
+These routes use the marketplace website session, origin and CSRF checks. All writes,
+including image uploads, require a sign-in within the last ten minutes. GET lists
+records, including scheduled news. POST replaces the record with the supplied ID.
+
+| Staff route | Permission and body |
+| --- | --- |
+| `/v1/staff/news` | Admin. Send a `NewsItem` with `id`, `title`, `summary`, HTTPS `url`, UTC `publishedAt` to the second, optional HTTPS `imageUrl` and `tag`. |
+| `/v1/staff/servers` | Admin. Send a `ServerEntry` plus boolean `enabled`. Disable a listing to withdraw it. `created_at` and `updated_at` are read-only. |
+| `/v1/staff/placements` | Owner. Send a `PlacementEdit` with `server_id`, `relationship` (paid, partner or pick), `position`, `starts_at`, `ends_at` and `enabled`. One slot per server. |
+| `/v1/staff/popular` | Owner. GET includes a private preview and `shadow_until`. POST takes `{popular_public_enabled: boolean}`. |
+
+POST to `/v1/staff/news/:id/delete` or `/v1/staff/placements/:server_id/delete` to
+remove a record. Admins upload raw PNG, JPEG or WebP bytes (up to 1 MiB) to
+`POST /v1/staff/servers/assets`. Use the returned `sha256` for `icon` or `banner`.
+Uploaded art is public by digest. Never upload confidential material.
+
+The minute job adds scheduled news to the public feed once `publishedAt` arrives.
+Other times are Unix milliseconds. Placements include their start, exclude their
+end and sort by ascending position then server ID. Only owners see placement audit
+records. Only active relationships reach the public snapshot. Clients receive `{type:"servers_changed",revision}`
+after publication. If a cached response has an older revision, retry after 60 seconds.
+Allow about two minutes for the schedule job and edge caches.
+
+Popular stays private for at least 14 days and until an owner opts in. The last
+seven complete UTC days count, including zero days. A server needs ten distinct
+accounts on at least four days. Each day's contribution is capped at three times
+the seven-day median and weighted by 0.8 for each day back from yesterday.
+With fewer than five qualifying enabled servers, `popular` is empty. Otherwise
+it contains up to eight IDs in score order. Counts and scores stay private.
 
 ## Mod marketplace
 
@@ -102,12 +174,14 @@ mod pages, files and revocations are public.
   is stored. Failed callbacks redirect with `signin_error=failed|cancelled` and never write to the Hub.
 - Writes need the website `Origin` and the session's `X-Cinnabar-CSRF` from `GET /v1/me`.
   Anonymous session routes are answered by the Worker without reaching the Hub.
-- Sessions last 30 days. A role change needs a sign-in from the last 10 minutes.
+- Sessions last 30 days. Changing a role, approving or pulling a version and suspending an account need a sign-in
+  from the last 10 minutes, or return 401.
 - `GET /v1/me` returns `{account: {id, username: string | null, email, role, suspended, xbox: {xuid, gamertag} | null} | null,
   library, csrf, game_online}`. Marketplace roles, submissions and libraries belong to account IDs.
-- `POST /v1/me/username` (session + CSRF) chooses a username exactly once and returns the updated `/v1/me` body.
+- `POST /v1/me/username` (session + CSRF) chooses the first username and returns the updated `/v1/me` body;
+  `POST /v1/me/profile/username` can also change it once every 30 days.
   Handles use 3–16 ASCII letters, digits or underscores, preserve case and are unique case-insensitively.
-  Staff/project names are reserved; attempts are limited to five per account per ten minutes. Google names are never stored.
+  Staff, brand and website route names, and spellings that read like them, are reserved; attempts are limited to five per account per ten minutes. Google names are never stored.
 - Link Xbox through the game: `POST /v1/me/xbox/link-code` (session + CSRF) returns `{code, expires_in: 600}`.
   Enter the code in Cinnabar; its authenticated game socket sends `{type: "account_link", code}`.
   The API uses the socket's signed Xbox identity, replies with `account_link_result` and pushes the library.
@@ -119,7 +193,7 @@ mod pages, files and revocations are public.
 
 **Roles.**
 - Players can submit, send and report.
-- Moderators review and resolve reports.
+- Moderators review and resolve reports. They see staff without their emails and can't hide the Official Mod.
 - Admins also approve Acts and Network mods, pull versions, suspend accounts and manage moderators.
 - Owners come only from verified account emails in `OWNER_EMAILS` and manage admins.
 - Only owners can review their own mods. Nobody changes their own staff role.
@@ -135,14 +209,14 @@ highest reach it touches. Reach sets the review rule:
 
 | Reach | Capabilities | Approval |
 | --- | --- | --- |
-| Looks, Reads, Watches | drawing, reading the session, other players | one staff member |
-| Acts | camera, controls, keys, item use, movement, attack reach, inventory, commands | an admin |
-| Network | packet delay, session packets, WASI | two staff, one an admin |
+| Looks, Reads, Watches | drawing, reading the session and local worlds, other players | one staff member |
+| Acts | camera, controls, keys, item use, movement, attack reach, inventory, commands, chat, local chunk simulation | an admin |
+| Network | session packets, WASI, files outside the client, any capability not yet grouped | two staff, one an admin |
 
 A source link is optional for every listing.
 
 **Files and review.**
-- Components (at most 16 MiB, of which at most the pinned client's 4 MiB may be executable code) and up to four raster images (1 MiB each) enter private
+- Components (at most 16 MiB, of which at most the pinned client's 4 MiB may be executable code) and up to four still images (1 MiB and 4096 pixels a side each) enter private
   `MOD_FILES` storage under server-computed SHA-256 keys. An authenticated,
   byte-bounded multipart request creates an immutable metadata snapshot.
 - Listing summaries and details include `icon: string | null`, a hash-addressed
@@ -161,25 +235,31 @@ A source link is optional for every listing.
   `{approved_at, approvers, bytes, grants, sha256, slug, version, metadata, media, policy, client_revision, publication, api_revision}`,
   returned as `release` on `GET /v1/mods/:slug`. `metadata` is the immutable listing snapshot, `media` the gallery
   and component icon descriptors (icons carry `role: "icon"`), `policy` and `client_revision` the review policy and pinned client revision,
-  and `publication` `manual` or `official` (`automatic` on releases the retired scanner published). Statements signed before the
+  and `publication` `manual` or `automatic`. Clients accept only those two, so Official Mod statements carry `automatic`, as do
+  releases the retired scanner published; API responses still report the Official Mod as `official`. Statements signed before the
   scanner's removal also carry `scan_job` and keep their original bytes. Official statements retain the manifest’s host and API
   revisions and identify their separate authenticated-hook validation policy. For creator uploads, `api_revision`
   is the last (newest) stable API revision in the pinned
   client's `crates/mod-api/compatibility-revisions.json`, derived by `pnpm source:fetch` and recorded per version
   at submission. Older versions without this stored revision retain their original statements
   and are excluded from automatic update selection.
+- `GET /v1/mods` returns up to 50 summaries. Follow the `Link` header with `rel="next"` until absent.
+  Restart on 409 if the catalogue changed. Fetch `/v1/mods/:slug` for full details.
 - `GET /v1/mods/:slug/update?api_revisions=<comma-separated revisions>&host_revision=<40-hex>&current_version=<version>&current_sha256=<64-hex>`
   anonymously returns `{release: {statement, signature}}` for the highest published version strictly newer than
-  the installed stable version, with a different digest and a stored `api_revision` in the supplied list (1–32
+  the installed stable version, with a different digest and a stored `api_revision` in the supplied list (1–256
   full lowercase 40-hex revisions). The host revision is required identity, not an equality constraint on the API's
   client pin. No match returns 204, malformed queries 400, unknown/hidden listings or suspended creators 404.
-  Pulled or unsigned releases never match. Responses use `Cache-Control: no-store` so pulls
-  and visibility changes apply on the next check; there is no compatibility fallback. The Official Mod is the
+  A missing listing and catalogue together return 503 with `Retry-After`.
+  Pulled or unsigned releases never match. The Worker checks the current R2 version before using cached
+  metadata so pulls and visibility changes apply on the next check. There is no compatibility fallback. The Official Mod is the
   reserved `cinnabar-mod` listing owned by `system:official`. Its existing mod release hook now signs marketplace
   versions; shipped clients keep their existing `/v1/mod/update`, `/v1/mod/download` and digest URLs with their
   original response formats. Legacy catalogue releases remain available for older API generations.
   See [official publication](docs/marketplace.md#official-mod-publication-and-shipped-clients).
 - Pulled versions appear in `GET /v1/mods/revocations`, signed in `X-Cinnabar-Signature`.
+  The minute cron retries interrupted publication and renews valid signed [snapshots](docs/marketplace.md#public-snapshots)
+  from R2 during Hub outages.
 
 **Send to game.**
 - `POST /v1/mods/:slug/send` adds the current version to the account's library. Without a linked Xbox it returns
@@ -234,6 +314,11 @@ control options. `SetupDocument` in the schema defines every field and bound.
 - An account keeps at most 20 setups and makes at most 20 saves per 10 minutes.
 - Packs, mods and cosmetics are names and ids. The API stores no pack or mod files for them, and a setup grants nothing.
 
+## Public profiles
+
+A profile belongs to a Cinnabar account. The account ID is its stable public ID and the username is its handle.
+[docs/profiles.md](docs/profiles.md) describes visibility choices, the rollout default, badges and moderation.
+
 ## Privacy
 
 - A published setup is public until its creator deletes it, together with the creator's gamertag. Responses identify
@@ -243,6 +328,9 @@ control options. `SetupDocument` in the schema defines every field and bound.
   activity timestamps or IP addresses. Visibility controls presence; it does not opt out of this
   aggregate. Only the total is public. Existing sessions count on their next successful login;
   accounts that have not authenticated since deployment cannot be inferred from past online samples.
+- A release proof describes the client build, not the player or device. Its build number is kept only with the
+  connection and the presence retained after it. Lookups tell other clients whether a visible player's build is
+  unverified, never the build number.
 Mod release metadata is public and retained across deployments. The schema version 1
 manifest declares `package`, stable `version`, mod source `revision`,
 `host: {repository, revision, api_revision}`, and `artifact: {filename, size, sha256}`.
@@ -302,7 +390,16 @@ keep its matching credential in a release environment restricted to release refs
   admission-hash salt. Pending handshake attachments contain a salted hash of their IPv4 address
   or IPv6 /64, removed on authentication or close. In-memory counters rebuild from these hashes
   on wake. Raw IP addresses are used only to compute the hash during admission.
-- Server addresses are not sent, but submitted roster XUIDs can reveal who shares a server.
+- Clients match destinations locally and may send `{type:"server_play",server:"directory-id",placed:false}`
+  after authentication. Send `server:null` when leaving or playing elsewhere. Only a reviewed
+  ID and dwell timing live on the open socket. Hiding, leaving or disconnecting clears the
+  signal. Hidden, stale and placement-driven sessions (`placed:true`) earn no credit.
+- After ten continuous minutes on a visible socket within the UTC day, the Hub counts
+  at most one credit per account and server, across up to three servers per day.
+  It stores the directory ID with a daily salted account digest for deduplication.
+  Day rollover deletes the salt and digests. Only daily server totals survive for
+  35 completed days. No raw player addresses or account IDs enter this ledger.
+- Clients never report server addresses, but submitted roster XUIDs can reveal who shares a server.
   Player data is not logged. Analytics Engine receives only fixed event labels and counts for
   admission refusals, authentication failures, overload closes, lookups, history storage work,
   publication failures and cache failures, with no identifiers
@@ -314,6 +411,13 @@ keep its matching credential in a release environment restricted to release refs
   the XUID, signed gamertag and link time separately. Sessions store only a SHA-256 cookie hash, account ID,
   CSRF token and creation time. Google tokens are never stored or logged. A pending sign-in's random state, PKCE verifier and return address
   are kept only in the browser's encrypted cookie, for at most ten minutes.
+- A saved profile stores its bio, banner, colour, showcased items, visible sections and, while the character section
+  is on, the last outfit worn on the linked Xbox account with presence visible. Unpublishing hides the page on the next
+  read. Deleting erases the saved profile, removes resolved reports and keeps the page private. Staff blocks survive
+  deletion. Open reports keep the reported handle, bio and text until staff resolve them, and lose them then. Deleting
+  while suspended leaves every report in place.
+  A changed username is held from everyone for 30 days, without recording whose it was.
+  Public profiles never contain an XUID, gamertag, email, server or online status.
 - The marketplace also keeps:
   - each player's sent mods
   - the reports they file, with their account ID and text
@@ -367,11 +471,14 @@ own assets and catalog. The job runs in the `production` environment, whose `CLO
 into the Worker before deployment; configure the same value in the administrative consumer.
 It likewise copies the `production` environment's `RELEASE_HOOK_SECRET`; keep the same value in the
 `cinnabar-mc/cinnabar` `release` environment's `CINNABAR_API_RELEASE_HOOK_SECRET`.
+`RELEASE_PROOF_KEY` is copied the same way when it is configured; keep the same value in `cinnabar-mc/cinnabar`'s
+`CINNABAR_RELEASE_PROOF_KEY`. Replacing it makes every build released before unverified.
 A manual deploy runs the Worker deployment after configuring secrets:
 
 ```sh
 pnpm exec wrangler secret put RELEASE_HOOK_SECRET   # same value as the native release publisher
 pnpm exec wrangler secret put PRESENCE_READ_SECRET  # same value as the consumer
+pnpm exec wrangler secret put RELEASE_PROOF_KEY     # same value as the client's release CI
 pnpm exec wrangler deploy
 ```
 
@@ -421,13 +528,23 @@ without ownership rejects the whole update with `invalid_loadout`.
 Nearby watchers receive `{type:"loadout",xuid,uuid,revision,slots}` under the existing
 mutual subscriptions. Loadouts survive hibernation without an emote lease. Visibility
 opt-out, departure and the final socket closing withdraw them with empty slots.
+A hidden connection announces nothing: opting out sends that one withdrawal to peers who
+could already see the player, and later changes stay private until visibility returns.
 A visibility or nearby change may repeat the same revision. Emotes keep their own
 lease and no longer carry cosmetic state; `hat_id` and `cosmetic` are removed.
 
 Free catalog items are owned by everyone. The Hub SQL `cosmetic_entitlements`
-table holds direct `(xuid,item_id)` grants. On the currently linked Xbox identity, admins and owners
+table holds direct `(xuid,item_id)` grants. Each grant in `cosmetic_entitlement_sources`
+names its kind and reference, such as a login window's start time or an order ID.
+Insert and delete sources to update ownership. A grant lasts until its last source
+is removed. Historical rows retain a legacy source with unknown grant time because
+old claims cannot distinguish overlapping grants. During a rollback, direct inserts
+create legacy sources and direct deletes remove all sources for that grant.
+
+On the currently linked Xbox identity, admins and owners
 also get restricted items tagged `founder`; unlinking or losing the role drops them. Contributor membership adds
-restricted items tagged `contributor` to its Xbox account, linked or not. Direct grants are never affected.
+restricted items tagged `contributor` to its Xbox account, linked or not. Restricted emotes use the same tags, and the
+Hub does not relay one its player does not own. Direct grants are never affected.
 The same authenticated workflow can convert an existing complete Contributor grant once with
 `{operation: "import-contributor", xuid}`. Import never changes staff permissions.
 
@@ -479,10 +596,9 @@ Claims survive hibernation and reconnects, and manual revocations are not undone
 by another sign-in. No window is started by deploying the API alone.
 
 The same administrative identity can DELETE `{ "item_id": "namespace:item" }`
-at `/v1/cosmetics/login-rewards` to stop a reward and revoke every ownership grant
-for that item atomically. Connected clients receive updated ownership. Its claim
-history is cleared, so an explicit later POST starts a fresh seven-day window.
-Other items and their ownership are preserved.
+at `/v1/cosmetics/login-rewards` to remove only that campaign's grants and claims
+atomically. Manual, purchase, legacy and collection ownership survives. Connected
+clients receive updated ownership. A later POST starts a fresh seven-day window.
 
 Cinnabar owns downloading, validation, caching, rendering and focused regression
 fixtures. Full catalog compatibility runs against the private checkout with
@@ -546,10 +662,11 @@ assets, including previous nightly packages, cannot be reconstructed.
 
 Requests share a fifteen-minute snapshot in the existing `API_CACHE` R2 bucket,
 plus a five-minute edge cache. A refresh reads all GitHub release pages before
-replacing the snapshot; invalid responses, timeouts and rate limits return 503
-without publishing a partial count. No GitHub credential is required.
+replacing the snapshot. When a refresh fails, the last good snapshot is served
+however old it is, and a partial count is never published. Only a failure before the
+first snapshot returns 503. No GitHub credential is required.
 
-Unavailable download totals include a bounded `code`: `source_rate_limited` for
+Those 503 responses include a bounded `code`: `source_rate_limited` for
 GitHub 403/429, `source_unavailable` for other upstream HTTP failures, or
 `count_unavailable` for other failures. Upstream HTTP failures also include
 `source_status`. Responses never include upstream bodies or raw error details.

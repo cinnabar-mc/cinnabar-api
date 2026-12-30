@@ -1,7 +1,28 @@
 /// <reference types="vite/client" />
 import { describe, expect, it } from "vitest";
 import configText from "../wrangler.jsonc?raw";
+import ciText from "../.github/workflows/ci.yml?raw";
 import * as worker from "../src/index";
+
+describe("CI workflow", () => {
+  it("pins every action to a full commit", () => {
+    const actions = [...ciText.matchAll(/uses: (.+)/g)].map(match => match[1]!);
+    expect(actions.length).toBeGreaterThan(0);
+    for (const action of actions) expect(action).toMatch(/^[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/);
+  });
+
+  it("gives the Cloudflare token only to steps that run wrangler against production", () => {
+    const [beforeSteps, ...steps] = ciText.split(/^      - /m);
+    const jobs = [beforeSteps, ...steps.map(step => step.split(/^  \w/m)[1] ?? "")];
+    for (const job of jobs) expect(job).not.toContain("CLOUDFLARE_API_TOKEN");
+    const holders = steps.filter(step => step.includes("CLOUDFLARE_API_TOKEN"));
+    expect(holders.length).toBeGreaterThan(0);
+    for (const step of steps) {
+      expect(step.includes("CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}"), step)
+        .toBe(/wrangler (secret put|deploy$)/m.test(step));
+    }
+  });
+});
 
 describe("deployment config", () => {
   it("pins the Cloudflare account", () => {

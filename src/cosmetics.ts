@@ -6,6 +6,7 @@ import { loadCatalog, refreshCatalogOnMiss, type Catalog } from "./catalog-store
 export const catalog = catalogJson;
 export type Item = typeof catalog.items[number];
 const slots = new Set<string>(schema.$defs.CosmeticSlot["x-known-slots"]);
+const clothCape = schema.$defs.CosmeticSlot["x-cloth-cape"];
 type Asset = Item["assets"]["geometry"];
 type AssetEntry = { kind: string; asset: Asset; license: string };
 const assetIndexes = new WeakMap<Catalog, Map<string, AssetEntry>>();
@@ -47,12 +48,20 @@ export function admitLoadout(
   requested: Record<string, string | null>, owns: (id: string) => boolean, items: readonly Item[] = catalog.items,
 ): Record<string, string | null> | null {
   const result: Record<string, string | null> = {};
+  const occupied = new Set<string>();
   for (const [slot, id] of Object.entries(requested)) {
     if (!slots.has(slot)) continue;
     if (id === null) { result[slot] = null; continue; }
     const item = items.find((item) => item.id === id);
     if (!item) continue;
-    if (item.slot !== slot || (!item.free && !owns(id))) return null;
+    const layered = item.slot === clothCape.legacy_slot && item.tags.includes(clothCape.tag);
+    const equipmentSlot = layered ? clothCape.equipment_slot : item.slot;
+    if (
+      (slot !== equipmentSlot && !(layered && slot === item.slot))
+      || occupied.has(equipmentSlot)
+      || (!item.free && !owns(id))
+    ) return null;
+    occupied.add(equipmentSlot);
     result[slot] = id;
   }
   return result;
@@ -71,6 +80,12 @@ export const revalidateCatalog: MiddlewareHandler = async (c, next) => {
   const etag = c.res.headers.get("ETag");
   const matches = c.req.header("If-None-Match")?.split(",").some((value) => value.trim().replace(/^W\//, "") === etag || value.trim() === "*");
   if (matches) c.res = new Response(null, { status: 304, headers: c.res.headers });
+};
+
+/** Allows cross-origin reading of public cosmetics, including cached and conditional responses. */
+export const cosmeticCors: MiddlewareHandler = async (c, next) => {
+  await next();
+  if (c.res.status === 200 || c.res.status === 304) c.res.headers.set("Access-Control-Allow-Origin", "*");
 };
 
 /** Serves only reviewed, catalog-addressed R2 objects; clients verify the declared digest and size. */

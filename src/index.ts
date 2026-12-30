@@ -1,6 +1,8 @@
-import { catalogResponse, assetResponse, revalidateCatalog } from "./cosmetics";
+import { catalogResponse, assetResponse, cosmeticCors, revalidateCatalog } from "./cosmetics";
 import { authorizePublisher, entitlementCommand, loginRewardCommand } from "./cosmetics-admin";
 import { Hono } from "hono";
+import { bearerMatches } from "./bearer";
+import { benchmarkRoutes } from "./benchmarks/routes";
 import { publicCache } from "./public-cache";
 import { downloadCount, DownloadSourceError } from "./download-count";
 import { count } from "./metrics";
@@ -8,15 +10,18 @@ import { isModRelease, isModUpdateQuery, publisherAllows, type ModRelease } from
 import { uploadModAsset, downloadModAsset } from "./mod-assets";
 import { isChannel, isModHostRevisionsRequest, isReleaseHookRequest } from "./protocol";
 import { hubFor } from "./routing";
+import { editorialRoutes } from "./servers/routes";
 import { marketplaceRoutes } from "./marketplace/routes";
 import { setupRoutes } from "./setups";
+import { profileRoutes } from "./profiles/routes";
+import { renewRevocations } from "./marketplace/revocations";
 import { DEFAULT_HISTORY_RANGE, HISTORY_RANGES, loadHistory, snapshotHistory, type HistoryRange } from "./history-snapshot";
 
 export { Hub } from "./hub";
 
 const MAX_HOOK_BODY_BYTES = 1024;
-// Fits the schema's 32 revisions of 40 characters, quoted and comma-separated, with some spacing.
-const MAX_HOST_REVISIONS_BODY_BYTES = 2048;
+// Fits the schema's 256 revisions of 40 characters, quoted and comma-separated, with some spacing.
+const MAX_HOST_REVISIONS_BODY_BYTES = 12 * 1024;
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -57,7 +62,7 @@ app.get("/v1/presence/players", async (c) => {
   return c.json({ names: await hubFor(c.env).onlineNames() });
 });
 
-app.get("/v1/cosmetics/catalog", revalidateCatalog,
+app.get("/v1/cosmetics/catalog", cosmeticCors, revalidateCatalog,
   publicCache("public, max-age=300"),
   (c) => catalogResponse(c.env.COSMETIC_ASSETS));
 
@@ -71,7 +76,7 @@ app.get("/v1/presence/history", publicCache("public, max-age=60", { range: DEFAU
     return c.json({ error: "history unavailable" }, 503, { "Retry-After": "60" });
   }
 });
-app.get("/v1/cosmetics/assets/:hash",
+app.get("/v1/cosmetics/assets/:hash", cosmeticCors,
   publicCache("public, max-age=31536000, immutable"),
   (c) => assetResponse(c.req.param("hash"), c.env.COSMETIC_ASSETS));
 
@@ -185,15 +190,18 @@ app.post("/v1/releases", async (c) => {
 });
 
 /** Publishes an official Mod CI manifest as a signed marketplace version of the official listing. */
-async function publishOfficial(body: ModRelease, env: Env): Promise<204 | 403 | 409> {
+async function publishOfficial(body: ModRelease, env: Env): Promise<204 | 403 | 409 | 503> {
   if (!publisherAllows(body, env.MOD_RELEASE_REPOSITORY, env.MOD_RELEASE_PACKAGE, env.MOD_HOST_REPOSITORY)) return 403;
   body.download_url = `${env.MOD_DOWNLOAD_BASE_URL}/v1/mod/assets/${body.manifest.artifact.sha256}`;
-  return await hubFor(env).publishOfficialModRelease(body) ? 204 : 409;
+  try { return await hubFor(env).publishOfficialModRelease(body) ? 204 : 409; }
+  catch { return 503; }
 }
 
 app.route("/v1/setups", setupRoutes);
-
+app.route("/v1", profileRoutes);
 app.route("/v1", marketplaceRoutes);
+app.route("/v1", editorialRoutes);
+app.route("/v1", benchmarkRoutes);
 
 app.get("/v1/connect", (c) => {
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket") return c.body(null, 426, { Upgrade: "websocket" });
@@ -237,20 +245,13 @@ async function readBounded(stream: ReadableStream<Uint8Array> | null, max: numbe
   return new TextDecoder().decode(bytes);
 }
 
-/** Compares the bearer token with the secret in constant time via fixed-length digests; false when the secret is unset. */
-async function bearerMatches(header: string | undefined, secret: string | undefined): Promise<boolean> {
-  if (!secret) return false;
-  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : "";
-  const encoder = new TextEncoder();
-  const [a, b] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(presented)),
-    crypto.subtle.digest("SHA-256", encoder.encode(secret)),
-  ]);
-  const x = new Uint8Array(a);
-  const y = new Uint8Array(b);
-  let diff = 0;
-  for (let i = 0; i < x.length; i++) diff |= x[i]! ^ y[i]!;
-  return diff === 0;
+/** Keep the last signed withdrawals current during Hub outages and still report the failed maintenance. */
+async function recoverMarketplace(env: Env): Promise<void> {
+  try { await hubFor(env).recoverModPublications(); }
+  catch (error) {
+    if (env.MARKETPLACE_SIGNING_KEY) await renewRevocations(env.API_CACHE, env.MARKETPLACE_SIGNING_KEY, Date.now());
+    throw error;
+  }
 }
 
 export default {
@@ -258,8 +259,9 @@ export default {
   /** Samples at execution time, so delayed cron delivery cannot fabricate past counts. */
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
     const results = await Promise.allSettled([
-      hubFor(env).recordOnlineCount().catch(error => { count(env.METRICS, "history_publish_failed"); throw error; }),
-      hubFor(env).recoverModPublications(),
+      Promise.resolve().then(() => hubFor(env).recordOnlineCount()).catch(error => { count(env.METRICS, "history_publish_failed"); throw error; }),
+      recoverMarketplace(env),
+      Promise.resolve().then(() => hubFor(env).maintainEditorial()),
     ]);
     for (const result of results) if (result.status === "rejected") throw result.reason;
   },

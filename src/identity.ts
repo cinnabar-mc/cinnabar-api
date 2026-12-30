@@ -1,5 +1,5 @@
 import { createLocalJWKSet, decodeProtectedHeader, jwtVerify, type JSONWebKeySet, type JWTPayload } from "jose";
-import { JWKS_REFETCH_INTERVAL_MS, PROOF_CONTEXT } from "./protocol";
+import { JWKS_REFETCH_INTERVAL_MS, PROOF_CONTEXT, RELEASE_KEY_CONTEXT, RELEASE_PROOF_CONTEXT } from "./protocol";
 
 export const MULTIPLAYER_AUDIENCE = "api://auth-minecraft-services/multiplayer";
 const KEYS_MAX_AGE_MS = 60 * 60 * 1000;
@@ -49,7 +49,7 @@ export class IssuerKeys {
   constructor(
     issuer: string,
     private readonly fetcher: typeof fetch = (input, init) => fetch(input, init),
-    private readonly refreshDeadline: () => AbortSignal = () => AbortSignal.timeout(REFRESH_TIMEOUT_MS),
+    private readonly refreshDeadline?: () => AbortSignal,
   ) {
     this.issuer = canonicalIssuer(issuer);
   }
@@ -107,7 +107,22 @@ export class IssuerKeys {
 
   /** Fetches fresh keys, rejecting with IssuerUnavailable once the deadline passes even if the peer never answers. */
   private boundedRefresh(now: number): Promise<KeySet> {
-    const signal = this.refreshDeadline();
+    if (this.refreshDeadline) return this.fetchBeforeDeadline(now, this.refreshDeadline());
+
+    // A pending timeout keeps the Durable Object busy even after both requests finish.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REFRESH_TIMEOUT_MS);
+    return this.fetchBeforeDeadline(now, controller.signal)
+      .catch((error) => {
+        // An HTTP error can leave a response body unread. Stop it without masking the status.
+        controller.abort();
+        throw error;
+      })
+      .finally(() => clearTimeout(timer));
+  }
+
+  /** Bound both requests even when a stalled peer ignores the abort signal. */
+  private fetchBeforeDeadline(now: number, signal: AbortSignal): Promise<KeySet> {
     const expired = new Promise<never>((_, reject) => {
       const fail = () => reject(new IssuerUnavailable("refresh timed out"));
       if (signal.aborted) fail();
@@ -168,6 +183,25 @@ export async function verifyProof(cpk: string, nonce: string, signature: string)
     sig,
     new TextEncoder().encode(PROOF_CONTEXT + nonce),
   );
+}
+
+/**
+ * Returns true when `proof` (base64url HMAC-SHA256) was made over the nonce with the key release CI stamped into `build`.
+ * That key is the base64url HMAC-SHA256 of the build number under `secret`, so no build needs registering here.
+ * It ships inside the client and can be extracted: a proof is a hint about the build, never about the player's conduct.
+ */
+export async function verifyReleaseProof(secret: string, build: number, nonce: string, proof: string): Promise<boolean> {
+  const mac = decodeBase64(proof, true);
+  if (!mac) return false;
+  const text = new TextEncoder();
+  const buildKey = await crypto.subtle.sign("HMAC", await hmacKey(secret), text.encode(RELEASE_KEY_CONTEXT + build));
+  return crypto.subtle.verify("HMAC", await hmacKey(encodeBase64Url(new Uint8Array(buildKey))), mac,
+    text.encode(RELEASE_PROOF_CONTEXT + nonce));
+}
+
+function hmacKey(secret: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false,
+    ["sign", "verify"]);
 }
 
 async function importClientKey(cpk: string): Promise<CryptoKey | null> {
