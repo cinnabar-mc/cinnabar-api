@@ -1,5 +1,6 @@
 import { Validator, type Schema } from "@cfworker/json-schema";
 import schemaJson from "../schema/v1.json";
+import type { SetupError, SetupSummary } from "./setups";
 
 const schema = schemaJson as unknown as Schema & { $id: string; $defs: { Channel: { enum: string[] } } };
 
@@ -129,6 +130,7 @@ export type ServerMessage =
   | ({ type: "account_link_result" } & ({ ok: true; account: { username: string | null } }
     | { ok: false; error: "invalid" | "expired" | "already_linked" | "rate_limited" }))
   | { type: "mod_library"; mods: ModLibraryEntry[] }
+  | ({ type: "setup_result"; id: number } & ({ ok: true; saved?: string; setups: SetupSummary[] } | { ok: false; error: SetupError }))
   | { type: "error"; code: "unauthorized" | "invalid_loadout" }
   | { type: "error"; code: "rate_limited"; id: number }
   | { type: "lookup_result"; id: number; cinnabar: string[]; cinnabar_uuids?: string[];
@@ -146,10 +148,18 @@ interface ClientMessages {
   lookup: Lookup;
   emote_state: EmoteState;
   loadout: LoadoutState;
+  setup_save: { type: "setup_save"; id: number; setup_id?: string; document: unknown };
+  setup_delete: { type: "setup_delete"; id: number; setup_id: string };
+  setup_list: { type: "setup_list"; id: number };
 }
 export type ClientMessage = ClientMessages[keyof ClientMessages];
 
-const defNames = { server_play: "ServerPlay", account_link: "AccountLink", hello: "Hello", proof: "Proof", visibility: "Visibility", lookup: "Lookup", emote_state: "EmoteState", loadout: "LoadoutState", mod_library_remove: "ModLibraryRemove" } as const;
+const defNames = {
+  server_play: "ServerPlay", account_link: "AccountLink", hello: "Hello", proof: "Proof", visibility: "Visibility",
+  lookup: "Lookup", emote_state: "EmoteState", loadout: "LoadoutState", mod_library_remove: "ModLibraryRemove",
+  // Validate the document at publication so bad content gets an invalid result without closing the socket.
+  setup_save: "SetupSaveEnvelope", setup_delete: "SetupDelete", setup_list: "SetupList",
+} as const satisfies Record<keyof ClientMessages, string>;
 
 /** Returns a validator for one `$defs` entry of schema/v1.json, so the schema stays the single source of limits. */
 export function validatorFor(def: string): Validator {
