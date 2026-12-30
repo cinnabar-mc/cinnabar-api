@@ -83,6 +83,8 @@ so reconnecting clients supply their signed identity again.
   matches. Each result array contains only identifiers from its corresponding request array.
   When any match is a contributor, `contributors` repeats those identifiers from both arrays, so the
   client can mark their badge. It never names a player the result doesn't already report.
+  `unverified` does the same for players connected with a build that did not prove it came from release CI
+  (see [Release proofs](#release-proofs)); it is absent while the check is off.
   `profiles` names the public profiles among those matches, and is absent when there are none.
 - Welcome advertises `lookup_batch_max`, `lookup_bucket_capacity`, `lookup_refill_per_min`,
   `cache_ttl_ms` (120,000), `ping_interval_ms` (30,000), and `reconnect_max_ms` (300,000).
@@ -90,6 +92,26 @@ so reconnecting clients supply their signed identity again.
   Release messages are hints; clients still verify the signed update manifest.
 - Issuer keys: cached for an hour, with at most one refresh attempt per 60 s, including unknown `kid`s
   and failures. Sessions remain authenticated after the original token expires.
+
+## Release proofs
+
+Packages built by the client's release CI prove it when they sign in, so clients can draw a grey badge for players
+using another build. CI derives one key per build from `RELEASE_PROOF_KEY` and stamps it into the package:
+
+```
+build key     = base64url(HMAC-SHA256(RELEASE_PROOF_KEY, "cinnabar-release-key/v1:" + client_build))
+release_proof = base64url(HMAC-SHA256(build key, "cinnabar-api/v1/release:" + nonce))
+```
+
+The Worker derives the same key from `hello.client_build`, so releases need no registration. A missing or wrong proof
+never fails the sign-in. The key ships inside the client and can be extracted, so a proof says which build is probably
+running. It is not an anticheat, and `unverified` does not mean cheating: builds from source are unverified too.
+
+`RELEASE_PROOF_MIN_BUILD` in `wrangler.jsonc` is the oldest build trusted. At 0, or without `RELEASE_PROOF_KEY`, nobody
+is reported. Raising it withdraws trust from older builds, including any whose key leaked; Beta and nightly builds share
+one numbering. One visible unverified connection marks the account, even beside a verified one. Retained presence keeps
+the answer of the last visible connection. The `release_proven` and `release_unproven` metrics show how many sign-ins
+send a valid proof. Builds released before proofs existed send none, so they are unverified at any value above 0.
 
 ## Server directory and launcher news
 
@@ -287,6 +309,9 @@ A profile belongs to a Cinnabar account. The account ID is its stable public ID 
   activity timestamps or IP addresses. Visibility controls presence; it does not opt out of this
   aggregate. Only the total is public. Existing sessions count on their next successful login;
   accounts that have not authenticated since deployment cannot be inferred from past online samples.
+- A release proof describes the client build, not the player or device. Its build number is kept only with the
+  connection and the presence retained after it. Lookups tell other clients whether a visible player's build is
+  unverified, never the build number.
 Mod release metadata is public and retained across deployments. The schema version 1
 manifest declares `package`, stable `version`, mod source `revision`,
 `host: {repository, revision, api_revision}`, and `artifact: {filename, size, sha256}`.
@@ -427,11 +452,14 @@ own assets and catalog. The job runs in the `production` environment, whose `CLO
 into the Worker before deployment; configure the same value in the administrative consumer.
 It likewise copies the `production` environment's `RELEASE_HOOK_SECRET`; keep the same value in the
 `cinnabar-mc/cinnabar` `release` environment's `CINNABAR_API_RELEASE_HOOK_SECRET`.
+`RELEASE_PROOF_KEY` is copied the same way when it is configured; keep the same value in `cinnabar-mc/cinnabar`'s
+`CINNABAR_RELEASE_PROOF_KEY`. Replacing it makes every build released before unverified.
 A manual deploy runs the Worker deployment after configuring secrets:
 
 ```sh
 pnpm exec wrangler secret put RELEASE_HOOK_SECRET   # same value as the native release publisher
 pnpm exec wrangler secret put PRESENCE_READ_SECRET  # same value as the consumer
+pnpm exec wrangler secret put RELEASE_PROOF_KEY     # same value as the client's release CI
 pnpm exec wrangler deploy
 ```
 

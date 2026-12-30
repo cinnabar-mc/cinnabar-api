@@ -7,6 +7,7 @@ declare namespace Cloudflare {
     MOD_RELEASE_PACKAGE?: string;
     MOD_HOST_REPOSITORY?: string;
     PRESENCE_READ_SECRET?: string;
+    RELEASE_PROOF_KEY?: string; // derives the key each release build proves itself with; same value as the client's release CI
     RELEASE_HOOK_SECRET?: string; // bearer token for POST /v1/releases; set with `wrangler secret put`
     GOOGLE_CLIENT_SECRET?: string; // Google web OAuth client secret
     MARKETPLACE_SIGNING_KEY?: string; // base64 PKCS#8 Ed25519 key that signs approved mod releases; HKDF also derives the sign-in cookie key from it
@@ -23,6 +24,7 @@ interface Env {
   MOD_RELEASE_PACKAGE?: string;
   MOD_HOST_REPOSITORY?: string;
   PRESENCE_READ_SECRET?: string;
+  RELEASE_PROOF_KEY?: string;
   RELEASE_HOOK_SECRET?: string;
   GOOGLE_CLIENT_SECRET?: string;
   MARKETPLACE_SIGNING_KEY?: string;

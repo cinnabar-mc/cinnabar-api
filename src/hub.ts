@@ -18,7 +18,7 @@ import { PresenceHistory } from "./presence-history";
 import { LoginRewards, type LoginReward } from "./login-rewards";
 import { ProfileStore, handleProfile, type ProfileCall, type ProfileResult } from "./profiles/store";
 import { count } from "./metrics";
-import { IssuerUnavailable, encodeBase64Url, identityUuid, issuerKeys, verifyProof } from "./identity";
+import { IssuerUnavailable, encodeBase64Url, identityUuid, issuerKeys, verifyProof, verifyReleaseProof } from "./identity";
 import {
   Close,
   SERVER_PARAMETERS,
@@ -41,6 +41,7 @@ import {
   type ClientMessage,
   type Hello,
   type Lookup,
+  type Proof,
   type ReleaseRecord,
   type ServerMessage,
   type EmoteState,
@@ -65,6 +66,7 @@ type Session =
       visible: boolean;
     }
   | { stage: "ready"; xuid: string; displayName: string; uuid: string; channel: Channel; visible: boolean; lastSeen?: number;
+      provenBuild?: number;
       linkAttempts?: number;
       play?: Dwell;
       loadout?: LoadoutState;
@@ -103,7 +105,7 @@ export class Hub extends DurableObject<Env> {
   private readonly byXuid = new Map<string, Set<WebSocket>>();
   private readonly byUuid = new Map<string, Set<WebSocket>>();
   /** Retained presence of accounts that left while visible, under both their XUID and their UUID. */
-  private readonly linger = new Map<string, { until: number; xuid: string }>();
+  private readonly linger = new Map<string, { until: number; xuid: string; provenBuild?: number }>();
   private readonly byChannel = new Map<Channel, Set<WebSocket>>();
   private readonly emoteWatchers = new Map<string, Set<WebSocket>>();
   private readonly sockets = new Set<WebSocket>();
@@ -494,7 +496,7 @@ export class Hub extends DurableObject<Env> {
       case "verifying":
         return this.reject(ws);
       case "proof":
-        return msg.type === "proof" ? this.onProof(ws, attachment, msg.signature) : this.reject(ws);
+        return msg.type === "proof" ? this.onProof(ws, attachment, msg) : this.reject(ws);
       case "ready":
         if (msg.type === "account_link") return this.onAccountLink(ws, attachment, msg.code, now);
         if (msg.type === "mod_library_remove") {
@@ -567,11 +569,12 @@ export class Hub extends DurableObject<Env> {
     send(ws, { type: "challenge", nonce });
   }
 
-  private async onProof(ws: WebSocket, pending: Extract<Attachment, { stage: "proof" }>, signature: string) {
+  private async onProof(ws: WebSocket, pending: Extract<Attachment, { stage: "proof" }>, proof: Proof) {
     this.save(ws, { stage: "verifying", deadline: pending.deadline });
-    const valid = await verifyProof(pending.cpk, pending.nonce, signature);
+    const valid = await verifyProof(pending.cpk, pending.nonce, proof.signature);
     if (!this.sessions.has(ws)) return;
     if (!valid) return this.reject(ws);
+    const provenBuild = await this.provenBuild(pending, proof.release_proof);
     const { xuid, displayName, channel, visible } = pending;
     const uuid = await identityUuid(xuid);
     const userDigest = await this.uniqueUsers.digest(xuid);
@@ -599,7 +602,8 @@ export class Hub extends DurableObject<Env> {
       .sort((a, b) => (b.loadout?.revision ?? -1) - (a.loadout?.revision ?? -1))[0];
     const { loadout, profileLoadout } = latestOutfit ?? {};
     this.uniqueUsers.record(userDigest);
-    this.save(ws, { stage: "ready", xuid, displayName, uuid, channel, visible, loadout, profileLoadout, lastSeen: now });
+    this.save(ws, { stage: "ready", xuid, displayName, uuid, channel, visible, loadout, profileLoadout, lastSeen: now, provenBuild });
+    this.count(provenBuild === undefined ? "release_unproven" : "release_proven");
     this.claimLoginRewards(xuid, now, ws);
     this.market.nameContributor(xuid, displayName);
     const modLibrary = this.market.libraryForXbox(xuid);
@@ -609,6 +613,25 @@ export class Hub extends DurableObject<Env> {
     if (latest && compareReleases(latest.version, latest.build, pending.clientVersion, pending.clientBuild) > 0) {
       send(ws, { type: "release", ...latest });
     }
+  }
+
+  /** The build number a release proof vouches for, or undefined without a valid one. Never fails the sign-in. */
+  private async provenBuild(pending: Extract<Attachment, { stage: "proof" }>, proof?: string): Promise<number | undefined> {
+    const { clientBuild, nonce } = pending;
+    if (!this.env.RELEASE_PROOF_KEY || clientBuild === undefined || proof === undefined) return undefined;
+    return await verifyReleaseProof(this.env.RELEASE_PROOF_KEY, clientBuild, nonce, proof) ? clientBuild : undefined;
+  }
+
+  /**
+   * Whether a visible player runs a build that did not prove it came from release CI, or one too old to trust.
+   * One such visible connection is enough, so an official client running alongside cannot vouch for a modified one.
+   */
+  private unverified(xuid: string): boolean {
+    const oldest = this.env.RELEASE_PROOF_KEY ? this.env.RELEASE_PROOF_MIN_BUILD : 0;
+    if (!oldest) return false;
+    const connected = [...(this.byXuid.get(xuid) ?? [])].map((ws) => this.sessions.get(ws))
+      .filter((state): state is Ready => state?.stage === "ready" && state.visible);
+    return (connected.length ? connected : [this.linger.get(xuid)]).some((state) => (state?.provenBuild ?? 0) < oldest);
   }
 
   /** Changes this socket's visibility and immediately clears any retained presence on opt-out. */
@@ -1060,6 +1083,7 @@ export class Hub extends DurableObject<Env> {
     });
     const matches = [...cinnabar.map((xuid) => ({ id: xuid, xuid })), ...byUuid];
     const contributors = matches.filter(({ xuid }) => this.market.isContributor(xuid)).map(({ id }) => id);
+    const unverified = matches.filter(({ xuid }) => this.unverified(xuid)).map(({ id }) => id);
     // Only players this result already reports, so a missing profile says nothing about anyone else.
     const profiles = matches.flatMap(({ id, xuid }) => {
       const handle = this.profiles.listedHandle(xuid);
@@ -1069,12 +1093,14 @@ export class Hub extends DurableObject<Env> {
       type: "lookup_result", id: lookup.id, cinnabar,
       ...(lookup.uuids !== undefined ? { cinnabar_uuids: byUuid.map(({ id }) => id) } : {}),
       ...(contributors.length ? { contributors } : {}),
+      ...(unverified.length ? { unverified } : {}),
       ...(profiles.length ? { profiles } : {}),
     });
   }
 
   /** Emits one point per counter per invocation; callers aggregate loops, and analytics failures are dropped. */
-  private count(event: "admission_refused" | "authentication_failed" | "overload_closed" | "lookup", value = 1): void {
+  private count(event: "admission_refused" | "authentication_failed" | "overload_closed" | "lookup"
+    | "release_proven" | "release_unproven", value = 1): void {
     count(this.env.METRICS, event, value);
   }
 
@@ -1200,7 +1226,9 @@ export class Hub extends DurableObject<Env> {
       if (!this.byXuid.has(attachment.xuid)) this.entitlements.delete(attachment.xuid);
       if (attachment.visible || (!this.byXuid.has(attachment.xuid) && this.linger.has(attachment.xuid))) {
         const deadline = Date.now() + PRESENCE_LINGER_MS;
-        const retained = { until: deadline, xuid: attachment.xuid };
+        // A hidden connection only extends what a visible one left, including the build it proved.
+        const provenBuild = attachment.visible ? attachment.provenBuild : this.linger.get(attachment.xuid)?.provenBuild;
+        const retained = { until: deadline, xuid: attachment.xuid, provenBuild };
         this.linger.set(attachment.xuid, retained);
         this.linger.set(attachment.uuid, retained);
         this.ctx.waitUntil(this.scheduleAlarm(deadline));

@@ -23,6 +23,9 @@
     "MARKETPLACE_ORIGIN": "https://cinnabar.gg",
     // Enable after players can turn off profile visibility in Privacy Settings.
     "PUBLIC_PROFILES_BY_DEFAULT": false,
+    // The oldest client build whose release proof counts; players connected without one that new are reported as
+    // unverified. 0 reports nobody. Builds released before proofs existed send none, so they are unverified at any value.
+    "RELEASE_PROOF_MIN_BUILD": 227,
     "GOOGLE_CLIENT_ID": "662205004327-ea4m7qoli4fdnulrcash7q9in385s557.apps.googleusercontent.com",
     "OWNER_EMAILS": "google@restartfu.com",
     // The authorization service's OIDC issuer for Minecraft multiplayer tokens.

@@ -106,6 +106,14 @@ jobs:
           : "${RELEASE_HOOK_SECRET:?Missing RELEASE_HOOK_SECRET}"
           printf '%s' "$RELEASE_HOOK_SECRET" | pnpm exec wrangler secret put RELEASE_HOOK_SECRET
       - if: steps.head.outputs.current == 'true'
+        name: Configure release proofs
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          RELEASE_PROOF_KEY: ${{ secrets.RELEASE_PROOF_KEY }}
+        run: |
+          if [ -z "$RELEASE_PROOF_KEY" ]; then echo "::notice::No RELEASE_PROOF_KEY; no player is reported as unverified"; exit 0; fi
+          printf '%s' "$RELEASE_PROOF_KEY" | pnpm exec wrangler secret put RELEASE_PROOF_KEY
+      - if: steps.head.outputs.current == 'true'
         name: Mirror cosmetic assets as static files
         run: node scripts/sync-static-assets.mjs static
       - if: steps.head.outputs.current == 'true'

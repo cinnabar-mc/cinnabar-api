@@ -150,6 +150,8 @@ export interface Login {
   visible?: boolean;
   clientVersion?: string;
   clientBuild?: number;
+  /** Makes the release proof for the server's nonce; omitted by builds from source. */
+  releaseProof?: (nonce: string) => string | Promise<string>;
 }
 
 export function hello(token: string, o: Login = {}) {
@@ -171,7 +173,8 @@ export async function login(o: Login = {}): Promise<{ client: Client; welcome: M
   client.send(hello(await mintToken({ cpk: key.cpk, xid: o.xuid, xname: o.xname }), o));
   const challenge = await client.next();
   expect(challenge.type).toBe("challenge");
-  client.send({ type: "proof", signature: await sign(key, challenge.nonce as string) });
+  const nonce = challenge.nonce as string;
+  client.send({ type: "proof", signature: await sign(key, nonce), release_proof: await o.releaseProof?.(nonce) });
   const welcome = await client.next();
   expect(welcome.type).toBe("welcome");
   return { client, welcome };
