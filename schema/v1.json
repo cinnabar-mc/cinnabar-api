@@ -58,6 +58,15 @@
     },
     {
       "$ref": "#/$defs/ServersResponse"
+    },
+    {
+      "$ref": "#/$defs/SetupResponse"
+    },
+    {
+      "$ref": "#/$defs/SetupListResponse"
+    },
+    {
+      "$ref": "#/$defs/SetupReadError"
     }
   ],
   "$defs": {
@@ -198,6 +207,15 @@
         },
         {
           "$ref": "#/$defs/ServerPlay"
+        },
+        {
+          "$ref": "#/$defs/SetupSave"
+        },
+        {
+          "$ref": "#/$defs/SetupDelete"
+        },
+        {
+          "$ref": "#/$defs/SetupList"
         }
       ]
     },
@@ -343,6 +361,9 @@
         },
         {
           "$ref": "#/$defs/ServersChanged"
+        },
+        {
+          "$ref": "#/$defs/SetupResult"
         }
       ]
     },
@@ -1765,6 +1786,500 @@
           "const": 600
         }
       }
+    },
+    "SetupId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{12}$"
+    },
+    "SetupOwner": {
+      "description": "Opaque public id shared by one account's setups. It reveals no Xbox or website account.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{16}$"
+    },
+    "SetupName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48,
+      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
+    },
+    "SetupOptionName": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[A-Za-z][A-Za-z0-9_]*$",
+      "not": {
+        "enum": [
+          "constructor",
+          "prototype",
+          "toString",
+          "valueOf",
+          "hasOwnProperty"
+        ]
+      }
+    },
+    "SetupSettingsVersion": {
+      "description": "The client's settings format, so an older choice is migrated like a stored profile.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "SetupValues": {
+      "type": "object",
+      "maxProperties": 128,
+      "propertyNames": {
+        "$ref": "#/$defs/SetupOptionName"
+      },
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": -2147483648,
+        "maximum": 2147483647
+      }
+    },
+    "SetupSettingsSummary": {
+      "description": "Changed options as the creator's client words them, for display only. Clients ignore it and describe the values themselves.",
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "required": [
+          "label",
+          "value"
+        ],
+        "properties": {
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
+          },
+          "value": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
+          }
+        }
+      }
+    },
+    "SetupSaveEnvelope": {
+      "description": "Authenticated game request: publish a setup, or replace the caller's own when setup_id is set. An unusable document is answered with an invalid result, not a closed socket.",
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "document"
+      ],
+      "properties": {
+        "type": {
+          "const": "setup_save"
+        },
+        "id": {
+          "$ref": "#/$defs/U32"
+        },
+        "setup_id": {
+          "$ref": "#/$defs/SetupId"
+        },
+        "document": {}
+      }
+    },
+    "SetupReadError": {
+      "description": "Invalid owner (400) or unavailable setup (404).",
+      "type": "object",
+      "required": [
+        "error"
+      ],
+      "properties": {
+        "error": {
+          "enum": [
+            "Invalid setup owner.",
+            "Setup not found."
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "SetupDocument": {
+      "description": "A published setup, at most 12 KiB as JSON. Every part is optional and an absent part was not shared. Options a settings part omits are at their defaults. Packs, mods and cosmetics are references only: receivers list what the player lacks and never fetch, install or unlock it. Receivers treat the whole document as untrusted. Display text must be a single visible line without control or directional formatting characters.",
+      "type": "object",
+      "required": [
+        "schema",
+        "name"
+      ],
+      "properties": {
+        "schema": {
+          "const": 1
+        },
+        "name": {
+          "$ref": "#/$defs/SetupName"
+        },
+        "cosmetics": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {
+            "$ref": "#/$defs/CosmeticSlot"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/CosmeticItemId"
+          }
+        },
+        "packs": {
+          "description": "Active global resource packs, highest priority first.",
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "name",
+              "version"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/Uuid"
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96,
+                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
+              },
+              "version": {
+                "type": "string",
+                "pattern": "^[0-9]{1,10}\\.[0-9]{1,10}\\.[0-9]{1,10}$"
+              },
+              "subpack": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
+              }
+            }
+          }
+        },
+        "mods": {
+          "description": "Enabled mods. A slug names a marketplace listing.",
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80,
+                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
+              },
+              "version": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
+              },
+              "slug": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$"
+              }
+            }
+          }
+        },
+        "hud": {
+          "description": "Crosshair and HUD options.",
+          "type": "object",
+          "required": [
+            "schema",
+            "values"
+          ],
+          "properties": {
+            "schema": {
+              "$ref": "#/$defs/SetupSettingsVersion"
+            },
+            "values": {
+              "$ref": "#/$defs/SetupValues"
+            },
+            "gui_scale": {
+              "type": "integer",
+              "minimum": -128,
+              "maximum": 127
+            },
+            "summary": {
+              "$ref": "#/$defs/SetupSettingsSummary"
+            }
+          }
+        },
+        "video": {
+          "description": "Animation and video options.",
+          "type": "object",
+          "required": [
+            "schema",
+            "values"
+          ],
+          "properties": {
+            "schema": {
+              "$ref": "#/$defs/SetupSettingsVersion"
+            },
+            "values": {
+              "$ref": "#/$defs/SetupValues"
+            },
+            "summary": {
+              "$ref": "#/$defs/SetupSettingsSummary"
+            }
+          }
+        },
+        "controls": {
+          "description": "Sensitivity, field of view and key bindings.",
+          "type": "object",
+          "required": [
+            "schema",
+            "values"
+          ],
+          "properties": {
+            "schema": {
+              "$ref": "#/$defs/SetupSettingsVersion"
+            },
+            "values": {
+              "$ref": "#/$defs/SetupValues"
+            },
+            "keys": {
+              "type": "object",
+              "maxProperties": 128,
+              "propertyNames": {
+                "type": "string",
+                "maxLength": 64,
+                "pattern": "^(gamepad:)?key\\.[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$"
+              },
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 65535
+              }
+            },
+            "touch_layout": {
+              "description": "Cinnabar v1 touch share code with a valid control mask, mode, placement count, padding and checksum.",
+              "type": "string",
+              "minLength": 7,
+              "maxLength": 65,
+              "pattern": "^[0-9A-HJKMNP-TV-Z]{5}(-[0-9A-HJKMNP-TV-Z]{5}){0,9}-[0-9A-HJKMNP-TV-Z]{1,5}$"
+            },
+            "summary": {
+              "$ref": "#/$defs/SetupSettingsSummary"
+            }
+          }
+        }
+      },
+      "x-max-bytes": 12288
+    },
+    "SetupSave": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/SetupSaveEnvelope"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "document": {
+              "$ref": "#/$defs/SetupDocument"
+            }
+          }
+        }
+      ]
+    },
+    "SetupDelete": {
+      "description": "Authenticated game request: delete the caller's own setup.",
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "setup_id"
+      ],
+      "properties": {
+        "type": {
+          "const": "setup_delete"
+        },
+        "id": {
+          "$ref": "#/$defs/U32"
+        },
+        "setup_id": {
+          "$ref": "#/$defs/SetupId"
+        }
+      }
+    },
+    "SetupList": {
+      "description": "Authenticated game request: list the caller's own setups.",
+      "type": "object",
+      "required": [
+        "type",
+        "id"
+      ],
+      "properties": {
+        "type": {
+          "const": "setup_list"
+        },
+        "id": {
+          "$ref": "#/$defs/U32"
+        }
+      }
+    },
+    "SetupSummary": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "updated_at",
+        "parts"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/SetupId"
+        },
+        "name": {
+          "$ref": "#/$defs/SetupName"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "parts": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "enum": [
+              "cosmetics",
+              "packs",
+              "mods",
+              "hud",
+              "video",
+              "controls"
+            ]
+          },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "SetupResult": {
+      "description": "Answers every setup request with its id. Success carries the caller's setups, newest first, and the saved setup's id after setup_save.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "id",
+            "ok",
+            "setups"
+          ],
+          "properties": {
+            "type": {
+              "const": "setup_result"
+            },
+            "id": {
+              "$ref": "#/$defs/U32"
+            },
+            "ok": {
+              "const": true
+            },
+            "saved": {
+              "$ref": "#/$defs/SetupId"
+            },
+            "setups": {
+              "$ref": "#/$defs/SetupListResponse/properties/setups"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "id",
+            "ok",
+            "error"
+          ],
+          "properties": {
+            "type": {
+              "const": "setup_result"
+            },
+            "id": {
+              "$ref": "#/$defs/U32"
+            },
+            "ok": {
+              "const": false
+            },
+            "error": {
+              "enum": [
+                "invalid",
+                "not_found",
+                "limit",
+                "rate_limited"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "SetupResponse": {
+      "description": "GET /v1/setups/{id}. creator is the signed gamertag last seen for the publisher.",
+      "type": "object",
+      "required": [
+        "id",
+        "owner",
+        "creator",
+        "created_at",
+        "updated_at",
+        "document"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/SetupId"
+        },
+        "owner": {
+          "$ref": "#/$defs/SetupOwner"
+        },
+        "creator": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "document": {
+          "$ref": "#/$defs/SetupDocument"
+        },
+        "cosmetic_names": {
+          "description": "Catalog display names for the listed cosmetics; an item missing here has left the catalog.",
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {
+            "$ref": "#/$defs/CosmeticItemId"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 80
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "SetupListResponse": {
+      "description": "GET /v1/setups?owner={owner}: one publisher's setups, newest first.",
+      "type": "object",
+      "required": [
+        "setups"
+      ],
+      "properties": {
+        "setups": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "$ref": "#/$defs/SetupSummary"
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "EditorialId": {
       "type": "string",

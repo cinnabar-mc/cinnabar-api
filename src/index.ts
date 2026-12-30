@@ -13,6 +13,7 @@ import { hubFor } from "./routing";
 import { editorialRoutes } from "./servers/routes";
 import { marketplaceRoutes } from "./marketplace/routes";
 import { clipRoutes, purgeClips } from "./clips/routes";
+import { setupRoutes } from "./setups";
 import { profileRoutes } from "./profiles/routes";
 import { renewRevocations } from "./marketplace/revocations";
 import { DEFAULT_HISTORY_RANGE, HISTORY_RANGES, loadHistory, snapshotHistory, type HistoryRange } from "./history-snapshot";
@@ -197,6 +198,7 @@ async function publishOfficial(body: ModRelease, env: Env): Promise<204 | 403 | 
   catch { return 503; }
 }
 
+app.route("/v1/setups", setupRoutes);
 app.route("/v1", profileRoutes);
 app.route("/v1", marketplaceRoutes);
 app.route("/v1", clipRoutes);

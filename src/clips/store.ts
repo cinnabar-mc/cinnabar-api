@@ -1,4 +1,5 @@
-import { atLeast, clip, fieldsOf, ordinaryText, trimmed } from "../marketplace/policy";
+import { atLeast, clip, fieldsOf, trimmed } from "../marketplace/policy";
+import { visibleText } from "../profiles/policy";
 import { HIDDEN_BY_STAFF, SIGNED_OUT, staleSignIn, type Caller, type MarketplaceStore, type MarketResult } from "../marketplace/store";
 import { MAX_CLIP_SECONDS, type ClipVideo } from "./mp4";
 
@@ -97,7 +98,7 @@ export class ClipStore {
     const account = session.account;
     if (account.suspended) return fail(403, "Your account is suspended.");
     const title = call.title.trim();
-    if (!ordinaryText(title)) return fail(422, "Keep your title to one line of ordinary text.");
+    if (title && !visibleText(title)) return fail(422, "Keep your title to one line of ordinary text.");
     if (clip(title, MAX_TITLE) !== title) return fail(422, `Use a title of at most ${MAX_TITLE} characters.`);
     if (call.showOwner && account.username === null) return fail(409, "Choose a username before showing it on a clip.");
     if (this.count("account_id = ? AND created_at > ?", account.id, now - DAY_MS) >= MAX_UPLOADS_PER_DAY) {
@@ -193,7 +194,7 @@ export class ClipStore {
     const body = fieldsOf(input);
     if (typeof body.reason !== "string" || !REPORT_REASONS.includes(body.reason)) return fail(400, "Choose a reason.");
     const details = clip(trimmed(body.details), 1000);
-    if (!ordinaryText(details)) return fail(422, "Use ordinary text for the report.");
+    if (details && !visibleText(details)) return fail(422, "Use ordinary text for the report.");
     const reporter = session.account.id;
     const previous = this.sql.exec<{ reason: string; details: string }>(
       "SELECT reason, details FROM clip_reports WHERE clip_id = ? AND reporter = ?", id, reporter).toArray()[0];
@@ -242,8 +243,8 @@ export class ClipStore {
     const body = fieldsOf(input);
     const note = clip(trimmed(body.reason), 500);
     const reason = clip(trimmed(body.player_reason), 500) || HIDDEN_BY_STAFF;
-    if ([...note].length < 5 || !ordinaryText(note)) return fail(400, "Give a staff reason of at least five characters.");
-    if (!ordinaryText(reason)) return fail(422, "Use ordinary text for the player reason.");
+    if ([...note].length < 5 || !visibleText(note)) return fail(400, "Give a staff reason of at least five characters.");
+    if (!visibleText(reason)) return fail(422, "Use ordinary text for the player reason.");
     this.discard(id);
     // Older Workers return audit notes verbatim. Only the player-facing reason belongs there.
     this.sql.exec("INSERT INTO clip_removals (clip_id, account_id, at, reason, staff_note) VALUES (?, ?, ?, ?, ?)",
