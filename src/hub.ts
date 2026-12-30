@@ -7,7 +7,7 @@ import { readComponent } from "./marketplace/component";
 import { storeComponentIcon } from "./marketplace/uploads";
 import { modAssetKey, MAX_MOD_ASSET_BYTES } from "./mod-assets";
 import { DurableObject } from "cloudflare:workers";
-import { ClipStore, type ClipCall, type ClipResult } from "./clips/store";
+import { ClipStore, type ClipCall, type ClipPurge, type ClipResult } from "./clips/store";
 import { MarketplaceStore, handle, type MarketCall, type MarketResult, type RoleRow } from "./marketplace/store";
 import { findPlayer, gamertagOf, sameGamertag, type XboxPlayer } from "./xbox-profiles";
 import { signText } from "./marketplace/signing";
@@ -838,13 +838,13 @@ export class Hub extends DurableObject<Env> {
   }
 
   /** Clips whose files must be deleted, a bounded batch at a time. */
-  clipGarbage(): string[] {
+  clipGarbage(): ClipPurge[] {
     return this.ctx.storage.transactionSync(() => this.clips.garbage(Date.now()));
   }
 
   /** Records that the files of these clips are gone. */
-  clipsPurged(ids: string[]): void {
-    this.ctx.storage.transactionSync(() => this.clips.purged(ids));
+  clipsPurged(batch: ClipPurge[]): void {
+    this.ctx.storage.transactionSync(() => this.clips.purged(batch));
   }
 
   /** A connected player's signed identity, which is fresher than any public lookup. */

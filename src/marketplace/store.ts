@@ -413,6 +413,19 @@ export class MarketplaceStore {
         FROM staff_audit a LEFT JOIN clips c ON c.id = a.target WHERE a.action = 'removed clip'`,
       `UPDATE staff_audit SET note = (SELECT reason FROM clip_removals WHERE clip_id = target)
         WHERE action = 'removed clip' AND target IN (SELECT clip_id FROM clip_removals)`);
+    // A withdrawn clip can have many reports. Schedule only its oldest one and let each batch advance the queue.
+    migrate(20,
+      ...(lacks("clips", "purge_token") ? ["ALTER TABLE clips ADD COLUMN purge_token TEXT NOT NULL DEFAULT ''"] : []),
+      "CREATE INDEX IF NOT EXISTS clip_reports_clip_at ON clip_reports (clip_id, at)",
+      "CREATE TABLE IF NOT EXISTS clip_report_cleanup (clip_id TEXT PRIMARY KEY, at INTEGER NOT NULL)",
+      "CREATE INDEX IF NOT EXISTS clip_report_cleanup_at ON clip_report_cleanup (at)",
+      `CREATE TRIGGER IF NOT EXISTS clip_reports_withdrawn AFTER UPDATE OF state ON clips
+        WHEN OLD.state = 'public' AND NEW.state = 'removed' BEGIN
+        INSERT OR IGNORE INTO clip_report_cleanup SELECT clip_id, at FROM clip_reports
+          WHERE clip_id = NEW.id ORDER BY at LIMIT 1;
+      END`,
+      `INSERT OR IGNORE INTO clip_report_cleanup SELECT r.clip_id, MIN(r.at) FROM clip_reports r
+        WHERE NOT EXISTS (SELECT 1 FROM clips c WHERE c.id = r.clip_id AND c.state = 'public') GROUP BY r.clip_id`);
   }
 
   /** The version already committed from exactly this official release, or null. */

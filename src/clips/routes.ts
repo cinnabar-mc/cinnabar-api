@@ -4,7 +4,7 @@ import { caller, cors, reply, signedIn, signedInJson, type Ctx } from "../market
 import { SIGNED_OUT } from "../marketplace/store";
 import { hubFor } from "../routing";
 import { ClipError, MAX_HEADER_BYTES, headerLength, readClip } from "./mp4";
-import { CLIP_ID, MAX_CLIP_BYTES, NO_CLIP, clipId, type ClipCall, type ClipResult } from "./store";
+import { CLIP_ID, MAX_CLIP_BYTES, NO_CLIP, clipId, type ClipCall, type ClipPurge, type ClipResult } from "./store";
 
 /** Where the video of clip `id` is stored. */
 const fileKey = (id: string) => `clips/${id}.mp4`;
@@ -116,9 +116,10 @@ async function store(bucket: R2Bucket, id: string, reader: ReadableStreamDefault
 /** Requeue a failed upload before trying immediate cleanup. A lost reply may hide a successful commit. */
 async function abandon(c: Ctx, id: string): Promise<void> {
   const { body } = await ask(c, { op: "abandon", id });
-  if ((body as { discard: boolean }).discard) {
+  const { purge } = body as { purge: ClipPurge | null };
+  if (purge) {
     await c.env.CLIP_FILES.delete(fileKey(id));
-    await hubFor(c.env).clipsPurged([id]);
+    await hubFor(c.env).clipsPurged([purge]);
   }
 }
 
@@ -169,8 +170,8 @@ for (const [path, op] of [["reports", "report"], ["remove", "remove"]] as const)
 /** Deletes the files of withdrawn clips; the ones that fail are tried again on the next run. */
 export async function purgeClips(env: Env): Promise<void> {
   const hub = hubFor(env);
-  const ids = await hub.clipGarbage();
-  if (!ids.length) return;
-  await env.CLIP_FILES.delete(ids.map(fileKey));
-  await hub.clipsPurged(ids);
+  const batch = await hub.clipGarbage();
+  if (!batch.length) return;
+  await env.CLIP_FILES.delete(batch.map(item => fileKey(item.id)));
+  await hub.clipsPurged(batch);
 }

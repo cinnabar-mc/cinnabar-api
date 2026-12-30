@@ -59,7 +59,7 @@ function patched(box: string, offset: number, bytes: number[]): Uint8Array {
 const code = (text: string) => [...text].map(char => char.charCodeAt(0));
 
 beforeEach(async () => {
-  for (const table of ["clips", "clip_reports", "clip_report_edits", "clip_removals"]) await sql(`DELETE FROM ${table}`);
+  for (const table of ["clips", "clip_reports", "clip_report_edits", "clip_removals", "clip_report_cleanup"]) await sql(`DELETE FROM ${table}`);
   for (const key of await files()) await env.CLIP_FILES.delete(key);
 });
 
@@ -183,7 +183,7 @@ describe("uploading clips", () => {
     for (let count = 0; count < 10; count++) await owner.upload(new Uint8Array(100));
     expect((await owner.upload()).status).toBe(429);
     await sql("UPDATE clips SET created_at = 0, state = 'public', purged = 0");
-    await sql("INSERT INTO clips SELECT 'second' || id, account_id, state, title, show_owner, bytes, seconds, width, height, created_at, purged FROM clips");
+    await sql("INSERT INTO clips SELECT 'second' || id, account_id, state, title, show_owner, bytes, seconds, width, height, created_at, purged, purge_token FROM clips");
     expect((await owner.upload()).status).toBe(409);
     expect((await (await player()).upload()).status).toBe(200);
     await sql("UPDATE clips SET bytes = ? WHERE id LIKE 'second%'", MAX_TOTAL_BYTES / 10);
@@ -402,6 +402,62 @@ describe("clip moderation policy", () => {
 });
 
 describe("durable clip state", () => {
+  it("bounds idle cleanup reads independently of retained reports", async () => {
+    const owner = await player();
+    const { id } = await owner.publish();
+    await sql(`WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<10001)
+      INSERT INTO clip_reports (clip_id, reporter, reason, details, at) SELECT ?, i, 'other', '', 1 FROM n`, id);
+    const reads = await runInDurableObject(hub(), (instance, state) => {
+      const exec = vi.spyOn(state.storage.sql, "exec");
+      /** Count physical rows read by the whole cleanup pass, including subqueries. */
+      const pass = () => {
+        exec.mockClear();
+        instance.clipGarbage();
+        return exec.mock.results.reduce((total, result) => total + result.value.rowsRead, 0);
+      };
+      try { return [pass(), pass()]; } finally { exec.mockRestore(); }
+    });
+    for (const count of reads) expect(count).toBeLessThan(100);
+    expect(await sql("SELECT COUNT(*) AS n FROM clip_reports")).toEqual([{ n: 10001 }]);
+    await owner.post(`/clips/${id}/delete`);
+    await maintain();
+    expect(await sql("SELECT COUNT(*) AS n FROM clip_reports")).toEqual([{ n: 9901 }]);
+    await maintain();
+    expect(await sql("SELECT COUNT(*) AS n FROM clip_reports")).toEqual([{ n: 9801 }]);
+  });
+
+  it("recovers old orphan reports on upgrade and keeps recent reports until their quota expires", async () => {
+    await runInDurableObject(hub(), (instance, state) => {
+      const db = state.storage.sql;
+      db.exec("DELETE FROM market_schema WHERE version = 20");
+      db.exec("DROP TRIGGER clip_reports_withdrawn");
+      db.exec("DROP TABLE clip_report_cleanup");
+      db.exec("ALTER TABLE clips DROP COLUMN purge_token");
+      db.exec(`INSERT INTO clip_reports (clip_id, reporter, reason, details, at) VALUES
+        ('gone', 'first', 'other', '', 1), ('gone', 'second', 'other', '', ?)`, Date.now());
+      state.storage.transactionSync(() => new MarketplaceStore(db, new Set()));
+      instance.clipGarbage();
+      expect(db.exec("SELECT reporter FROM clip_reports").toArray()).toEqual([{ reporter: "second" }]);
+      expect(db.exec("SELECT clip_id FROM clip_report_cleanup").toArray()).toEqual([{ clip_id: "gone" }]);
+    });
+  });
+
+  it("keeps a late upload queued when the expired upload's deletion is acknowledged last", async () => {
+    const { id } = await (await player()).publish();
+    await sql("UPDATE clips SET state = 'uploading', created_at = 0 WHERE id = ?", id);
+    const pending = await hub().clipGarbage();
+    expect(pending).toHaveLength(1);
+    const key = `clips/${id}.mp4`;
+    await env.CLIP_FILES.delete(key);
+    await env.CLIP_FILES.put(key, CLIP_MP4);
+    await clipCall({ op: "abandon", id });
+    // Immediate deletion failed. Only the delayed acknowledgement from the first delete arrives.
+    await hub().clipsPurged(pending);
+    await maintain();
+    expect(await files()).toEqual([]);
+    expect(await sql("SELECT purged FROM clips WHERE id = ?", id)).toEqual([{ purged: 1 }]);
+  });
+
   it("replays migration 19 over the original tables without losing uploads, reports or private notes", async () => {
     const owner = await player();
     const { id } = await owner.publish();
@@ -450,7 +506,7 @@ describe("durable clip state", () => {
     const { id, seconds, width, height } = await owner.publish();
     const video = { seconds, width, height };
     const who = { session: await sha256Base64Url(owner.headers.Cookie.split("=")[1]!), csrf: owner.headers["X-Cinnabar-CSRF"] };
-    expect((await clipCall({ op: "abandon", id })).body).toEqual({ discard: false });
+    expect((await clipCall({ op: "abandon", id })).body).toEqual({ purge: null });
     await sql("UPDATE clips SET state = 'uploading' WHERE id = ?", id);
     expect((await api(`/clips/${id}/video`)).status).toBe(404);
     expect((await clipCall({ op: "publish", id, video })).status).toBe(401);
@@ -461,7 +517,7 @@ describe("durable clip state", () => {
     expect((await clipCall({ op: "publish", id, video, ...who })).status).toBe(409);
     await maintain();
     await env.CLIP_FILES.put(`clips/${id}.mp4`, CLIP_MP4);
-    expect((await clipCall({ op: "abandon", id })).body).toEqual({ discard: true });
+    expect((await clipCall({ op: "abandon", id })).body).toEqual({ purge: { id, token: expect.any(String) } });
     await maintain();
     expect(await files()).toEqual([]);
   });

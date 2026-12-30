@@ -51,6 +51,8 @@ const ok = (body: unknown): MarketResult => ({ status: 200, body });
 /** A refusal safe to return to the caller. */
 const fail = (status: number, error: string): MarketResult => ({ status, body: { error } });
 export const NO_CLIP = fail(404, "This clip doesn't exist or was deleted.");
+/** Identifies the particular delete request that an R2 acknowledgement can complete. */
+export type ClipPurge = { id: string; token: string };
 export type ClipResult = MarketResult & { next?: string };
 
 export type ClipCall = Caller & (
@@ -130,10 +132,11 @@ export class ClipStore {
 
   /** Queue even a late R2 write after expiration, but preserve a publication whose RPC reply was lost. */
   private abandon(id: string, now: number): MarketResult {
-    this.sql.exec(`INSERT INTO clips (id, account_id, state, title, show_owner, bytes, created_at)
-      VALUES (?, '', 'removed', '', 0, 0, ?) ON CONFLICT(id) DO UPDATE SET state = 'removed', title = '', purged = 0
-      WHERE state != 'public'`, id, now);
-    return ok({ discard: this.row(id)?.state === "removed" });
+    const token = crypto.randomUUID();
+    const queued = this.sql.exec(`INSERT INTO clips (id, account_id, state, title, show_owner, bytes, created_at, purge_token)
+      VALUES (?, '', 'removed', '', 0, 0, ?, ?) ON CONFLICT(id) DO UPDATE SET
+        state = 'removed', title = '', purged = 0, purge_token = excluded.purge_token WHERE state != 'public'`, id, now, token);
+    return ok({ purge: queued.rowsWritten ? { id, token } : null });
   }
 
   /** Withdraws a clip at once; its file is deleted afterwards and retried until that works. */
@@ -253,23 +256,35 @@ export class ClipStore {
     return ok({ removed: true });
   }
 
+  /** Drain a bounded batch of expired complaints, retaining recent reports for the daily limit. */
+  private expireReports(cutoff: number): void {
+    const due = this.sql.exec<{ clip_id: string }>(`DELETE FROM clip_report_cleanup WHERE clip_id IN
+      (SELECT clip_id FROM clip_report_cleanup WHERE at <= ? ORDER BY at LIMIT ?) RETURNING clip_id`, cutoff, PURGE_BATCH).toArray();
+    if (!due.length) return;
+    const ids = JSON.stringify(due.map(row => row.clip_id));
+    // Start with the small queue even if SQLite estimates that a scan of the reports would be cheaper.
+    this.sql.exec(`DELETE FROM clip_reports WHERE id IN (SELECT r.id FROM json_each(?) q CROSS JOIN clip_reports r
+      WHERE r.clip_id = q.value AND r.at <= ? LIMIT ?)`, ids, cutoff, PURGE_BATCH);
+    this.sql.exec(`INSERT INTO clip_report_cleanup SELECT r.clip_id, r.at FROM json_each(?) q CROSS JOIN clip_reports r
+      WHERE r.id = (SELECT id FROM clip_reports WHERE clip_id = q.value ORDER BY at LIMIT 1)`, ids);
+  }
+
   /** Withdraws abandoned uploads and names clips whose files must be deleted. */
-  garbage(now: number): string[] {
+  garbage(now: number): ClipPurge[] {
     this.sql.exec(`UPDATE clips SET state = 'removed', title = '' WHERE id IN (
       SELECT id FROM clips WHERE purged = 0 AND state = 'uploading' AND created_at <= ? LIMIT ?)`, now - UPLOAD_MS, PURGE_BATCH);
     this.sql.exec(`DELETE FROM clip_report_edits WHERE rowid IN
       (SELECT rowid FROM clip_report_edits WHERE at <= ? LIMIT ?)`, now - DAY_MS, PURGE_BATCH);
-    this.sql.exec(`DELETE FROM clip_reports WHERE id IN (SELECT r.id FROM clip_reports r
-      WHERE r.at <= ? AND NOT EXISTS (SELECT 1 FROM clips c WHERE c.id = r.clip_id AND c.state = 'public') LIMIT ?)`,
-      now - DAY_MS, PURGE_BATCH);
+    this.expireReports(now - DAY_MS);
     this.sql.exec(`DELETE FROM clips WHERE id IN (SELECT id FROM clips WHERE purged = 1 AND created_at <= ? LIMIT ?)`,
       now - DAY_MS, PURGE_BATCH);
-    return this.sql.exec<{ id: string }>("SELECT id FROM clips WHERE purged = 0 AND state = 'removed' ORDER BY created_at LIMIT ?", PURGE_BATCH)
-      .toArray().map(row => row.id);
+    return this.sql.exec<ClipPurge>(`SELECT id, purge_token AS token FROM clips
+      WHERE purged = 0 AND state = 'removed' ORDER BY created_at LIMIT ?`, PURGE_BATCH).toArray();
   }
 
-  /** Records that the files of `ids` are gone. */
-  purged(ids: string[]): void {
-    this.sql.exec(`UPDATE clips SET purged = 1 WHERE state = 'removed' AND id IN (SELECT value FROM json_each(?))`, JSON.stringify(ids));
+  /** Ignore a stale acknowledgement if a late write has since queued another delete. */
+  purged(batch: ClipPurge[]): void {
+    this.sql.exec(`UPDATE clips SET purged = 1 WHERE state = 'removed' AND (id, purge_token) IN
+      (SELECT json_extract(value, '$.id'), json_extract(value, '$.token') FROM json_each(?))`, JSON.stringify(batch));
   }
 }
