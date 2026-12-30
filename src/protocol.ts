@@ -1,6 +1,6 @@
 import { Validator, type Schema } from "@cfworker/json-schema";
 import schemaJson from "../schema/v1.json";
-import type { SetupDocument, SetupError, SetupSummary } from "./setups";
+import type { SetupError, SetupSummary } from "./setups";
 
 const schema = schemaJson as unknown as Schema & { $id: string; $defs: { Channel: { enum: string[] } } };
 
@@ -148,15 +148,18 @@ interface ClientMessages {
   lookup: Lookup;
   emote_state: EmoteState;
   loadout: LoadoutState;
-  setup_save: SetupSave;
+  setup_save: { type: "setup_save"; id: number; setup_id?: string; document: unknown };
   setup_delete: { type: "setup_delete"; id: number; setup_id: string };
   setup_list: { type: "setup_list"; id: number };
 }
-/** The document is checked separately, so an unusable one gets an answer instead of a closed socket. */
-export interface SetupSave { type: "setup_save"; id: number; setup_id?: string; document: object }
 export type ClientMessage = ClientMessages[keyof ClientMessages];
 
-const defNames = { server_play: "ServerPlay", account_link: "AccountLink", hello: "Hello", proof: "Proof", visibility: "Visibility", lookup: "Lookup", emote_state: "EmoteState", loadout: "LoadoutState", mod_library_remove: "ModLibraryRemove", setup_save: "SetupSave", setup_delete: "SetupDelete", setup_list: "SetupList" } as const;
+const defNames = {
+  server_play: "ServerPlay", account_link: "AccountLink", hello: "Hello", proof: "Proof", visibility: "Visibility",
+  lookup: "Lookup", emote_state: "EmoteState", loadout: "LoadoutState", mod_library_remove: "ModLibraryRemove",
+  // Validate the document at publication so bad content gets an invalid result without closing the socket.
+  setup_save: "SetupSaveEnvelope", setup_delete: "SetupDelete", setup_list: "SetupList",
+} as const satisfies Record<keyof ClientMessages, string>;
 
 /** Returns a validator for one `$defs` entry of schema/v1.json, so the schema stays the single source of limits. */
 export function validatorFor(def: string): Validator {
@@ -171,9 +174,6 @@ const clientValidators = Object.fromEntries(
 const hookValidator = validatorFor("ReleaseHookRequest");
 const hostRevisionsValidator = validatorFor("ModHostRevisionsRequest");
 const channelValidator = validatorFor("Channel");
-const setupDocumentValidator = validatorFor("SetupDocument");
-const setupIdValidator = validatorFor("SetupId");
-const setupOwnerValidator = validatorFor("SetupOwner");
 
 /** Result of decoding one inbound text frame. */
 export type Decoded =
@@ -215,19 +215,6 @@ export function isModHostRevisionsRequest(value: unknown): value is ModHostRevis
 
 export function isChannel(value: unknown): value is Channel {
   return value !== undefined && channelValidator.validate(value).valid;
-}
-
-/** Checks an untrusted setup document's fields and bounds; undeclared fields are allowed here and dropped on storage. */
-export function isSetupDocument(value: unknown): value is SetupDocument {
-  return value !== undefined && setupDocumentValidator.validate(value).valid;
-}
-
-export function isSetupId(value: unknown): value is string {
-  return value !== undefined && setupIdValidator.validate(value).valid;
-}
-
-export function isSetupOwner(value: unknown): value is string {
-  return value !== undefined && setupOwnerValidator.validate(value).valid;
 }
 
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;

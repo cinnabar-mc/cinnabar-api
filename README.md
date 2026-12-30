@@ -302,17 +302,22 @@ Then set the `MARKETPLACE_ORIGIN`, `GOOGLE_CLIENT_ID` and `OWNER_EMAILS` variabl
 
 ## Creator setups
 
-A player publishes a named setup from the game, and anyone with its id can read it. The document holds
-only what the player chose to share: worn cosmetics, active resource packs, enabled mods, and HUD, video and
-control options. `SetupDocument` in the schema defines every field and bound.
+A player can share their cosmetics, packs, mods, HUD, video settings and controls. The public link
+shows their signed gamertag and points to a list of their other setups. Publishing is independent of
+presence and public profile visibility. There are no setup-specific usernames, descriptions or tags.
 
-- Writes travel over the authenticated game connection: `setup_save` (with `setup_id` to replace),
-  `setup_delete` and `setup_list` each get one `setup_result` with the request's `id`. The API takes the
-  publisher only from the connection's signed Xbox identity.
-- Fields the schema does not declare are dropped before storage. Documents are at most 12 KiB. Cosmetics must be ones
-  the publisher may wear, and items missing from the catalog are dropped.
-- An account keeps at most 20 setups and makes at most 20 saves per 10 minutes.
-- Packs, mods and cosmetics are names and ids. The API stores no pack or mod files for them, and a setup grants nothing.
+- Send `setup_save` with a `document` and an optional `setup_id` to replace a setup, `setup_delete` with a
+  `setup_id`, or `setup_list` on the authenticated game socket. The reply is a `setup_result` with the same
+  request `id`. Website cookies confer no setup access. HTTP routes offer anonymous reads only.
+- The Hub checks the signed Xbox identity on each change. A linked account suspension hides public
+  results and prevents saves. The player can still list and delete their own setups.
+- `SetupDocument` defines the fields and limits. Unknown fields are dropped. Public text must fit on
+  one visible line. Controls use `key.*` and `gamepad:key.*` bindings and canonical v1 touch share codes.
+  An invalid document returns `invalid` without closing the socket.
+- Each Xbox account can keep 20 setups and make 20 saves per ten-minute window. The stored JSON
+  is limited to 12 KiB of UTF-8. The socket frame and flood limits also apply.
+- The Hub checks cosmetics against the publisher's current grants and drops missing catalog items.
+  Sharing a setup grants no items and transfers no pack or mod files.
 
 ## Public profiles
 
@@ -321,8 +326,10 @@ A profile belongs to a Cinnabar account. The account ID is its stable public ID 
 
 ## Privacy
 
-- A published setup is public until its creator deletes it, together with the creator's gamertag. Responses identify
-  the publisher only by a random `owner` id; the XUID it belongs to stays in the Hub. Cached copies expire within 30 seconds.
+- Setups persist until deleted. Public responses use a random `owner` ID and the signed gamertag, without
+  Xbox or website account IDs. Cached reads can lag changes, deletions and suspensions by up to 30 seconds.
+  Deleting the last setup clears the stored gamertag immediately. The Hub removes the remaining owner
+  mapping and write counter on alarm cleanup after the write window ends.
 - Unique-user tracking retains one salted account digest per successfully authenticated and admitted
   account, indefinitely, separately from online presence. It stores no display names, raw XUIDs,
   activity timestamps or IP addresses. Visibility controls presence; it does not opt out of this

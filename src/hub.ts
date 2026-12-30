@@ -47,7 +47,6 @@ import {
   type ServerMessage,
   type EmoteState,
   type LoadoutState,
-  type SetupSave,
   EMOTE_TTL_MS,
 } from "./protocol";
 
@@ -159,7 +158,7 @@ export class Hub extends DurableObject<Env> {
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS lookup_budgets_expiry ON lookup_budgets (updated_at)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS cosmetic_entitlements (xuid TEXT NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY (xuid, item_id))");
     this.loginRewards = new LoginRewards(ctx.storage);
-    this.setups = new Setups(ctx.storage.sql);
+    this.setups = ctx.storage.transactionSync(() => new Setups(ctx.storage.sql));
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS hub_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     ctx.storage.sql.exec("INSERT OR IGNORE INTO hub_config (key, value) VALUES ('ip_salt', ?)", crypto.randomUUID());
     this.ipSalt = ctx.storage.sql.exec<{ value: string }>("SELECT value FROM hub_config WHERE key = 'ip_salt'").one().value;
@@ -385,6 +384,8 @@ export class Hub extends DurableObject<Env> {
     this.alarmDeadline = Infinity;
     const now = Date.now();
     let next = this.expireHandshakes(now);
+    const setupExpiry = this.setups.expire(now);
+    if (setupExpiry !== null) next = next === null ? setupExpiry : Math.min(next, setupExpiry);
     const idle = this.expireIdleSessions(now);
     if (idle !== null) next = next === null ? idle : Math.min(next, idle);
     let oldest: number | null = null;
@@ -522,12 +523,9 @@ export class Hub extends DurableObject<Env> {
         if (msg.type === "lookup") return this.onLookup(ws, attachment, msg, now);
         if (msg.type === "loadout") return this.onLoadout(ws, attachment, msg);
         if (msg.type === "emote_state") return this.onEmoteState(ws, attachment, msg, now);
-        if (msg.type === "setup_save") return this.onSetupSave(ws, attachment, msg, now);
-        if (msg.type === "setup_delete") {
-          const error = this.setups.remove(attachment.xuid, msg.setup_id);
-          return send(ws, { type: "setup_result", id: msg.id, ...(error ? { ok: false, error } : { ok: true, setups: this.setups.byXuid(attachment.xuid) }) });
+        if (msg.type === "setup_save" || msg.type === "setup_delete" || msg.type === "setup_list") {
+          return this.onSetup(ws, attachment, msg, now);
         }
-        if (msg.type === "setup_list") return send(ws, { type: "setup_result", id: msg.id, ok: true, setups: this.setups.byXuid(attachment.xuid) });
         return this.close(ws, Close.policyViolation, "already authenticated");
     }
   }
@@ -626,29 +624,36 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
-  /** Publishes a setup for the authenticated account, listing only catalog cosmetics that account may wear. */
-  private onSetupSave(ws: WebSocket, state: Ready, message: SetupSave, now: number): void {
-    const document = admitSetup(message.document);
-    if (document?.cosmetics) {
-      const owned = new Set(this.ownedCosmetics(state.xuid));
-      const worn = admitLoadout(document.cosmetics, (id) => owned.has(id), this.cosmeticCatalog.items);
-      if (!worn) return send(ws, { type: "setup_result", id: message.id, ok: false, error: "invalid" });
-      document.cosmetics = worn as Record<string, string>;
+  /** Uses only the signed game identity for setup changes and the private list returned on success. */
+  private onSetup(ws: WebSocket, state: Ready, message: Extract<ClientMessage, { type: "setup_save" | "setup_delete" | "setup_list" }>, now: number): void {
+    const { xuid, displayName } = state;
+    const reply = { type: "setup_result", id: message.id } as const;
+    let saved: string | undefined;
+    if (message.type === "setup_save") {
+      const document = admitSetup(message.document);
+      if (!document) return send(ws, { ...reply, ok: false, error: "invalid" });
+      if (document.cosmetics) {
+        const worn = this.ownedLoadout(xuid, document.cosmetics);
+        if (!worn) return send(ws, { ...reply, ok: false, error: "invalid" });
+        document.cosmetics = worn as Record<string, string>;
+      }
+      const result = this.ctx.storage.transactionSync(() => this.setups.save(xuid, displayName, document, now, message.setup_id));
+      if ("error" in result) return send(ws, { ...reply, ok: false, error: result.error });
+      saved = result.saved;
+    } else if (message.type === "setup_delete") {
+      const error = this.ctx.storage.transactionSync(() => this.setups.remove(xuid, message.setup_id));
+      if (error) return send(ws, { ...reply, ok: false, error });
     }
-    const result = document
-      ? this.ctx.storage.transactionSync(() => this.setups.save(state.xuid, state.displayName, document, now, message.setup_id))
-      : { error: "invalid" as const };
-    send(ws, { type: "setup_result", id: message.id, ...("error" in result
-      ? { ok: false, error: result.error } : { ok: true, saved: result.saved, setups: this.setups.byXuid(state.xuid) }) });
+    send(ws, { ...reply, ok: true, saved, setups: this.setups.byXuid(xuid) });
   }
 
   /** A published setup by its public id, with the current catalog names of its cosmetics. */
   async setup(id: string): Promise<PublicSetup | null> {
     const setup = this.setups.find(id);
-    if (!setup) return null;
+    if (!setup?.document.cosmetics) return setup;
     const { items } = await loadCatalog(this.env.COSMETIC_ASSETS);
-    const worn = Object.values(setup.document.cosmetics ?? {});
-    return { ...setup, cosmetic_names: Object.fromEntries(items.filter((item) => worn.includes(item.id)).map((item) => [item.id, item.display_name])) };
+    const worn = new Set(Object.values(setup.document.cosmetics));
+    return { ...setup, cosmetic_names: Object.fromEntries(items.filter((item) => worn.has(item.id)).map((item) => [item.id, item.display_name])) };
   }
 
   /** The setups published under one opaque owner id. */
