@@ -162,11 +162,10 @@ export function canSetRole(actor: Actor | null, target: Actor, role: Role): Verd
   return atLeast(actor, needed) ? { ok: true } : deny("Only the owner manages admins.");
 }
 
-/**
- * Fixed route segments under `/v1/mods/` and the system-owned official listing. Creator validation refuses both;
- * a test also checks the fixed names against the registered routes so no creator page can be shadowed.
- */
-export const RESERVED_SLUGS: readonly string[] = ["revocations", "assets", "media", OFFICIAL_SLUG];
+/** Fixed route segments under `/v1/mods/`, which no listing can have. A test checks them against the registered routes. */
+export const ROUTE_SLUGS: readonly string[] = ["revocations", "assets", "media"];
+/** Addresses creator validation refuses: the fixed routes, and the official listing, which exists but is system-owned. */
+export const RESERVED_SLUGS: readonly string[] = [...ROUTE_SLUGS, OFFICIAL_SLUG];
 
 export interface ListingFields {
   slug: string;
