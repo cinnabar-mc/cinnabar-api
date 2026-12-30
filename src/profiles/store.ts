@@ -35,7 +35,7 @@ const ok = (body: unknown): MarketResult => ({ status: 200, body });
 const fail = (status: number, error: string): MarketResult => ({ status, body: { error } });
 /** One answer for every handle without a public page, so nobody can tell a private or hidden profile from an unused name. */
 export const NO_PROFILE = fail(404, "No public profile with that name.");
-const SUSPENDED = fail(403, "Your account is suspended.");
+export const SUSPENDED = fail(403, "Your account is suspended.");
 const TOO_MANY_EDITS = fail(429, "Too many changes. Try again in ten minutes.");
 /** `renamed` asks the Hub to publish a changed handle that marketplace pages credit; `next` is the cursor of the following page. */
 export type ProfileResult = MarketResult & { renamed?: boolean; next?: string };
@@ -336,7 +336,7 @@ export class ProfileStore {
 const sections = (profile: ProfileRow): Set<Section> => new Set(JSON.parse(profile.visible) as Section[]);
 
 /** A bounded staff note, or the refusal for one that is malformed or `missing`. */
-const staffNote = (value: unknown, missing: string): string | MarketResult =>
+export const staffNote = (value: unknown, missing: string): string | MarketResult =>
   malformedText(value) ? fail(422, MALFORMED_TEXT) : clip(trimmed(value), 500) || fail(400, missing);
 
 /** One profile request from the Worker, carrying the caller's session hash and CSRF header. */

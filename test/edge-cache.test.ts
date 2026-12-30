@@ -224,6 +224,22 @@ it("never reads or writes the edge cache for the private directory, hooks or con
   expect(put).not.toHaveBeenCalled();
 });
 
+it("never caches published setups, and refuses malformed ids and owners without calling the Hub", async () => {
+  const match = vi.spyOn(edge, "match"), put = vi.spyOn(edge, "put"), hub = vi.spyOn(env.HUB, "get");
+  for (const path of ["/v1/setups/nope", "/v1/setups/" + "a".repeat(200), "/v1/setups", "/v1/setups?owner=nope"]) {
+    const response = await request(path);
+    expect(response.status, path).toBe(path.includes("/setups/") ? 404 : 400);
+    expect(response.headers.get("Cache-Control"), path).toBe("no-store");
+  }
+  expect(hub).not.toHaveBeenCalled();
+  for (const path of ["/v1/setups/AAAAAAAAAAAA", "/v1/setups?owner=AAAAAAAAAAAAAAAA"]) {
+    for (let repeat = 0; repeat < 2; repeat++) expect((await request(path)).headers.get("Cache-Control"), path).toBe("no-store");
+  }
+  expect(hub).toHaveBeenCalledTimes(4);
+  expect(match).not.toHaveBeenCalled();
+  expect(put).not.toHaveBeenCalled();
+});
+
 it("briefly caches unknown digests without retaining misses for known unpublished assets", async () => {
   const hash = "f".repeat(64);
   const get = vi.spyOn(env.COSMETIC_ASSETS, "get");

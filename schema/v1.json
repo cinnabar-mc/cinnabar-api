@@ -1771,7 +1771,7 @@
       }
     },
     "XboxLinkCodeResponse": {
-      "description": "POST /v1/me/xbox/link-code, session + CSRF. Five issues per account per ten minutes; replaces the previous code. POST /v1/me/xbox/unlink uses session + CSRF and returns empty 204.",
+      "description": "POST /v1/me/xbox/link-code, session + CSRF. Five issues per account per ten minutes; replaces the previous code. POST /v1/me/xbox/unlink uses session + CSRF and returns empty 204, or 403 while the account is suspended.",
       "type": "object",
       "required": [
         "code",
@@ -1796,23 +1796,30 @@
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{16}$"
     },
-    "SetupName": {
+    "SetupText": {
+      "description": "One line of display text without control characters and with something besides spaces. The pattern runs on a whole frame before any length limit applies, so it must stay linear.",
       "type": "string",
+      "pattern": "^ *[^\\x00-\\x20\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
+    },
+    "SetupName": {
+      "$ref": "#/$defs/SetupText",
       "minLength": 1,
-      "maxLength": 48,
-      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
+      "maxLength": 48
     },
     "SetupOptionName": {
       "type": "string",
       "maxLength": 64,
       "pattern": "^[A-Za-z][A-Za-z0-9_]*$",
       "not": {
+        "description": "Names every JavaScript object inherits, so a receiver's lookup never finds one of them.",
         "enum": [
           "constructor",
-          "prototype",
+          "hasOwnProperty",
+          "isPrototypeOf",
+          "propertyIsEnumerable",
+          "toLocaleString",
           "toString",
-          "valueOf",
-          "hasOwnProperty"
+          "valueOf"
         ]
       }
     },
@@ -1846,16 +1853,14 @@
         ],
         "properties": {
           "label": {
-            "type": "string",
+            "$ref": "#/$defs/SetupText",
             "minLength": 1,
-            "maxLength": 64,
-            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
+            "maxLength": 64
           },
           "value": {
-            "type": "string",
+            "$ref": "#/$defs/SetupText",
             "minLength": 1,
-            "maxLength": 64,
-            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
+            "maxLength": 64
           }
         }
       }
@@ -1922,7 +1927,7 @@
           }
         },
         "packs": {
-          "description": "Active global resource packs, highest priority first.",
+          "description": "Active global resource packs, highest priority first. A repeated id keeps its first entry.",
           "type": "array",
           "maxItems": 32,
           "items": {
@@ -1937,26 +1942,24 @@
                 "$ref": "#/$defs/Uuid"
               },
               "name": {
-                "type": "string",
+                "$ref": "#/$defs/SetupText",
                 "minLength": 1,
-                "maxLength": 96,
-                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
+                "maxLength": 96
               },
               "version": {
                 "type": "string",
                 "pattern": "^[0-9]{1,10}\\.[0-9]{1,10}\\.[0-9]{1,10}$"
               },
               "subpack": {
-                "type": "string",
+                "$ref": "#/$defs/SetupText",
                 "minLength": 1,
-                "maxLength": 64,
-                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
+                "maxLength": 512
               }
             }
           }
         },
         "mods": {
-          "description": "Enabled mods. A slug names a marketplace listing.",
+          "description": "Enabled mods. A slug names a marketplace listing, never a fixed route under /v1/mods/.",
           "type": "array",
           "maxItems": 64,
           "items": {
@@ -1966,16 +1969,14 @@
             ],
             "properties": {
               "name": {
-                "type": "string",
+                "$ref": "#/$defs/SetupText",
                 "minLength": 1,
-                "maxLength": 80,
-                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
+                "maxLength": 80
               },
               "version": {
-                "type": "string",
+                "$ref": "#/$defs/SetupText",
                 "minLength": 1,
-                "maxLength": 64,
-                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
+                "maxLength": 64
               },
               "slug": {
                 "type": "string",
@@ -1998,10 +1999,11 @@
             "values": {
               "$ref": "#/$defs/SetupValues"
             },
-            "gui_scale": {
+            "gui_scale_percent": {
+              "description": "Percentage of the best desktop GUI scale for the window. Absent means 100.",
               "type": "integer",
-              "minimum": -128,
-              "maximum": 127
+              "minimum": 1,
+              "maximum": 200
             },
             "summary": {
               "$ref": "#/$defs/SetupSettingsSummary"
@@ -2009,7 +2011,7 @@
           }
         },
         "video": {
-          "description": "Animation and video options.",
+          "description": "Field of view, graphics, animation and other video options.",
           "type": "object",
           "required": [
             "schema",
@@ -2028,7 +2030,7 @@
           }
         },
         "controls": {
-          "description": "Sensitivity, field of view and key bindings.",
+          "description": "Mouse, controller and touch options, key bindings and the touch layout.",
           "type": "object",
           "required": [
             "schema",
@@ -2056,11 +2058,10 @@
               }
             },
             "touch_layout": {
-              "description": "Cinnabar v1 touch share code with a valid control mask, mode, placement count, padding and checksum.",
+              "description": "Touch share code from the creator's client. Only its characters are checked; the receiving client decodes it and decides whether it supports that version.",
               "type": "string",
-              "minLength": 7,
-              "maxLength": 65,
-              "pattern": "^[0-9A-HJKMNP-TV-Z]{5}(-[0-9A-HJKMNP-TV-Z]{5}){0,9}-[0-9A-HJKMNP-TV-Z]{1,5}$"
+              "maxLength": 128,
+              "pattern": "^[0-9A-HJKMNP-TV-Z]+(-[0-9A-HJKMNP-TV-Z]+)*$"
             },
             "summary": {
               "$ref": "#/$defs/SetupSettingsSummary"
@@ -2153,6 +2154,10 @@
             ]
           },
           "uniqueItems": true
+        },
+        "hidden": {
+          "description": "Staff hid this setup from everyone else. Only in the publisher's own list.",
+          "const": true
         }
       },
       "additionalProperties": false
@@ -2206,8 +2211,11 @@
               "const": false
             },
             "error": {
+              "description": "invalid: the document can't be published. unowned: it wears a restricted cosmetic the player doesn't own. suspended: the linked account is suspended or staff stopped this player from publishing. not_found: the player has no such setup. limit: delete a setup first. rate_limited: try again within ten minutes.",
               "enum": [
                 "invalid",
+                "unowned",
+                "suspended",
                 "not_found",
                 "limit",
                 "rate_limited"

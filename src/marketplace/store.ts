@@ -114,8 +114,8 @@ type PipelineRow = {
 export const staleSignIn = (session: { created_at: number }, action: string, now: number): MarketResult | null =>
   session.created_at + SENSITIVE_SIGN_IN_MS <= now ? fail(401, `For safety, sign out and sign in again before ${action}.`) : null;
 
-const ok = (body: unknown, extra: Partial<MarketResult> = {}): MarketResult => ({ status: 200, body, ...extra });
-const fail = (status: number, error: string, fields?: Record<string, string>): MarketResult =>
+export const ok = (body: unknown, extra: Partial<MarketResult> = {}): MarketResult => ({ status: 200, body, ...extra });
+export const fail = (status: number, error: string, fields?: Record<string, string>): MarketResult =>
   ({ status, body: fields ? { error, fields } : { error } });
 /** Parses stored JSON with every string value made well-formed, so legacy rows can't put lone surrogates in signed bodies. */
 const parseWellFormed = (json: string): unknown => JSON.parse(json, (_, value) => typeof value === "string" ? value.toWellFormed() : value);
@@ -652,10 +652,14 @@ export class MarketplaceStore {
     return ok({});
   }
 
-  /** Clears the binding and any pending code; existing selections stay on the Cinnabar account. */
+  /**
+   * Clears the binding and any pending code; existing selections stay on the Cinnabar account. A suspended account keeps
+   * its binding, because the suspension also covers what the linked Xbox account publishes.
+   */
   unlinkXbox(caller: Caller, now: number): MarketResult {
     const session = this.writer(caller, now);
     if ("status" in session) return session;
+    if (session.account.suspended) return fail(403, "Your account is suspended.");
     const previous = this.xbox(session.account.id);
     this.sql.exec("DELETE FROM xbox_links WHERE account_id = ?", session.account.id);
     if (previous) this.identityChanges++;

@@ -30,6 +30,8 @@ contract for core HTTP bodies and WebSocket messages. Benchmark uploads use the 
 | `GET /v1/mod/update` | Requires full `host_revision` and comma-separated supported `api_revisions`, installed `current_version` and full `current_revision`; the official package and host repository are fixed server-side. Returns 200 with the newest newer compatible stable release or 204 with no body. Invalid or missing identities return 400. Responses are not cached. |
 | `GET /v1/setups/:id` | Public published setup with its creator's gamertag. Allows cross-origin reads. See [creator setups](#creator-setups). |
 | `GET /v1/setups?owner=<owner>` | Public summaries of one publisher's setups, newest first. Allows cross-origin reads. |
+| `POST /v1/setups/:id/reports` | Signed-in website report about a setup. See [reports and moderation](#setup-reports-and-moderation). |
+| `GET /v1/staff/setups/reports`, `POST /v1/staff/setups/reports/:id/resolve`, `POST /v1/staff/setups/hide` | Staff queue and decisions about setups. |
 | `GET /v1/connect` | WebSocket. The client authenticates with a Minecraft multiplayer token plus an ES384 proof of its key, then can toggle visibility, look up which XUIDs or UUIDs recently used Cinnabar, and receives release pushes. |
 
 Public GET responses use the Cloudflare Cache API with lifetimes declared beside each route:
@@ -49,7 +51,6 @@ Public GET responses use the Cloudflare Cache API with lifetimes declared beside
 | `/v1/cosmetics/assets/:hash` | One year, immutable; static files when mirrored |
 | `/v1/mods`, `/v1/mods/:slug`, `/v1/mods/:slug/update` | 30 seconds per R2 snapshot version, with ETag revalidation |
 | `/v1/mods/revocations` | 60 seconds per signed R2 snapshot version, with ETag revalidation |
-| `/v1/setups`, `/v1/setups/:id` | 30 seconds; 10 seconds for a missing setup |
 
 The cache is local to each Cloudflare location. Public routes ignore unrelated query parameters and
 reuse the same anonymous response when an Authorization header is present. Private routes, writes
@@ -188,6 +189,7 @@ mod pages, files and revocations are public.
   Codes are single-use, stored hashed, replace the previous code and expire after ten minutes. Issuance is limited
   to five per account per ten minutes; redemption to ten attempts per connection.
 - `POST /v1/me/xbox/unlink` (session + CSRF) returns 204, clears pending codes and clears delivery to that Xbox.
+  A suspended account gets 403, so its suspension keeps covering what that Xbox account publishes.
   An Xbox and a Cinnabar account each have at most one link. Unlink on the website before relinking.
   Library selections stay on the Cinnabar account across unlink/relink.
 
@@ -308,16 +310,37 @@ presence and public profile visibility. There are no setup-specific usernames, d
 
 - Send `setup_save` with a `document` and an optional `setup_id` to replace a setup, `setup_delete` with a
   `setup_id`, or `setup_list` on the authenticated game socket. The reply is a `setup_result` with the same
-  request `id`. Website cookies confer no setup access. HTTP routes offer anonymous reads only.
-- The Hub checks the signed Xbox identity on each change. A linked account suspension hides public
-  results and prevents saves. The player can still list and delete their own setups.
+  request `id`. Website cookies can't publish, change or delete a setup.
+- The Hub checks the signed Xbox identity on each change. `setup_result.error` says why it refused one: `invalid`,
+  `unowned`, `suspended`, `not_found`, `limit` or `rate_limited`. No error closes the socket.
 - `SetupDocument` defines the fields and limits. Unknown fields are dropped. Public text must fit on
-  one visible line. Controls use `key.*` and `gamepad:key.*` bindings and canonical v1 touch share codes.
-  An invalid document returns `invalid` without closing the socket.
-- Each Xbox account can keep 20 setups and make 20 saves per ten-minute window. The stored JSON
-  is limited to 12 KiB of UTF-8. The socket frame and flood limits also apply.
-- The Hub checks cosmetics against the publisher's current grants and drops missing catalog items.
-  Sharing a setup grants no items and transfers no pack or mod files.
+  one visible line; the name and summary lines are trimmed. A repeated pack keeps its first entry.
+- Settings use the client's own names, such as `field_of_view` under `video` and `keyboard_mouse_sensitivity` under
+  `controls`. `hud.gui_scale_percent` is the client's GUI scale from 1 to 200. Clients that still store an older scale
+  offset convert it before publishing, as a settings export does.
+- Controls use `key.*` and `gamepad:key.*` bindings. A touch share code is checked for its characters only; the
+  receiving client decodes it, so a code from a newer client can still be published.
+- Each Xbox account can keep 20 setups and make 20 saves per ten-minute window. A refused save doesn't count.
+  The stored JSON is limited to 12 KiB of UTF-8. The socket frame and flood limits also apply.
+- The Hub checks cosmetics against the publisher's current grants and drops missing catalog items. A setup left
+  without cosmetics doesn't list them as a part. Sharing a setup grants no items and transfers no pack or mod files.
+- Public reads are never cached, so an edit, deletion, staff hide or suspension applies to the next one.
+
+### Setup reports and moderation
+
+Writes need the session cookie, the website `Origin` and `X-Cinnabar-CSRF`. The rules follow
+[profile moderation](docs/profiles.md#moderation).
+
+- A signed-in player reports a setup with `{reason, details}`, using the profile report reasons, and can have ten
+  unresolved reports from the last day. The report keeps the setup as it was. Staff read the 50 newest open reports.
+- Moderators hide with `{id, hidden, reason}` for one setup, or `{owner, hidden, reason}` for everything a publisher shares
+  now or later. A hidden setup answers like an unused ID, even after edits; its publisher still sees it, marked `hidden`.
+- Hiding by `owner` belongs to the publisher's Xbox account. Unlinking the website account, deleting every setup or
+  waiting for cleanup doesn't lift it. Only admins restore, and only owners touch an admin's or owner's setups.
+- Suspending the linked website account hides its setups and refuses new ones. A suspended account can't unlink Xbox.
+  The player can still list and delete their own setups.
+- Resolving a report needs a `{note}` for the audit log and erases the report. Staff can't act on their own setups, and
+  see neither who reported them nor the notes about them.
 
 ## Public profiles
 
@@ -327,9 +350,11 @@ A profile belongs to a Cinnabar account. The account ID is its stable public ID 
 ## Privacy
 
 - Setups persist until deleted. Public responses use a random `owner` ID and the signed gamertag, without
-  Xbox or website account IDs. Cached reads can lag changes, deletions and suspensions by up to 30 seconds.
-  Deleting the last setup clears the stored gamertag immediately. The Hub removes the remaining owner
-  mapping and write counter on alarm cleanup after the write window ends.
+  Xbox or website account IDs, and staff see no more than that. Deleting the last setup clears the stored gamertag
+  immediately. The Hub removes the remaining owner mapping and write counter on alarm cleanup after the write window
+  ends, unless staff blocked the publisher or a report about them is still open.
+- A setup report stores its reporter, reason and details with the setup's gamertag and document as they were. Resolving
+  it erases them; the staff audit log keeps the public owner ID and the staff note.
 - Unique-user tracking retains one salted account digest per successfully authenticated and admitted
   account, indefinitely, separately from online presence. It stores no display names, raw XUIDs,
   activity timestamps or IP addresses. Visibility controls presence; it does not opt out of this

@@ -16,7 +16,8 @@ import { DAY_MS } from "./history-snapshot";
 import type { Dwell } from "./servers/popular";
 import { PresenceHistory } from "./presence-history";
 import { LoginRewards, type LoginReward } from "./login-rewards";
-import { Setups, admitSetup, type PublicSetup, type SetupSummary } from "./setups";
+import { admitSetup } from "./setups/policy";
+import { SETUP_WRITE_WINDOW_MS, Setups, handleSetup, type PublicSetup, type SetupCall, type SetupError, type SetupSummary } from "./setups/store";
 import { ProfileStore, handleProfile, type ProfileCall, type ProfileResult } from "./profiles/store";
 import { count } from "./metrics";
 import { IssuerUnavailable, encodeBase64Url, identityUuid, issuerKeys, verifyProof, verifyReleaseProof } from "./identity";
@@ -158,7 +159,7 @@ export class Hub extends DurableObject<Env> {
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS lookup_budgets_expiry ON lookup_budgets (updated_at)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS cosmetic_entitlements (xuid TEXT NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY (xuid, item_id))");
     this.loginRewards = new LoginRewards(ctx.storage);
-    this.setups = ctx.storage.transactionSync(() => new Setups(ctx.storage.sql));
+    this.setups = ctx.storage.transactionSync(() => new Setups(ctx.storage.sql, this.market));
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS hub_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     ctx.storage.sql.exec("INSERT OR IGNORE INTO hub_config (key, value) VALUES ('ip_salt', ?)", crypto.randomUUID());
     this.ipSalt = ctx.storage.sql.exec<{ value: string }>("SELECT value FROM hub_config WHERE key = 'ip_salt'").one().value;
@@ -615,6 +616,11 @@ export class Hub extends DurableObject<Env> {
     this.claimLoginRewards(xuid, now, ws);
     this.market.nameContributor(xuid, displayName);
     this.setups.rename(xuid, displayName);
+    // The newest signed name reaches every socket of the account, so an older one can't publish under the previous name.
+    for (const peer of this.byXuid.get(xuid) ?? []) {
+      const session = this.sessions.get(peer);
+      if (session?.stage === "ready" && session.displayName !== displayName) this.save(peer, { ...session, displayName });
+    }
     const modLibrary = this.market.libraryForXbox(xuid);
     send(ws, { type: "welcome", xuid, loadout_revision: loadout?.revision ?? 0, owned_cosmetics: this.ownedCosmetics(xuid),
       ...(modLibrary.length ? { mod_library: modLibrary } : {}), ...SERVER_PARAMETERS });
@@ -628,21 +634,24 @@ export class Hub extends DurableObject<Env> {
   private onSetup(ws: WebSocket, state: Ready, message: Extract<ClientMessage, { type: "setup_save" | "setup_delete" | "setup_list" }>, now: number): void {
     const { xuid, displayName } = state;
     const reply = { type: "setup_result", id: message.id } as const;
+    const refuse = (error: SetupError) => send(ws, { ...reply, ok: false, error });
     let saved: string | undefined;
     if (message.type === "setup_save") {
       const document = admitSetup(message.document);
-      if (!document) return send(ws, { ...reply, ok: false, error: "invalid" });
+      if (!document) return refuse("invalid");
       if (document.cosmetics) {
         const worn = this.ownedLoadout(xuid, document.cosmetics);
-        if (!worn) return send(ws, { ...reply, ok: false, error: "invalid" });
-        document.cosmetics = worn as Record<string, string>;
+        if (!worn) return refuse(admitLoadout(document.cosmetics, () => true, this.cosmeticCatalog.items) ? "unowned" : "invalid");
+        if (Object.keys(worn).length) document.cosmetics = worn as Record<string, string>;
+        else delete document.cosmetics;
       }
       const result = this.ctx.storage.transactionSync(() => this.setups.save(xuid, displayName, document, now, message.setup_id));
-      if ("error" in result) return send(ws, { ...reply, ok: false, error: result.error });
+      if ("error" in result) return refuse(result.error);
       saved = result.saved;
     } else if (message.type === "setup_delete") {
       const error = this.ctx.storage.transactionSync(() => this.setups.remove(xuid, message.setup_id));
-      if (error) return send(ws, { ...reply, ok: false, error });
+      if (error) return refuse(error);
+      this.expireSetupsAfter(now);
     }
     send(ws, { ...reply, ok: true, saved, setups: this.setups.byXuid(xuid) });
   }
@@ -658,6 +667,20 @@ export class Hub extends DurableObject<Env> {
 
   /** The setups published under one opaque owner id. */
   ownerSetups(owner: string): SetupSummary[] { return this.setups.byOwner(owner); }
+
+  /** Answers one setup report or staff request. */
+  setupRequest(call: SetupCall): MarketResult {
+    const now = Date.now();
+    const result = this.ctx.storage.transactionSync(() => handleSetup(this.setups, call, now));
+    // Resolving a report or lifting a block can leave a publisher's record unused.
+    if (result.status === 200 && (call.op === "resolve" || call.op === "hide")) this.expireSetupsAfter(now);
+    return result;
+  }
+
+  /** Makes sure an alarm drops the publisher records left unused at `now` once their write window ends. */
+  private expireSetupsAfter(now: number): void {
+    this.ctx.waitUntil(this.scheduleAlarm(now + SETUP_WRITE_WINDOW_MS));
+  }
 
   /** The build number a release proof vouches for, or undefined without a valid one. Never fails the sign-in. */
   private async provenBuild(pending: Extract<Attachment, { stage: "proof" }>, proof?: string): Promise<number | undefined> {
@@ -804,7 +827,9 @@ export class Hub extends DurableObject<Env> {
       }
       return handled;
     });
-    if (call.op === "audit" && result.status === 200) result.body = this.editorial.visibleAudit(call, result.body, Date.now());
+    if (call.op === "audit" && result.status === 200) {
+      result.body = this.setups.visibleAudit(call, this.editorial.visibleAudit(call, result.body, Date.now()), Date.now());
+    }
     if (call.op === "roles" && result.status === 200) await this.nameContributors(result.body as RoleRow[]);
     if ((call.op === "me" || call.op === "username") && result.status === 200) {
       const account = (result.body as { account: { xbox: { xuid: string } | null } | null }).account;

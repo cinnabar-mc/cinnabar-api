@@ -1,6 +1,6 @@
 import { Validator, type Schema } from "@cfworker/json-schema";
 import schemaJson from "../schema/v1.json";
-import type { SetupError, SetupSummary } from "./setups";
+import type { SetupError, SetupSummary } from "./setups/store";
 
 const schema = schemaJson as unknown as Schema & { $id: string; $defs: { Channel: { enum: string[] } } };
 
