@@ -1,3 +1,4 @@
+import type { Announcement } from "./announcements";
 import { equalHash, USERNAME_RULES, validUsername, type ProviderIdentity } from "./auth";
 import { compareVersions, type ModLibraryEntry } from "../protocol";
 import { updateCandidates } from "./updates";
@@ -19,6 +20,8 @@ export const SESSION_MS = 30 * 24 * 3_600_000;
 const SENSITIVE_SIGN_IN_MS = 10 * 60_000;
 /** A failed publication waits as long again as it has already been pending, up to this long. */
 const PUBLISH_RETRY_MAX_MS = 15 * 60_000;
+/** An announcement Discord hasn't taken by then is old news. */
+const ANNOUNCEMENT_MAX_AGE_MS = 24 * 3_600_000;
 const MAX_PENDING_SUBMISSIONS = 5;
 const MAX_REPORTS_PER_DAY = 10;
 const MAX_LIBRARY = 100;
@@ -390,6 +393,9 @@ export class MarketplaceStore {
         UPDATE profile_reports SET ${erased} WHERE id = NEW.id; END`,
       `UPDATE profile_reports SET ${erased} WHERE status != 'open' AND erase = 1`);
     migrate(19, "CREATE TABLE IF NOT EXISTS partners (id INTEGER PRIMARY KEY AUTOINCREMENT, xuid TEXT NOT NULL UNIQUE, gamertag TEXT)");
+    // Publications and pulls still to be announced on Discord.
+    migrate(20, `CREATE TABLE IF NOT EXISTS mod_announcements (id INTEGER PRIMARY KEY AUTOINCREMENT, version_id INTEGER NOT NULL,
+      pulled INTEGER NOT NULL, previous TEXT, at INTEGER NOT NULL)`);
   }
 
   /** The version already committed from exactly this official release, or null. */
@@ -809,8 +815,30 @@ export class MarketplaceStore {
     if (this.publicationReady(versionId)?.statement !== statement) return false;
     this.sql.exec("UPDATE mod_versions SET status = 'approved', statement = ?, signature = ? WHERE id = ?", statement, signature, versionId);
     const v = this.versionRow(versionId)!;
+    this.sql.exec(`INSERT INTO mod_announcements (version_id, pulled, previous, at) VALUES (?1, 0, (SELECT version FROM mod_versions
+      WHERE slug = ?2 AND status = 'approved' AND id != ?1 ORDER BY decided_at DESC, id DESC LIMIT 1), ?3)`, v.id, v.slug, now);
     this.log("system", "published", `${v.slug} ${v.version}`, this.pipeline(versionId)!.publish_mode!, now);
     return true;
+  }
+
+  /** The oldest announcement still to send. Drops stale ones, those of mods no longer public, and publications since pulled. */
+  nextAnnouncement(now: number): Announcement | null {
+    this.sql.exec(`DELETE FROM mod_announcements WHERE at < ? OR version_id IN (SELECT v.id FROM mod_versions v
+      JOIN mod_listings l ON l.slug = v.slug LEFT JOIN accounts a ON a.id = l.creator
+      WHERE l.hidden = 1 OR a.suspended = 1 OR (v.pulled = 1 AND mod_announcements.pulled = 0))`, now - ANNOUNCEMENT_MAX_AGE_MS);
+    const row = this.sql.exec<{ id: number; version_id: number; pulled: number; previous: string | null; at: number }>(
+      "SELECT * FROM mod_announcements ORDER BY id LIMIT 1").toArray()[0];
+    if (!row) return null;
+    const v = this.versionRow(row.version_id)!, p = this.pipeline(v.id)!;
+    const { name, summary, category, notes } = snapshotOf(p);
+    const icon = (JSON.parse(p.media) as MediaFile[]).find(item => item.role === "icon")?.sha256;
+    return { id: row.id, at: row.at, slug: v.slug, name, summary, category, creator: this.name(v.creator), version: v.version, notes,
+      previous: row.previous, pulled: row.pulled ? v.pull_reason : null, icon: icon && this.mediaAllowed(icon) ? icon : null,
+      listed: !!this.liveVersion(v.slug) };
+  }
+
+  announced(id: number): void {
+    this.sql.exec("DELETE FROM mod_announcements WHERE id = ?", id);
   }
 
   /** Pulled versions with the reason staff gave, as the canonical body of the signed revocation list; reasons are always well-formed. */
@@ -1141,6 +1169,7 @@ export class MarketplaceStore {
       return fail(409, "The signed revocation list is at its size limit, so clients couldn't download it. Hide the listing and ask an operator to compact revocations.");
     }
     this.sql.exec("UPDATE mod_versions SET pulled = 1, pull_reason = ? WHERE id = ?", reason, v.id);
+    this.sql.exec("INSERT INTO mod_announcements (version_id, pulled, at) VALUES (?, 1, ?)", v.id, now);
     this.log(staff.id, "pulled", `${v.slug} ${v.version}`, reason, now);
     const holders = this.sql.exec<{ account_id: string }>("SELECT account_id FROM mod_library WHERE version_id = ?", v.id).toArray().flatMap((r) => this.xbox(r.account_id)?.xuid ?? []);
     return ok(this.versionView(this.versionRow(v.id)!), { notify: holders });

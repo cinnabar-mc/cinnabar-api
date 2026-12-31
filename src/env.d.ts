@@ -11,6 +11,7 @@ declare namespace Cloudflare {
     RELEASE_HOOK_SECRET?: string; // bearer token for POST /v1/releases; set with `wrangler secret put`
     GOOGLE_CLIENT_SECRET?: string; // Google web OAuth client secret
     MARKETPLACE_SIGNING_KEY?: string; // base64 PKCS#8 Ed25519 key that signs approved mod releases; HKDF also derives the sign-in cookie key from it
+    MARKETPLACE_DISCORD_WEBHOOK?: string; // Discord webhook URL that announces published and pulled mods; unset posts nothing
     // Marketplace variables, unset until the website's domain and Google client exist; web sign-in answers 503 until then.
     MARKETPLACE_ORIGIN?: string; // the website origin allowed to call marketplace routes with credentials
     GOOGLE_CLIENT_ID?: string; // Google web OAuth client ID
@@ -28,6 +29,7 @@ interface Env {
   RELEASE_HOOK_SECRET?: string;
   GOOGLE_CLIENT_SECRET?: string;
   MARKETPLACE_SIGNING_KEY?: string;
+  MARKETPLACE_DISCORD_WEBHOOK?: string;
   MARKETPLACE_ORIGIN?: string;
   GOOGLE_CLIENT_ID?: string;
   OWNER_EMAILS?: string;
