@@ -771,35 +771,6 @@ describe("profile skins", () => {
     }
   });
 
-  it("reports a superseded HTTP upload without replacing either preview", async () => {
-    const player = await account();
-    const initial = pngIcon(64, 64, 83), older = pngIcon(64, 64, 84), newer = pngIcon(64, 64, 85);
-    expect((await player.upload(initial)).status).toBe(200);
-    const preview = async (bytes: Uint8Array) => player.get("/me/profile/skin/" + await sha256(bytes));
-    const realPut = env.MOD_FILES.put.bind(env.MOD_FILES);
-    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-    const writes = vi.spyOn(env.MOD_FILES, "put").mockImplementationOnce(async (...args) => {
-      const stored = await realPut(...args);
-      started.resolve();
-      await release.promise;
-      return stored;
-    });
-    const superseded = player.upload(older);
-    try {
-      await started.promise;
-      expect(new Uint8Array(await (await preview(initial)).arrayBuffer())).toEqual(initial);
-      expect((await player.upload(newer)).status).toBe(200);
-      release.resolve();
-      expect((await superseded).status).toBe(409);
-      expect((await preview(older)).status).toBe(404);
-      expect(new Uint8Array(await (await preview(newer)).arrayBuffer())).toEqual(newer);
-    } finally {
-      release.resolve();
-      await superseded;
-      writes.mockRestore();
-    }
-  });
-
   it("cannot consume a newer upload admission with a token from before a Hub restart", async () => {
     const player = await account();
     await evictDurableObject(hub());
@@ -818,6 +789,35 @@ describe("profile skins", () => {
     expect((await complete(newer, "b".repeat(64))).body).toMatchObject({
       skin: { url: "/v1/me/profile/skin/" + "b".repeat(64), slim: false, source: "upload" },
     });
+  });
+
+  it("reports a superseded HTTP upload without replacing either preview", async () => {
+    const player = await account();
+    const initial = pngIcon(64, 64, 83), older = pngIcon(64, 64, 84), newer = pngIcon(64, 64, 85);
+    const selected = await player.upload(initial);
+    expect(selected.status).toBe(200);
+    await selected.json();
+    const preview = async (bytes: Uint8Array) => player.get("/me/profile/skin/" + await sha256(bytes));
+    const realPut = env.MOD_FILES.put.bind(env.MOD_FILES);
+    const writes = vi.spyOn(env.MOD_FILES, "put").mockImplementationOnce(async (...args) => {
+      const stored = await realPut(...args);
+      expect(new Uint8Array(await (await preview(initial)).arrayBuffer())).toEqual(initial);
+      const replacement = await player.upload(newer);
+      expect(replacement.status).toBe(200);
+      await replacement.json();
+      return stored;
+    });
+    try {
+      const conflict = await player.upload(older);
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toMatchObject({ error: "Skin upload did not finish. Try again." });
+      const discarded = await preview(older);
+      expect(discarded.status).toBe(404);
+      await discarded.text();
+      expect(new Uint8Array(await (await preview(newer)).arrayBuffer())).toEqual(newer);
+    } finally {
+      writes.mockRestore();
+    }
   });
 
   it("charges authenticated writers before R2 and permits suspended owners to delete", async () => {

@@ -62,8 +62,9 @@ share a limit of 20 edits per account per ten minutes. Players can try five user
 ## Skins
 
 Upload a still PNG of 64×64, 64×32 or 128×128 pixels, up to 64 KiB. Set `slim` to `true` or `1` for slim arms.
-Use `false`, `0` or omit it for classic arms. Invalid input returns 400 and oversized uploads return 413. A completed
-object write returns 409 if a newer upload or removal superseded its admission.
+Use `false`, `0` or omit it for classic arms. Invalid input returns 400 and oversized uploads return 413.
+Completing an upload rechecks the session and account permissions after storing the PNG. If those checks pass, the
+API returns 409 when a newer upload or removal superseded the admission.
 Suspended players can remove their skin.
 
 The editor returns `skin: null` or a `ProfileEditorSkin` with a private `url`, `slim` and `source` (`upload` or `client`).
