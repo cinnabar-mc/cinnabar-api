@@ -1,14 +1,10 @@
 import { clip } from "./policy";
 
-/** Longest Discord may take to accept one post, so a stalled webhook can't hold up the cron. */
-const POST_TIMEOUT_MS = 10_000;
 /** Release notes run to 4,000 characters and escaping can double them; Discord takes 4,096. */
 const MAX_NOTES = 1500;
 
-/** A committed publication or pull of a publicly visible mod. Everything here is already public on its listing. */
+/** A version just published or pulled. Everything here is already public on its listing. */
 export interface Announcement {
-  id: number;
-  at: number;
   slug: string;
   name: string;
   summary: string;
@@ -51,19 +47,12 @@ export function announcementMessage(a: Announcement, site: string, api: string) 
         ...(kind === "Mod update" ? [field("Previous", a.previous!)] : []),
       ],
       footer: { text: "Cinnabar Marketplace" },
-      timestamp: new Date(a.at).toISOString(),
+      timestamp: new Date().toISOString(),
     }],
   };
 }
 
-/** Posts one message. False means try again later; a message Discord calls malformed never will be accepted, so it counts as done. */
-export async function postAnnouncement(webhook: string, message: ReturnType<typeof announcementMessage>): Promise<boolean> {
-  try {
-    const response = await fetch(webhook, { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(message), signal: AbortSignal.timeout(POST_TIMEOUT_MS) });
-    await response.body?.cancel();
-    return response.ok || response.status === 400;
-  } catch {
-    return false;
-  }
+export async function postAnnouncement(webhook: string, message: ReturnType<typeof announcementMessage>): Promise<void> {
+  await fetch(webhook, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(message) })
+    .then(response => response.body?.cancel()).catch(() => {});
 }

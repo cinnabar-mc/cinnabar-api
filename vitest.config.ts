@@ -13,7 +13,6 @@ export default defineConfig({
           ISSUER: "https://issuer.test", RELEASE_HOOK_SECRET: "test-hook-secret", PRESENCE_READ_SECRET: "test-presence-secret",
           RELEASE_PROOF_KEY: "test-release-proof-key", RELEASE_PROOF_MIN_BUILD: 0,
           MARKETPLACE_ORIGIN: "https://site.test", GOOGLE_CLIENT_ID: "test-client", GOOGLE_CLIENT_SECRET: "test-google-secret", OWNER_EMAILS: "2535400000009001@test.invalid",
-          MARKETPLACE_DISCORD_WEBHOOK: "https://discord.test/webhook",
           // A throwaway Ed25519 key used only by tests; its public half is in test/marketplace.test.ts.
           MARKETPLACE_SIGNING_KEY: "MC4CAQAwBQYDK2VwBCIEIFkTQGYFBigXSCX9NjUF28CaFX5LD4Op0la7M5nlziJp",
         },

@@ -128,8 +128,6 @@ export class Hub extends DurableObject<Env> {
   private readonly profiles: ProfileStore;
   private readonly editorial: Editorial;
   private readonly marketSnapshots: MarketplaceSnapshots;
-  /** Set while posts are in flight, so overlapping crons can't send one twice. */
-  private announcing = false;
   private readonly entitlements = new Map<string, { catalog: Catalog; items: Set<string> }>();
   private readonly loginRewards: LoginRewards;
   private readonly setups: Setups;
@@ -333,8 +331,11 @@ export class Hub extends DurableObject<Env> {
     if (hash !== artifact.sha256) return false;
     // A retry was validated when it was committed; the client may have retired one of its permissions since.
     const id = this.market.committedOfficial(release) ?? await this.commitOfficial(release, bytes);
-    if (id === null || !(this.market.officialSigned(id) || await this.publishMod(id) || this.market.officialSigned(id))) return false;
+    if (id === null) return false;
+    const published = !this.market.officialSigned(id) && await this.publishMod(id);
+    if (!published && !this.market.officialSigned(id)) return false;
     await this.marketSnapshots.publish("refresh");
+    if (published) this.announce(id);
     return true;
   }
 
@@ -853,6 +854,8 @@ export class Hub extends DurableObject<Env> {
       const reason = call.op === "pull" ? "pull" : result.approved !== undefined ? "refresh" : "edit";
       try { await this.marketSnapshots.publish(reason); }
       catch { return { status: 503, body: { error: "Saved. Publication is pending and will retry automatically." } }; }
+      if (result.approved !== undefined) this.announce(result.approved);
+      else if (call.op === "pull") this.announce(call.id);
     }
     return { status: result.status, body: result.body };
   }
@@ -928,20 +931,13 @@ export class Hub extends DurableObject<Env> {
   async recoverModPublications(): Promise<void> {
     for (const id of this.market.pendingPublications(Date.now())) await this.publishMod(id);
     await this.marketSnapshots.publish("refresh");
-    await this.announceMods();
   }
 
-  /** Posts what the snapshots above made public. A failed post stays queued for the next cron. */
-  private async announceMods(): Promise<void> {
+  /** Tells Discord about a version just published or pulled. Sent once; a failed post is simply missed. */
+  private announce(id: number): void {
     const { MARKETPLACE_DISCORD_WEBHOOK: webhook, MARKETPLACE_ORIGIN: site, MOD_DOWNLOAD_BASE_URL: api } = this.env;
-    if (!webhook || !site || this.announcing) return;
-    this.announcing = true;
-    try {
-      for (let next; (next = this.market.nextAnnouncement(Date.now()));) {
-        if (!await postAnnouncement(webhook, announcementMessage(next, site, api))) return;
-        this.market.announced(next.id);
-      }
-    } finally { this.announcing = false; }
+    const announcement = webhook && site ? this.market.announcement(id) : null;
+    if (announcement) this.ctx.waitUntil(postAnnouncement(webhook!, announcementMessage(announcement, site!, api)));
   }
 
   /** Reads paid ownership from the durable database, including after hibernation. */
