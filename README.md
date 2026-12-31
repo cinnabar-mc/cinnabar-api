@@ -451,6 +451,9 @@ keep its matching credential in a release environment restricted to release refs
   read. Deleting erases the saved profile, removes resolved reports and keeps the page private. Staff blocks survive
   deletion. Open reports keep the reported handle, bio and text until staff resolve them, and lose them then. Deleting
   while suspended leaves every report in place.
+  Profiles with an uploaded or synced skin store a reference to a shared image in R2. Removing the skin or deleting the
+  profile removes the account's reference. The shared image bytes remain in storage and are publicly served only
+  while a visible public character uses them.
   A changed username is held from everyone for 30 days, without recording whose it was.
   Public profiles never contain an XUID, gamertag, email, server or online status.
 - The marketplace also keeps:

@@ -229,9 +229,11 @@ export class ProfileStore {
       return ok({ token });
     }
     if (edit === "delete") this.deleteSkin(id);
-    else if (this.storage.kv.get(skinUploadKey(id)) === edit.token) {
+    else {
+      const key = skinUploadKey(id);
+      if (this.storage.kv.get(key) !== edit.token) return { status: 409, body: { error: "Skin upload did not finish. Try again." } };
       this.recordSkin(id, edit.sha256, edit.slim, null, now);
-      this.storage.kv.delete(skinUploadKey(id));
+      this.storage.kv.delete(key);
     }
     return this.mine(caller, now);
   }

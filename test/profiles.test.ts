@@ -784,7 +784,8 @@ describe("profile skins", () => {
     const older = await admit();
     await evictDurableObject(hub());
     const newer = await admit();
-    expect((await complete(older, "a".repeat(64))).body).toMatchObject({ skin: null });
+    expect((await complete(older, "a".repeat(64))).status).toBe(409);
+    expect((await player.mine()).skin).toBeNull();
     expect((await complete(newer, "b".repeat(64))).body).toMatchObject({
       skin: { url: "/v1/me/profile/skin/" + "b".repeat(64), slim: false, source: "upload" },
     });
@@ -924,7 +925,7 @@ describe("profile skins", () => {
       expect(admitted.status).toBe(200);
       const { token } = admitted.body as { token: string };
       expect(profiles.editSkin(player.caller, "delete", now).status).toBe(200);
-      expect(profiles.editSkin(player.caller, { sha256: "c".repeat(64), slim: true, token }, now).status).toBe(200);
+      expect(profiles.editSkin(player.caller, { sha256: "c".repeat(64), slim: true, token }, now).status).toBe(409);
       expect((profiles.mine(player.caller, now).body as Mine).skin).toBeNull();
       // Client sync or Xbox unlink during an in-flight HTTP upload never discards the manual upload.
       const admitted2 = profiles.editSkin(player.caller, "admit", now);
