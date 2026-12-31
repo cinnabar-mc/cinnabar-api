@@ -114,6 +114,14 @@ jobs:
           if [ -z "$RELEASE_PROOF_KEY" ]; then echo "::notice::No RELEASE_PROOF_KEY; no player is reported as unverified"; exit 0; fi
           printf '%s' "$RELEASE_PROOF_KEY" | pnpm exec wrangler secret put RELEASE_PROOF_KEY
       - if: steps.head.outputs.current == 'true'
+        name: Configure marketplace announcements
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          MARKETPLACE_DISCORD_WEBHOOK: ${{ secrets.MARKETPLACE_DISCORD_WEBHOOK }}
+        run: |
+          if [ -z "$MARKETPLACE_DISCORD_WEBHOOK" ]; then echo "::notice::No MARKETPLACE_DISCORD_WEBHOOK; mods are not announced on Discord"; exit 0; fi
+          printf '%s' "$MARKETPLACE_DISCORD_WEBHOOK" | pnpm exec wrangler secret put MARKETPLACE_DISCORD_WEBHOOK
+      - if: steps.head.outputs.current == 'true'
         name: Mirror cosmetic assets as static files
         run: node scripts/sync-static-assets.mjs static
       - if: steps.head.outputs.current == 'true'

@@ -31,7 +31,7 @@ export function clientSkin(encoded: string): Uint8Array | null {
 
 // TypeScript reads a JSON enum as plain strings, so these lists supply the types and a test holds them to the schema.
 /** Shown in this order. */
-export const BADGES = ["developer", "contributor", "verified_creator", "early_adopter"] as const;
+export const BADGES = ["developer", "contributor", "partner", "verified_creator", "early_adopter"] as const;
 export const SECTIONS = ["character", "showcase", "badges", "member_since", "players_list"] as const;
 export type Badge = typeof BADGES[number];
 export type Section = typeof SECTIONS[number];

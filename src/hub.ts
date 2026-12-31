@@ -3,6 +3,7 @@ import { UniqueUsers } from "./unique-users";
 import { catalog, admitLoadout } from "./cosmetics";
 import { loadCatalog, type Catalog } from "./catalog-store";
 import { ModReleases, type ModRelease, type ModUpdateQuery } from "./mod-releases";
+import { announcementMessage, postAnnouncement } from "./marketplace/announcements";
 import { readComponent } from "./marketplace/component";
 import { sha256, storeComponentIcon } from "./marketplace/uploads";
 import { modAssetKey, MAX_MOD_ASSET_BYTES } from "./mod-assets";
@@ -331,8 +332,11 @@ export class Hub extends DurableObject<Env> {
     if (hash !== artifact.sha256) return false;
     // A retry was validated when it was committed; the client may have retired one of its permissions since.
     const id = this.market.committedOfficial(release) ?? await this.commitOfficial(release, bytes);
-    if (id === null || !(this.market.officialSigned(id) || await this.publishMod(id) || this.market.officialSigned(id))) return false;
+    if (id === null) return false;
+    const published = !this.market.officialSigned(id) && await this.publishMod(id);
+    if (!published && !this.market.officialSigned(id)) return false;
     await this.marketSnapshots.publish("refresh");
+    if (published) this.announce(id, "published");
     return true;
   }
 
@@ -837,11 +841,11 @@ export class Hub extends DurableObject<Env> {
    */
   async marketplace(call: MarketCall): Promise<MarketResult> {
     // Load before mutating so no socket can replay a revoked grant between commit and cache invalidation.
-    if (this.byXuid.size && ["contributor", "role", "signin", "unlink"].includes(call.op)) {
+    if (this.byXuid.size && ["contributor", "partner", "role", "signin", "unlink"].includes(call.op)) {
       this.cosmeticCatalog = await loadCatalog(this.env.COSMETIC_ASSETS);
     }
-    if (call.op === "contributor") {
-      const gamertag = this.market.gamertagToFind(call, call.body, Date.now());
+    if (call.op === "contributor" || call.op === "partner") {
+      const gamertag = this.market.gamertagToFind(call, call.op, call.body, Date.now());
       if (gamertag) call = { ...call, player: this.connectedPlayer(ready => sameGamertag(ready.displayName, gamertag)) ?? await findPlayer(gamertag) };
     }
     const result = this.ctx.storage.transactionSync(() => {
@@ -876,6 +880,8 @@ export class Hub extends DurableObject<Env> {
       const reason = call.op === "pull" ? "pull" : result.approved !== undefined ? "refresh" : "edit";
       try { await this.marketSnapshots.publish(reason); }
       catch { return { status: 503, body: { error: "Saved. Publication is pending and will retry automatically." } }; }
+      if (result.approved !== undefined) this.announce(result.approved, "published");
+      else if (call.op === "pull") this.announce(call.id, "pulled");
     }
     return { status: result.status, body: result.body };
   }
@@ -888,7 +894,7 @@ export class Hub extends DurableObject<Env> {
     return null;
   }
 
-  /** Fills in and remembers the gamertags of contributors added by XUID; a failed lookup leaves the name empty. */
+  /** Fills in and remembers the missing Xbox membership names; a failed lookup leaves the name empty. */
   private async nameContributors(rows: RoleRow[]): Promise<void> {
     await Promise.all(rows.filter(row => row.xuid && !row.gamertag).slice(0, 10).map(async (row) => {
       const xuid = row.xuid!;
@@ -949,8 +955,17 @@ export class Hub extends DurableObject<Env> {
 
   /** Recover committed decisions and renew signed revocations even on an idle marketplace. */
   async recoverModPublications(): Promise<void> {
-    for (const id of this.market.pendingPublications(Date.now())) await this.publishMod(id);
+    const published: number[] = [];
+    for (const id of this.market.pendingPublications(Date.now())) if (await this.publishMod(id)) published.push(id);
     await this.marketSnapshots.publish("refresh");
+    for (const id of published) this.announce(id, "published");
+  }
+
+  /** Tells Discord about a version just published or pulled. Sent once; a failed post is simply missed. */
+  private announce(id: number, event: "published" | "pulled"): void {
+    const { MARKETPLACE_DISCORD_WEBHOOK: webhook, MARKETPLACE_ORIGIN: site, MOD_DOWNLOAD_BASE_URL: api } = this.env;
+    const announcement = webhook && site ? this.market.announcement(id, event) : null;
+    if (announcement) this.ctx.waitUntil(postAnnouncement(webhook!, announcementMessage(announcement, site!, api)));
   }
 
   /** Reads paid ownership from the durable database, including after hibernation. */
@@ -1050,11 +1065,23 @@ export class Hub extends DurableObject<Env> {
     this.entitlements.delete(xuid);
     const items = this.ownedCosmetics(xuid);
     if (!force && previous?.size === items.length && items.every(id => previous.has(id))) return items;
+    const now = Date.now();
+    const stopped: Ready[] = [];
     for (const ws of this.byXuid.get(xuid) ?? []) {
-      if (this.sessions.get(ws)?.stage !== "ready") continue;
-      send(ws, { type: "cosmetic_ownership", owned_cosmetics: items });
       const state = this.sessions.get(ws);
-      if (state?.stage === "ready") this.broadcastLoadout(state);
+      if (state?.stage !== "ready") continue;
+      send(ws, { type: "cosmetic_ownership", owned_cosmetics: items });
+      if (state.emote && !this.mayPlay(xuid, state.emote.id)) {
+        const next = { ...state, emote: undefined };
+        this.save(ws, next);
+        stopped.push(next);
+      }
+    }
+    // A stop falls back to the account's other sockets, so every revoked emote must be cleared first.
+    for (const state of stopped) this.broadcastEmote(state, now);
+    for (const ws of this.byXuid.get(xuid) ?? []) {
+      const current = this.sessions.get(ws);
+      if (current?.stage === "ready") this.broadcastLoadout(current);
     }
     return items;
   }
@@ -1183,6 +1210,7 @@ export class Hub extends DurableObject<Env> {
       return xuid === null ? [] : [{ id, xuid }];
     });
     const matches = [...cinnabar.map((xuid) => ({ id: xuid, xuid })), ...byUuid];
+    const partners = matches.filter(({ xuid }) => this.market.isPartner(xuid)).map(({ id }) => id);
     const contributors = matches.filter(({ xuid }) => this.market.isContributor(xuid)).map(({ id }) => id);
     const unverified = matches.filter(({ xuid }) => this.unverified(xuid)).map(({ id }) => id);
     // Only players this result already reports, so a missing profile says nothing about anyone else.
@@ -1194,6 +1222,7 @@ export class Hub extends DurableObject<Env> {
       type: "lookup_result", id: lookup.id, cinnabar,
       ...(lookup.uuids !== undefined ? { cinnabar_uuids: byUuid.map(({ id }) => id) } : {}),
       ...(contributors.length ? { contributors } : {}),
+      ...(partners.length ? { partners } : {}),
       ...(unverified.length ? { unverified } : {}),
       ...(profiles.length ? { profiles } : {}),
     });

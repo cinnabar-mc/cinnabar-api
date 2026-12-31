@@ -85,8 +85,8 @@ so reconnecting clients supply their signed identity again.
   Reconnecting or opening another socket does not reset the bucket.
   Results contain `cinnabar` XUID matches and, when UUIDs were requested, `cinnabar_uuids` UUID
   matches. Each result array contains only identifiers from its corresponding request array.
-  When any match is a contributor, `contributors` repeats those identifiers from both arrays, so the
-  client can mark their badge. It never names a player the result doesn't already report.
+  `contributors` and `partners` repeat matching identifiers from both arrays for Contributor and Media Partner
+  badges. A reported player can appear in both lists. Empty lists are omitted.
   `unverified` does the same for players connected with a build that did not prove it came from release CI
   (see [Release proofs](#release-proofs)); it is absent while the check is off.
   `profiles` names the public profiles among those matches, and is absent when there are none.
@@ -199,8 +199,8 @@ mod pages, files and revocations are public.
 - Admins also approve Acts and Network mods, pull versions, suspend accounts and manage moderators.
 - Owners come only from verified account emails in `OWNER_EMAILS` and manage admins.
 - Only owners can review their own mods. Nobody changes their own staff role.
-- Contributor is an independent membership of an Xbox account; it needs no website account and gives no staff
-  permissions. Admins and owners manage it by gamertag on the dashboard, with the same session, CSRF, recent
+- Contributor and Media Partner are independent Xbox memberships. Neither requires a website account or grants staff
+  permissions. Admins and owners manage them by gamertag on the dashboard, with the same session, CSRF, recent
   sign-in and reason checks as staff changes. Only they see the roster and its audit notes.
 - A gamertag is matched to a connected player's signed name first, then through GeyserMC's public Xbox lookup,
   which knows only some players and can be days old. The membership is stored against the XUID, so a renamed player keeps it.
@@ -279,7 +279,7 @@ A source link is optional for every listing.
 | `POST /v1/staff/versions/:id/decision` `{decision: approve, changes or reject, note}` | staff |
 | `POST /v1/staff/reports/:id/resolve`, `POST /v1/staff/mods/:slug/hide` `{hidden, reason}` | staff, never for their own mod; restoring (`hidden: false`) needs an admin |
 | `POST /v1/staff/versions/:id/pull`, `POST /v1/staff/people/suspend` | admin |
-| `GET /v1/staff/roles`, `GET /v1/staff/roles/audit` and `POST /v1/staff/roles` with `{action: "grant", gamertag, reason}` or `{action: "revoke", id, reason}` | admin |
+| `GET /v1/staff/roles`, `GET /v1/staff/roles/audit` and `POST /v1/staff/roles` with `{action: "grant", gamertag, reason}` or `{action: "revoke", id, reason}`. Both accept `kind` set to `contributor` (default) or `partner`. Use the matching `contributor_id` or `partner_id` from the roster for revocation. | admin |
 | `POST /v1/staff/people/role` `{account_id, role, reason}` | admin (moderators) or owner (admins) |
 
 Before enabling it in production:
@@ -458,7 +458,7 @@ keep its matching credential in a release environment restricted to release refs
   - the reports they file, with their account ID and text
   - creators' listings and uploaded components
   - the staff audit log, which names the acting account ID
-  - each contributor's XUID and current gamertag; adding one sends the typed gamertag to GeyserMC
+  - each contributor's and partner's XUID and current gamertag. Offline grants send the typed gamertag to GeyserMC
 
 ## Shared emotes
 
@@ -487,6 +487,9 @@ cp .dev.vars.example .dev.vars && pnpm dev
 `ISSUER` (in `wrangler.jsonc`) is the multiplayer-token OIDC issuer; its JWKS is found through
 `<issuer>/.well-known/openid-configuration`.
 
+The `Review record` check stays red until a maintainer reviews your latest commit. That is expected,
+and you don't need to do anything about it.
+
 ## Deploy
 
 The Worker is configured for the `api.cinnabar.gg` custom domain and keeps
@@ -508,6 +511,7 @@ It likewise copies the `production` environment's `RELEASE_HOOK_SECRET`; keep th
 `cinnabar-mc/cinnabar` `release` environment's `CINNABAR_API_RELEASE_HOOK_SECRET`.
 `RELEASE_PROOF_KEY` is copied the same way when it is configured; keep the same value in `cinnabar-mc/cinnabar`'s
 `CINNABAR_RELEASE_PROOF_KEY`. Replacing it makes every build released before unverified.
+`MARKETPLACE_DISCORD_WEBHOOK` is optional too; see [Discord announcements](docs/marketplace.md#discord-announcements).
 A manual deploy runs the Worker deployment after configuring secrets:
 
 ```sh
@@ -577,8 +581,8 @@ old claims cannot distinguish overlapping grants. During a rollback, direct inse
 create legacy sources and direct deletes remove all sources for that grant.
 
 On the currently linked Xbox identity, admins and owners
-also get restricted items tagged `founder`; unlinking or losing the role drops them. Contributor membership adds
-restricted items tagged `contributor` to its Xbox account, linked or not. Restricted emotes use the same tags, and the
+also get restricted items tagged `founder`; unlinking or losing the role drops them. Contributor and Media Partner memberships grant
+restricted items tagged `contributor` and `partner` respectively, linked or not. Restricted emotes use the same tags, and the
 Hub does not relay one its player does not own. Direct grants are never affected.
 The same authenticated workflow can convert an existing complete Contributor grant once with
 `{operation: "import-contributor", xuid}`. Import never changes staff permissions.

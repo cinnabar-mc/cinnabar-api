@@ -7,7 +7,7 @@ import { REVOCATIONS_KEY } from "./revocations";
 import { hubFor } from "../routing";
 import { downloadModAsset } from "../mod-assets";
 import { MAX_COMPONENT_BYTES, readComponent } from "./component";
-import { LISTING_SLUG, clip, malformedText } from "./policy";
+import { LISTING_SLUG, clip, fieldsOf, malformedText } from "./policy";
 import { USERNAME_RULES, linkCode, normalizeLinkCode, randomToken, sha256Base64Url } from "./auth";
 import { authorizeUrl, googleIdentity } from "./google";
 import { MAX_RETURN_TO, OAUTH_STATE_MS, openSignIn, sealSignIn } from "./oauth-state";
@@ -423,7 +423,8 @@ marketplaceRoutes.post("/submissions", async (c) => {
 for (const op of ["queue", "reports", "people", "roles", "audit"] as const) marketplaceRoutes.get(`/staff/${op}`, (c) => forward(c, { op }));
 
 marketplaceRoutes.get("/staff/roles/audit", (c) => forward(c, { op: "role-audit" }));
-marketplaceRoutes.post("/staff/roles", c => forwardJson(c, INVALID_REQUEST, body => ({ op: "contributor", body })));
+marketplaceRoutes.post("/staff/roles", c => forwardJson(c, INVALID_REQUEST, body =>
+  ({ op: fieldsOf(body).kind === "partner" ? "partner" : "contributor", body })));
 
 marketplaceRoutes.get("/staff/versions/:id", async (c) => {
   const versionId = id(c.req.param("id"));

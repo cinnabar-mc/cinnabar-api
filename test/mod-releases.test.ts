@@ -1,7 +1,7 @@
 import { env, exports } from "cloudflare:workers";
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
-import { hub } from "./helpers";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { hub, setDiscordWebhook } from "./helpers";
 import type { ModRelease, ModUpdateQuery } from "../src/mod-releases";
 import { listingKey } from "../src/marketplace/snapshots";
 import { OFFICIAL_POLICY, OFFICIAL_SLUG } from "../src/marketplace/official";
@@ -169,6 +169,16 @@ describe("revision-aware mod releases", () => {
     const bytes = await exports.default.fetch(`https://api.test/v1/mods/assets/${HASH}`);
     expect(bytes.status).toBe(200);
     expect(new Uint8Array(await bytes.arrayBuffer())).toEqual(BYTES);
+  });
+
+  it("announces each official version once, even when CI retries", async () => {
+    await setDiscordWebhook("https://discord.test/webhook");
+    const send = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 204 }));
+    for (const version of ["1.0.0", "1.0.0", "1.1.0"]) expect((await publish(release(version))).ok).toBe(true);
+    const titles = send.mock.calls.map(([, init]) => (JSON.parse(String(init!.body)) as { embeds: { title: string }[] }).embeds[0]!.title);
+    send.mockRestore();
+    await setDiscordWebhook(undefined);
+    expect(titles).toEqual(["Cinnabar Official Mod", "Cinnabar Official Mod 1.1.0"]);
   });
 
   it("leaves the native release hook for native notifications only", async () => {

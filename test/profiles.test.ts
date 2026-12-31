@@ -618,18 +618,23 @@ describe("badges", () => {
     const staff = await account({ role: "admin" });
     await game(xuid);
     expect((await staff.post("/staff/roles", { action: "grant", gamertag: "Secret Gamertag", reason: "Badge test" })).status).toBe(200);
+    expect((await staff.post("/staff/roles", { kind: "partner", action: "grant", gamertag: "Secret Gamertag", reason: "Badge test" })).status).toBe(200);
     await sql("UPDATE accounts SET role = 'admin' WHERE id = ?", player.id);
     // An unpublished listing earns nothing.
     await sql("INSERT INTO mod_listings (slug, creator, name, summary, description, source, created_at) VALUES ('badge-mod', ?, '', '', '', '', 0)", player.id);
-    expect(await badges()).toEqual(["developer", "contributor", "early_adopter"]);
+    expect(await badges()).toEqual(["developer", "contributor", "partner", "early_adopter"]);
     await sql(`INSERT INTO mod_versions (id, slug, version, sha256, bytes, grants, reach, status, submitted_at, signature, statement)
       VALUES (77001, 'badge-mod', '1.0.0', 'x', 1, '{}', 0, 'approved', 0, 's', 's')`);
     await sql("INSERT INTO mod_pipeline (version_id, metadata, job_id, publish_mode) VALUES (77001, '{}', 'badge', 'manual')");
-    expect(await badges()).toEqual(["developer", "contributor", "verified_creator", "early_adopter"]);
+    expect(await badges()).toEqual(["developer", "contributor", "partner", "verified_creator", "early_adopter"]);
     await sql("UPDATE mod_versions SET pulled = 1 WHERE id = 77001");
     const [membership] = await sql<{ id: number }>("SELECT id FROM contributors WHERE xuid = ?", xuid);
     expect((await staff.post("/staff/roles", { action: "revoke", id: membership!.id, reason: "Badge test" })).status).toBe(200);
     await sql("UPDATE accounts SET role = 'player' WHERE id = ?", player.id);
+    expect(await badges()).toEqual(["partner", "early_adopter"]);
+    expect(publicProfile.validate(await (await publicRead("Badged")).json()).errors).toEqual([]);
+    const [partner] = await sql<{ id: number }>("SELECT id FROM partners WHERE xuid = ?", xuid);
+    expect((await staff.post("/staff/roles", { kind: "partner", action: "revoke", id: partner!.id, reason: "Badge test" })).status).toBe(200);
     expect(await badges()).toEqual(["early_adopter"]);
   });
 });
@@ -638,6 +643,22 @@ describe("profile skins", () => {
   const frame = (bytes: Uint8Array, slim = true) => ({ type: "profile_skin", png_base64: btoa(String.fromCharCode(...bytes)), slim });
   const editorSkin = validatorFor("ProfileEditorSkin");
   const remove = "/me/profile/skin/delete";
+
+  it("adds skin storage to the deployed Partner schema without losing memberships", async () => {
+    await runInDurableObject(env.HUB.getByName("profile-skins-upgrade"), (_, state) => {
+      const storage = state.storage.sql;
+      const xuid = "2535400000071009";
+      storage.exec("DROP TABLE IF EXISTS profile_skins");
+      storage.exec("DELETE FROM market_schema WHERE version >= 20");
+      storage.exec("INSERT INTO partners (xuid, gamertag) VALUES (?, 'Sample Partner')", xuid);
+
+      new MarketplaceStore(storage, new Set());
+      expect(storage.exec("SELECT xuid FROM partners").toArray()).toEqual([{ xuid }]);
+      expect(storage.exec("SELECT version FROM market_schema WHERE version >= 19 ORDER BY version").toArray())
+        .toEqual([{ version: 19 }, { version: 20 }]);
+      expect(storage.exec("SELECT sha256 FROM profile_skins").toArray()).toEqual([]);
+    });
+  });
 
   it("stores each supported size, including the HTTP byte limit, and replaces the private preview", async () => {
     const player = await account();
@@ -1031,8 +1052,10 @@ describe("player list lookups", () => {
     const client = await game(xuid, true, "Findable Signed");
     const staff = await account({ role: "admin" });
     expect((await staff.post("/staff/roles", { action: "grant", gamertag: "Findable Signed", reason: "Lookup test" })).status).toBe(200);
+    expect((await staff.post("/staff/roles", { kind: "partner", action: "grant", gamertag: "Findable Signed", reason: "Lookup test" })).status).toBe(200);
     await game(quiet);
-    const found = { type: "lookup_result", id: 1, cinnabar: [xuid, quiet], cinnabar_uuids: [uuid], contributors: [xuid, uuid] };
+    const found = { type: "lookup_result", id: 1, cinnabar: [xuid, quiet], cinnabar_uuids: [uuid], contributors: [xuid, uuid], partners: [xuid, uuid] };
+    expect(validatorFor("LookupResult").validate(found).errors).toEqual([]);
     expect(await lookup()).toEqual({ ...found, profiles: [{ id: xuid, handle: "Findable" }, { id: uuid, handle: "Findable" }] });
     await player.save({ visible: ["badges"] });
     expect(await lookup()).toEqual(found);
@@ -1051,6 +1074,7 @@ describe("player list lookups", () => {
     const watcher = await game("2535400000071305");
     const staff = await account({ role: "admin" });
     expect((await staff.post("/staff/roles", { action: "grant", gamertag: "Departed Signed", reason: "Retained lookup test" })).status).toBe(200);
+    expect((await staff.post("/staff/roles", { kind: "partner", action: "grant", gamertag: "Departed Signed", reason: "Retained lookup test" })).status).toBe(200);
     expect((await player.save()).status).toBe(200);
     const uuid = await identityUuid(xuid);
     const lookup = async () => {
@@ -1059,7 +1083,7 @@ describe("player list lookups", () => {
     };
     client.close();
     await client.closed;
-    const found = { type: "lookup_result", id: 1, cinnabar: [xuid], cinnabar_uuids: [uuid], contributors: [xuid, uuid] };
+    const found = { type: "lookup_result", id: 1, cinnabar: [xuid], cinnabar_uuids: [uuid], contributors: [xuid, uuid], partners: [xuid, uuid] };
     const linked = { ...found, profiles: [{ id: xuid, handle: "Departed" }, { id: uuid, handle: "Departed" }] };
     expect(await lookup()).toEqual(linked);
     const suspend = async (suspended: boolean) =>
