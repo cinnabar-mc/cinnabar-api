@@ -62,8 +62,8 @@ share a limit of 20 edits per account per ten minutes. Players can try five user
 ## Skins
 
 Upload a still PNG of 64×64, 64×32 or 128×128 pixels, up to 64 KiB. Set `slim` to `true` or `1` for slim arms.
-Use `false`, `0` or omit it for classic arms. Invalid input returns 400 and oversized uploads return 413. An interrupted
-or superseded upload returns 409 and can be retried.
+Use `false`, `0` or omit it for classic arms. Invalid input returns 400 and oversized uploads return 413. A completed
+object write returns 409 if a newer upload or removal superseded its admission.
 Suspended players can remove their skin.
 
 The editor returns `skin: null` or a `ProfileEditorSkin` with a private `url`, `slim` and `source` (`upload` or `client`).
@@ -78,7 +78,7 @@ Ineligible, unchanged and rate-limited updates are silent.
 
 A website upload takes priority until removed. Hiding the character section or unlinking Xbox clears a synced skin
 and keeps a website upload. Removing a skin or deleting the profile removes the account's reference. Shared PNG
-bytes remain in object storage after removal.
+bytes can remain in object storage after removal or after an upload is superseded before it can update the profile.
 
 ## Badges
 
