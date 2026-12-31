@@ -3,6 +3,7 @@ import { UniqueUsers } from "./unique-users";
 import { catalog, admitLoadout } from "./cosmetics";
 import { loadCatalog, type Catalog } from "./catalog-store";
 import { ModReleases, type ModRelease, type ModUpdateQuery } from "./mod-releases";
+import { announcementMessage, postAnnouncement } from "./marketplace/announcements";
 import { readComponent } from "./marketplace/component";
 import { storeComponentIcon } from "./marketplace/uploads";
 import { modAssetKey, MAX_MOD_ASSET_BYTES } from "./mod-assets";
@@ -330,8 +331,11 @@ export class Hub extends DurableObject<Env> {
     if (hash !== artifact.sha256) return false;
     // A retry was validated when it was committed; the client may have retired one of its permissions since.
     const id = this.market.committedOfficial(release) ?? await this.commitOfficial(release, bytes);
-    if (id === null || !(this.market.officialSigned(id) || await this.publishMod(id) || this.market.officialSigned(id))) return false;
+    if (id === null) return false;
+    const published = !this.market.officialSigned(id) && await this.publishMod(id);
+    if (!published && !this.market.officialSigned(id)) return false;
     await this.marketSnapshots.publish("refresh");
+    if (published) this.announce(id, "published");
     return true;
   }
 
@@ -850,6 +854,8 @@ export class Hub extends DurableObject<Env> {
       const reason = call.op === "pull" ? "pull" : result.approved !== undefined ? "refresh" : "edit";
       try { await this.marketSnapshots.publish(reason); }
       catch { return { status: 503, body: { error: "Saved. Publication is pending and will retry automatically." } }; }
+      if (result.approved !== undefined) this.announce(result.approved, "published");
+      else if (call.op === "pull") this.announce(call.id, "pulled");
     }
     return { status: result.status, body: result.body };
   }
@@ -923,8 +929,17 @@ export class Hub extends DurableObject<Env> {
 
   /** Recover committed decisions and renew signed revocations even on an idle marketplace. */
   async recoverModPublications(): Promise<void> {
-    for (const id of this.market.pendingPublications(Date.now())) await this.publishMod(id);
+    const published: number[] = [];
+    for (const id of this.market.pendingPublications(Date.now())) if (await this.publishMod(id)) published.push(id);
     await this.marketSnapshots.publish("refresh");
+    for (const id of published) this.announce(id, "published");
+  }
+
+  /** Tells Discord about a version just published or pulled. Sent once; a failed post is simply missed. */
+  private announce(id: number, event: "published" | "pulled"): void {
+    const { MARKETPLACE_DISCORD_WEBHOOK: webhook, MARKETPLACE_ORIGIN: site, MOD_DOWNLOAD_BASE_URL: api } = this.env;
+    const announcement = webhook && site ? this.market.announcement(id, event) : null;
+    if (announcement) this.ctx.waitUntil(postAnnouncement(webhook!, announcementMessage(announcement, site!, api)));
   }
 
   /** Reads paid ownership from the durable database, including after hibernation. */

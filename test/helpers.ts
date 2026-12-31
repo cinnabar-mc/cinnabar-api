@@ -1,3 +1,4 @@
+import { runInDurableObject } from "cloudflare:test";
 import { Validator, type Schema } from "@cfworker/json-schema";
 import { SignJWT, exportJWK, generateKeyPair, type CryptoKey as JoseKey } from "jose";
 import { env, exports } from "cloudflare:workers";
@@ -44,6 +45,11 @@ export function installFakeIssuer(): void {
     }
     return realFetch(input, init);
   });
+}
+
+/** Sets the Discord webhook the Hub announces mods to; the test config has none, so other tests post nothing. */
+export async function setDiscordWebhook(url: string | undefined): Promise<void> {
+  await runInDurableObject(hub(), (instance) => { (instance as unknown as { env: Env }).env.MARKETPLACE_DISCORD_WEBHOOK = url; });
 }
 
 export interface ClientKey {

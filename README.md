@@ -511,6 +511,7 @@ It likewise copies the `production` environment's `RELEASE_HOOK_SECRET`; keep th
 `cinnabar-mc/cinnabar` `release` environment's `CINNABAR_API_RELEASE_HOOK_SECRET`.
 `RELEASE_PROOF_KEY` is copied the same way when it is configured; keep the same value in `cinnabar-mc/cinnabar`'s
 `CINNABAR_RELEASE_PROOF_KEY`. Replacing it makes every build released before unverified.
+`MARKETPLACE_DISCORD_WEBHOOK` is optional too; see [Discord announcements](docs/marketplace.md#discord-announcements).
 A manual deploy runs the Worker deployment after configuring secrets:
 
 ```sh

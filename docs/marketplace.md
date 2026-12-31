@@ -302,6 +302,14 @@ Marketplace schema migration 6 adds nullable `mod_versions.api_revision` and the
 `mod_versions_updates (slug, api_revision)` index without backfilling compatibility;
 legacy versions with no stored revision never match update queries.
 
+## Discord announcements
+
+With the `MARKETPLACE_DISCORD_WEBHOOK` secret set, the API posts an embed for each new mod, each new version (including
+the Official Mod's) and each pulled version, once the public snapshots are written. It sends one request and doesn't retry.
+
+Submissions, rejections, change requests, reports and reviewers are never posted, and nothing is posted for a hidden listing or a
+suspended creator. A pull shows the reason staff gave. Creator text is escaped, so it can't link, mention or format, apart from bullet lists in release notes.
+
 ## Official Mod publication and shipped clients
 
 The reserved slug `cinnabar-mod` belongs to `system:official`, a system identity
