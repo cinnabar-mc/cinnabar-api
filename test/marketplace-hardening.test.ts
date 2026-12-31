@@ -235,14 +235,16 @@ describe("query plans and publication recovery", () => {
   it("answers profile requests from indexes, in order, without sorting", async () => {
     const session = await sha256Base64Url("plan-session");
     await market({ op: "signin", identity: { provider: "google", subject: OWNER, email: `${OWNER}@test.invalid`, email_verified: true }, newSession: session, newCsrf: "csrf" });
-    await sql(storage => {
+    await runInDurableObject(hub(), (_, state) => {
+      const storage = state.storage.sql;
       const queries: [string, SqlStorageValue[]][] = [];
       const recording = { exec: (query: string, ...bindings: SqlStorageValue[]) => {
         queries.push([query, bindings]);
         return storage.exec(query, ...bindings);
       } } as unknown as SqlStorage;
       const store = new MarketplaceStore(recording, OWNERS);
-      const profiles = new ProfileStore(recording, store, { owned: () => new Set(), admit: () => ({}), wearable: () => [], wearing: () => null }, true);
+      const profiles = new ProfileStore({ sql: recording, kv: state.storage.kv }, store,
+        { owned: () => new Set(), admit: () => ({}), wearable: () => [], wearing: () => null }, true);
       queries.length = 0;
       expect(profiles.read("NobodyAtAll").status).toBe(404);
       for (const after of [undefined, "open.5.5.5", "resolved.5.5.5"]) expect(profiles.reports({ session }, after, Date.now()).status).toBe(200);
@@ -428,7 +430,7 @@ describe("migration 18", () => {
       const queued = storage.exec("SELECT * FROM mod_snapshots").toArray();
 
       const store = migrated(state);
-      const profiles = new ProfileStore(storage, store, { owned: () => new Set(), admit: () => ({}), wearable: () => [], wearing: () => null }, false);
+      const profiles = new ProfileStore(state.storage, store, { owned: () => new Set(), admit: () => ({}), wearable: () => [], wearing: () => null }, false);
       const player = { session: "p", csrf: "c" }, owner = { session: "o", csrf: "c" };
       expect(storage.exec("SELECT * FROM mod_attribution_pending").toArray()).toEqual([]);
       expect(storage.exec("SELECT * FROM mod_snapshots").toArray()).toEqual(queued);
@@ -475,7 +477,7 @@ describe("migration 18", () => {
   it("keeps staff notes from the player when the previous release reads or writes a hide", async () => {
     await isolated("migration-18-notes", async state => {
       await state.storage.deleteAll();
-      const storage = state.storage.sql, store = migrated(state), now = Date.now(), profiles = new ProfileStore(storage, store, wardrobe, false);
+      const storage = state.storage.sql, store = migrated(state), now = Date.now(), profiles = new ProfileStore(state.storage, store, wardrobe, false);
       storage.exec("INSERT INTO accounts (id, username, email, email_verified, created_at) VALUES ('p', 'Hidden', '', 0, 1), ('o', 'Boss', ?, 1, 1)", `${OWNER}@test.invalid`);
       storage.exec("INSERT INTO web_sessions (id_hash, account_id, csrf, created_at) VALUES ('p', 'p', 'c', ?), ('o', 'o', 'c', ?)", now, now);
       const hide = (player_reason?: string) => expect(profiles.hide({ session: "o", csrf: "c" }, { id: "p", hidden: true, reason: "Reported by Watchful", player_reason }, now).status).toBe(200);

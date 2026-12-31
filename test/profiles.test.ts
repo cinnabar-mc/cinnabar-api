@@ -1,5 +1,6 @@
-import { runInDurableObject } from "cloudflare:test";
+import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
+import { deflateSync } from "node:zlib";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import schema from "../schema/v1.json";
 import catalog from "../src/catalog.json";
@@ -10,7 +11,7 @@ import { CATALOGUE_KEY, listingKey, MarketplaceSnapshots } from "../src/marketpl
 import { MarketplaceStore } from "../src/marketplace/store";
 import { sha256 } from "../src/marketplace/uploads";
 import { BADGES, MAX_SKIN_BYTES, MAX_WS_SKIN_BASE64, MAX_WS_SKIN_BYTES, SECTIONS } from "../src/profiles/policy";
-import { ProfileStore } from "../src/profiles/store";
+import { ProfileStore, type ProfileResult } from "../src/profiles/store";
 import { MAX_FRAME_BYTES, validatorFor } from "../src/protocol";
 import { pngChunk, pngIcon } from "./component-fixtures";
 import { hub, installFakeIssuer, login, type Client } from "./helpers";
@@ -99,7 +100,7 @@ describe("publishing", () => {
       const storage = state.storage.sql;
       const market = new MarketplaceStore(storage, new Set());
       const wardrobe = { owned: vi.fn(() => new Set<string>()), admit: vi.fn(() => ({})), wearable: vi.fn(() => []), wearing: vi.fn(() => ({})) };
-      const profiles = new ProfileStore(storage, market, wardrobe, true);
+      const profiles = new ProfileStore(state.storage, market, wardrobe, true);
       const now = Date.now();
       const before = profiles.read("DefaultPlayer");
       expect(before).toEqual({ status: 200, body: { id: player.id, handle: "DefaultPlayer", bio: "",
@@ -306,7 +307,7 @@ describe("publishing", () => {
     await runInDurableObject(hub(), (_, state) => {
       const storage = state.storage.sql, now = Date.now();
       const wardrobe = { owned: () => new Set<string>(), admit: () => ({}), wearable: () => [], wearing: () => null };
-      const profiles = new ProfileStore(storage, new MarketplaceStore(storage, new Set()), wardrobe, true);
+      const profiles = new ProfileStore(state.storage, new MarketplaceStore(storage, new Set()), wardrobe, true);
       const mine = () => profiles.mine(player.caller, now).body as Mine;
       expect(mine()).toMatchObject({ saved: false, profile: { published: true, visible: [] }, public: { handle: "BenchedDefault" } });
       for (const [apply, lift] of [
@@ -644,6 +645,12 @@ describe("profile skins", () => {
   const editorSkin = validatorFor("ProfileEditorSkin");
   const remove = "/me/profile/skin/delete";
 
+  /** Builds a 64x64 grayscale image with controlled, CRC-correct IDAT chunks. */
+  const withImageData = (...data: Uint8Array[]) => {
+    const png = pngIcon(64, 64);
+    return new Uint8Array([...png.subarray(0, 33), ...data.flatMap(chunk => [...pngChunk("IDAT", chunk)]), ...png.subarray(-12)]);
+  };
+
   it("adds skin storage to the deployed Partner schema without losing memberships", async () => {
     await runInDurableObject(env.HUB.getByName("profile-skins-upgrade"), (_, state) => {
       const storage = state.storage.sql;
@@ -695,6 +702,92 @@ describe("profile skins", () => {
     expect((await player.upload(png, "", { "Content-Type": "image/jpeg" })).status).toBe(400);
     expect((await player.mine()).skin).toBeNull();
     expect(await versions()).toEqual(before);
+  });
+
+  it("rejects invalid PNG pixels on both upload paths before replacing a skin", async () => {
+    const xuid = "2535400000071407", player = await account({ handle: "SkinPixels", xuid }), client = await game(xuid);
+    await player.save();
+    const png = pngIcon(64, 64, 29), hash = await sha256(png);
+    client.send(frame(png, false));
+    await vi.waitFor(async () => expect((await player.mine()).skin).toEqual({
+      url: "/v1/me/profile/skin/" + hash, slim: false, source: "client",
+    }));
+    const invalidFilter = new Uint8Array(65 * 64);
+    invalidFilter[65] = 5;
+    const complete = deflateSync(new Uint8Array(65 * 64));
+    const corruptChecksum = Uint8Array.from(complete);
+    corruptChecksum[corruptChecksum.length - 1] = corruptChecksum[corruptChecksum.length - 1]! ^ 1;
+    const invalid = [new Uint8Array(0), deflateSync(new Uint8Array(65)), deflateSync(new Uint8Array(65 * 64 + 1)),
+      deflateSync(invalidFilter), complete.subarray(0, -1), corruptChecksum];
+    const retained = await player.mine();
+    for (const pixels of invalid) {
+      const bytes = withImageData(pixels);
+      expect((await player.upload(bytes)).status).toBe(400);
+      client.send(frame(bytes));
+      expect(await client.next()).toEqual({ type: "error", code: "invalid_skin" });
+      expect(await env.MOD_FILES.head("skins/" + await sha256(bytes))).toBeNull();
+      expect(await player.mine()).toEqual(retained);
+    }
+    const split = withImageData(complete.subarray(0, 3), complete.subarray(3));
+    expect((await player.upload(split)).status).toBe(200);
+    for (const pixels of invalid) expect((await player.upload(withImageData(pixels))).status).toBe(400);
+    const splitHash = await sha256(split);
+    expect((await player.mine()).skin).toEqual({ url: "/v1/me/profile/skin/" + splitHash, slim: false, source: "upload" });
+    expect(new Uint8Array(await (await player.get("/me/profile/skin/" + splitHash)).arrayBuffer())).toEqual(split);
+    expect(new Uint8Array(await (await publicRead("skins/" + splitHash)).arrayBuffer())).toEqual(split);
+  });
+
+  it("accepts a packed interlaced skin", async () => {
+    const png = pngIcon(64, 64), header = png.slice(16, 29);
+    header[8] = 1;
+    header[12] = 1;
+    // Adam7 pass sizes for a 64×64 one-bit grayscale image, including the filter bytes.
+    const scanlines = new Uint8Array(16 + 16 + 24 + 48 + 80 + 160 + 288);
+    const bytes = new Uint8Array([...png.subarray(0, 8), ...pngChunk("IHDR", header),
+      ...pngChunk("IDAT", deflateSync(scanlines)), ...png.subarray(-12)]);
+    expect((await (await account()).upload(bytes)).status).toBe(200);
+  });
+
+  it("keeps HTTP upload admission across a Hub restart", async () => {
+    const player = await account();
+    const initial = pngIcon(64, 64, 81), next = pngIcon(64, 64, 82);
+    expect((await player.upload(initial)).status).toBe(200);
+    const realPut = env.MOD_FILES.put.bind(env.MOD_FILES);
+    const writes = vi.spyOn(env.MOD_FILES, "put")
+      .mockImplementationOnce(async (...args) => {
+        const stored = await realPut(...args);
+        await evictDurableObject(hub());
+        return stored;
+      });
+    try {
+      const response = await player.upload(next, "?slim=true");
+      expect(response.status).toBe(200);
+      expect(writes).toHaveBeenCalledOnce();
+      const url = "/v1/me/profile/skin/" + await sha256(next);
+      expect((await response.json() as Mine).skin).toEqual({ url, slim: true, source: "upload" });
+      expect(new Uint8Array(await (await player.get(url.slice(3))).arrayBuffer())).toEqual(next);
+    } finally {
+      writes.mockRestore();
+    }
+  });
+
+  it("cannot consume a newer upload admission with a token from before a Hub restart", async () => {
+    const player = await account();
+    await evictDurableObject(hub());
+    const admit = async () => {
+      const response: ProfileResult = await hub().profile({ ...player.caller, op: "skin", edit: "admit" });
+      expect(response.status).toBe(200);
+      return (response.body as { token: string }).token;
+    };
+    const complete = (token: string, sha256: string): Promise<ProfileResult> =>
+      hub().profile({ ...player.caller, op: "skin", edit: { token, sha256, slim: false } });
+    const older = await admit();
+    await evictDurableObject(hub());
+    const newer = await admit();
+    expect((await complete(older, "a".repeat(64))).body).toMatchObject({ skin: null });
+    expect((await complete(newer, "b".repeat(64))).body).toMatchObject({
+      skin: { url: "/v1/me/profile/skin/" + "b".repeat(64), slim: false, source: "upload" },
+    });
   });
 
   it("charges authenticated writers before R2 and permits suspended owners to delete", async () => {
@@ -806,18 +899,19 @@ describe("profile skins", () => {
     await player.save();
     await runInDurableObject(hub(), async (_, state) => {
       const storage = state.storage.sql, market = new MarketplaceStore(storage, new Set());
-      const profiles = new ProfileStore(storage, market, {
+      const profiles = new ProfileStore(state.storage, market, {
         owned: () => new Set(), admit: () => ({}), wearable: () => [], wearing: () => null,
       }, false);
       const now = Date.now(), sha256Hex = "a".repeat(64);
+      const sender = { socket: new WebSocketPair()[0], visible: () => true };
       for (const mode of ["delete", "upload"] as const) {
-        await profiles.syncSkin(player.id, xuid, "b".repeat(64), true, now, async () => {
+        await profiles.syncSkin(player.id, xuid, "b".repeat(64), true, now, sender, async () => {
           if (mode === "delete") {
             expect(profiles.editSkin(player.caller, "delete", now).status).toBe(200);
           } else {
             const admitted = profiles.editSkin(player.caller, "admit", now);
             expect(admitted.status).toBe(200);
-            const { token } = admitted.body as { token: number };
+            const { token } = admitted.body as { token: string };
             expect(profiles.editSkin(player.caller, { sha256: sha256Hex, slim: false, token }, now).status).toBe(200);
           }
           return true;
@@ -828,16 +922,16 @@ describe("profile skins", () => {
       // Deleting while an HTTP upload is in flight discards the stale upload instead of resurrecting it.
       const admitted = profiles.editSkin(player.caller, "admit", now);
       expect(admitted.status).toBe(200);
-      const { token } = admitted.body as { token: number };
+      const { token } = admitted.body as { token: string };
       expect(profiles.editSkin(player.caller, "delete", now).status).toBe(200);
       expect(profiles.editSkin(player.caller, { sha256: "c".repeat(64), slim: true, token }, now).status).toBe(200);
       expect((profiles.mine(player.caller, now).body as Mine).skin).toBeNull();
       // Client sync or Xbox unlink during an in-flight HTTP upload never discards the manual upload.
       const admitted2 = profiles.editSkin(player.caller, "admit", now);
       expect(admitted2.status).toBe(200);
-      const { token: token2 } = admitted2.body as { token: number };
+      const { token: token2 } = admitted2.body as { token: string };
       profiles.clearOutfit(player.id);
-      await profiles.syncSkin(player.id, xuid, "d".repeat(64), false, now, async () => true);
+      await profiles.syncSkin(player.id, xuid, "d".repeat(64), false, now, sender, async () => true);
       expect(profiles.editSkin(player.caller, { sha256: "e".repeat(64), slim: false, token: token2 }, now).status).toBe(200);
       expect((profiles.mine(player.caller, now).body as Mine).skin).toEqual({
         url: "/v1/me/profile/skin/" + "e".repeat(64), slim: false, source: "upload",
@@ -868,6 +962,47 @@ describe("profile skins", () => {
     await send(true);
     expect((await player.post("/me/xbox/unlink")).status).toBe(204);
     expect((await player.mine()).skin).toBeNull();
+  });
+
+  it.each(["hide", "disconnect"])("shares a pending skin with a second visible socket when the first must %s", async mode => {
+    const xuid = mode === "hide" ? "2535400000071408" : "2535400000071410";
+    const player = await account({ handle: mode === "hide" ? "SecondSkin" : "OtherSkin", xuid });
+    await player.save();
+    await game(xuid);
+    await game(xuid);
+    const bytes = pngIcon(64, 64, 52), message = JSON.stringify(frame(bytes));
+    const edits = () => sql("SELECT at FROM profile_edits WHERE account_id = ?", player.id);
+    const before = await edits();
+    await runInDurableObject(hub(), async (instance, state) => {
+      const senders = state.getWebSockets().filter(ws => ws.deserializeAttachment().xuid === xuid);
+      expect(senders).toHaveLength(2);
+      const [first, second] = senders as [WebSocket, WebSocket];
+      const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+      const bucket = (instance as unknown as { env: Env }).env.MOD_FILES;
+      const put = bucket.put.bind(bucket);
+      const writes = vi.spyOn(bucket, "put")
+        .mockImplementationOnce(async (...args) => { started.resolve(); await release.promise; return put(...args); });
+      const sync = vi.spyOn(ProfileStore.prototype, "syncSkin");
+      const pending = instance.webSocketMessage(first, message);
+      let duplicate: Promise<void> | undefined;
+      try {
+        await Promise.race([started.promise, pending.then(() => { throw new Error("Sync finished before its R2 write paused."); })]);
+        duplicate = instance.webSocketMessage(second, message);
+        await vi.waitFor(() => expect(sync).toHaveBeenCalledTimes(2));
+        if (mode === "hide") await instance.webSocketMessage(first, JSON.stringify({ type: "visibility", visible: false }));
+        else await instance.webSocketClose(first, 1000, "");
+        release.resolve();
+        await Promise.all([pending, duplicate]);
+        expect(writes).toHaveBeenCalledOnce();
+      } finally {
+        release.resolve();
+        await Promise.allSettled(duplicate ? [pending, duplicate] : [pending]);
+        sync.mockRestore();
+        writes.mockRestore();
+      }
+    });
+    expect(await edits()).toHaveLength(before.length + 1);
+    expect((await player.mine()).skin).toEqual({ url: "/v1/me/profile/skin/" + await sha256(bytes), slim: true, source: "client" });
   });
 
   it("silently ignores ineligible clients and preserves manual uploads through Xbox unlink", async () => {

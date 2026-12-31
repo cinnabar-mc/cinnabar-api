@@ -140,7 +140,7 @@ export class Hub extends DurableObject<Env> {
       new Set((env.OWNER_EMAILS ?? "").split(",").map(email => email.trim().toLowerCase()).filter(Boolean))));
     // Only a real boolean opts everyone in; the string "false" is truthy.
     const publicByDefault = env.PUBLIC_PROFILES_BY_DEFAULT === true;
-    this.profiles = new ProfileStore(ctx.storage.sql, this.market, {
+    this.profiles = new ProfileStore(ctx.storage, this.market, {
       owned: xuid => xuid ? this.ownedCosmeticIds(xuid) : new Set(),
       // Slot by slot, so losing one item doesn't undress the rest.
       admit: (owned, slots) => Object.assign({}, ...Object.entries(slots).map(([slot, item]) =>
@@ -642,21 +642,20 @@ export class Hub extends DurableObject<Env> {
     if (!state.visible) return;
     const target = this.profiles.skinTarget(state.xuid);
     if (!target) return;
-    const bytes = msg && clientSkin(msg.png_base64);
+    const bytes = msg && await clientSkin(msg.png_base64);
     if (!bytes) return send(ws, { type: "error", code: "invalid_skin" });
     const hash = await sha256(bytes);
     const visible = () => {
       const current = this.sessions.get(ws);
-      return current?.stage === "ready" && current.visible;
+      return ws.readyState === WebSocket.OPEN && current?.stage === "ready" && current.xuid === state.xuid && current.visible;
     };
-    if (!visible()) return;
-    await this.profiles.syncSkin(target.id, state.xuid, hash, msg.slim, Date.now(), async () => {
+    await this.profiles.syncSkin(target.id, state.xuid, hash, msg.slim, Date.now(), { socket: ws, visible }, async () => {
       try {
         await this.env.MOD_FILES.put(`skins/${hash}`, bytes, { httpMetadata: { contentType: "image/png" } });
       } catch {
         return false;
       }
-      return visible();
+      return true;
     });
   }
 

@@ -11,7 +11,11 @@ const REPORT_PAGE = 200;
 type Slots = Record<string, string | null>;
 type Owned = ReadonlySet<string>;
 type SkinRow = { sha256: string; slim: number; source_xuid: string | null };
-type SkinEdit = "admit" | "delete" | { sha256: string; slim: boolean; token: number };
+type SkinEdit = "admit" | "delete" | { sha256: string; slim: boolean; token: string };
+type SkinSender = { socket: WebSocket; visible: () => boolean };
+
+/** Durable admission for the latest in-flight upload, independently of the selected skin. */
+const skinUploadKey = (id: string) => `profile_skin_upload:${id}`;
 
 /** What the Hub knows about an account's cosmetics. A null XUID is an account with no linked Xbox. */
 export interface Wardrobe {
@@ -50,13 +54,13 @@ export class ProfileStore {
   /** Handles linked from in-game player lists by XUID, kept until a profile or identity changes so lookups read no storage. */
   private listed?: { identities: number; handles: Map<string, string> };
   /** A later edit or unlink invalidates a client write while its object is in flight. */
-  private readonly syncing = new Map<string, { hash: string; slim: boolean }>();
-  /** A delete or newer upload invalidates an HTTP skin write while its object is in flight. */
-  private readonly uploads = new Map<string, number>();
-  private uploadSeq = 0;
+  private readonly syncing = new Map<string, { hash: string; slim: boolean; senders: Map<WebSocket, () => boolean> }>();
+  private readonly sql: SqlStorage;
 
-  constructor(private readonly sql: SqlStorage, private readonly market: MarketplaceStore, private readonly wardrobe: Wardrobe,
-    private readonly publicByDefault: boolean) {}
+  constructor(private readonly storage: Pick<DurableObjectStorage, "sql" | "kv">, private readonly market: MarketplaceStore, private readonly wardrobe: Wardrobe,
+    private readonly publicByDefault: boolean) {
+    this.sql = storage.sql;
+  }
 
   private row(accountId: string): ProfileRow | undefined {
     return this.sql.exec<ProfileRow>("SELECT * FROM profiles WHERE account_id = ?", accountId).toArray()[0];
@@ -200,7 +204,6 @@ export class ProfileStore {
   /** Points the profile at a successfully stored object, retaining the source for unlink and manual priority. */
   private recordSkin(id: string, hash: string, slim: boolean, xuid: string | null, now: number): void {
     this.syncing.delete(id);
-    if (xuid === null) this.uploads.delete(id);
     this.sql.exec("INSERT OR REPLACE INTO profile_skins (account_id, sha256, slim, source_xuid, updated_at) VALUES (?, ?, ?, ?, ?)",
       id, hash, Number(slim), xuid, now);
   }
@@ -208,7 +211,7 @@ export class ProfileStore {
   /** Forgets the account's reference without deleting bytes another profile may use. */
   private deleteSkin(id: string): void {
     this.syncing.delete(id);
-    this.uploads.delete(id);
+    this.storage.kv.delete(skinUploadKey(id));
     this.sql.exec("DELETE FROM profile_skins WHERE account_id = ?", id);
   }
 
@@ -220,13 +223,16 @@ export class ProfileStore {
     if (suspended && edit !== "delete") return SUSPENDED;
     if (typeof edit === "string" && !this.admitEdit(id, now)) return TOO_MANY_EDITS;
     if (edit === "admit") {
-      const token = ++this.uploadSeq;
+      const token = crypto.randomUUID();
       this.syncing.delete(id);
-      this.uploads.set(id, token);
+      this.storage.kv.put(skinUploadKey(id), token);
       return ok({ token });
     }
     if (edit === "delete") this.deleteSkin(id);
-    else if (this.uploads.get(id) === edit.token) this.recordSkin(id, edit.sha256, edit.slim, null, now);
+    else if (this.storage.kv.get(skinUploadKey(id)) === edit.token) {
+      this.recordSkin(id, edit.sha256, edit.slim, null, now);
+      this.storage.kv.delete(skinUploadKey(id));
+    }
     return this.mine(caller, now);
   }
 
@@ -239,19 +245,25 @@ export class ProfileStore {
     return row && sections(row).has("character") ? row : null;
   }
 
-  /** Deduplicate before charging an edit and recheck consent after the asynchronous object write. */
-  async syncSkin(id: string, xuid: string, hash: string, slim: boolean, now: number, put: () => Promise<boolean>): Promise<void> {
+  /** Share one storage write per pending skin and require a submitting socket to still be visible when it completes. */
+  async syncSkin(id: string, xuid: string, hash: string, slim: boolean, now: number, sender: SkinSender,
+    put: () => Promise<boolean>): Promise<void> {
     const target = this.skinTarget(xuid), pending = this.syncing.get(id);
-    if (target?.id !== id || (pending?.hash === hash && pending.slim === slim)) return;
+    if (target?.id !== id || !sender.visible()) return;
+    if (pending?.hash === hash && pending.slim === slim) {
+      pending.senders.set(sender.socket, sender.visible);
+      return;
+    }
     if (target.sha256 === hash && !!target.slim === slim) {
       this.syncing.delete(id);
       return;
     }
     if (!this.admitEdit(id, now, Math.floor(MAX_EDITS / 2))) return;
-    const update = { hash, slim };
+    const update = { hash, slim, senders: new Map([[sender.socket, sender.visible]]) };
     this.syncing.set(id, update);
     try {
-      if (await put() && this.syncing.get(id) === update && this.skinTarget(xuid)?.id === id) {
+      if (await put() && this.syncing.get(id) === update && this.skinTarget(xuid)?.id === id
+        && [...update.senders.values()].some(visible => visible())) {
         this.recordSkin(id, hash, slim, xuid, now);
       }
     } finally {
