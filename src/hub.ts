@@ -5,10 +5,10 @@ import { loadCatalog, type Catalog } from "./catalog-store";
 import { ModReleases, type ModRelease, type ModUpdateQuery } from "./mod-releases";
 import { announcementMessage, postAnnouncement } from "./marketplace/announcements";
 import { readComponent } from "./marketplace/component";
-import { storeComponentIcon } from "./marketplace/uploads";
+import { sha256, storeComponentIcon } from "./marketplace/uploads";
 import { modAssetKey, MAX_MOD_ASSET_BYTES } from "./mod-assets";
 import { DurableObject } from "cloudflare:workers";
-import { MarketplaceStore, handle, type MarketCall, type MarketResult, type RoleRow } from "./marketplace/store";
+import { MarketplaceStore, handle, type Caller, type MarketCall, type MarketResult, type RoleRow } from "./marketplace/store";
 import { findPlayer, gamertagOf, sameGamertag, type XboxPlayer } from "./xbox-profiles";
 import { signText } from "./marketplace/signing";
 import { MarketplaceSnapshots } from "./marketplace/snapshots";
@@ -20,6 +20,7 @@ import { LoginRewards, type LoginReward } from "./login-rewards";
 import { admitSetup } from "./setups/policy";
 import { SETUP_WRITE_WINDOW_MS, Setups, handleSetup, type PublicSetup, type SetupCall, type SetupError, type SetupSummary } from "./setups/store";
 import { ProfileStore, handleProfile, type ProfileCall, type ProfileResult } from "./profiles/store";
+import { clientSkin } from "./profiles/policy";
 import { count } from "./metrics";
 import { IssuerUnavailable, encodeBase64Url, identityUuid, issuerKeys, verifyProof, verifyReleaseProof } from "./identity";
 import {
@@ -139,7 +140,7 @@ export class Hub extends DurableObject<Env> {
       new Set((env.OWNER_EMAILS ?? "").split(",").map(email => email.trim().toLowerCase()).filter(Boolean))));
     // Only a real boolean opts everyone in; the string "false" is truthy.
     const publicByDefault = env.PUBLIC_PROFILES_BY_DEFAULT === true;
-    this.profiles = new ProfileStore(ctx.storage.sql, this.market, {
+    this.profiles = new ProfileStore(ctx.storage, this.market, {
       owned: xuid => xuid ? this.ownedCosmeticIds(xuid) : new Set(),
       // Slot by slot, so losing one item doesn't undress the rest.
       admit: (owned, slots) => Object.assign({}, ...Object.entries(slots).map(([slot, item]) =>
@@ -497,6 +498,7 @@ export class Hub extends DurableObject<Env> {
       case "malformed":
         return this.close(ws, Close.invalidPayload, "malformed message");
       case "invalid":
+        if (decoded.skin && attachment.stage === "ready") return this.onProfileSkin(ws, attachment, null);
         return this.close(ws, Close.policyViolation, "invalid message");
     }
     const msg: ClientMessage = decoded.message;
@@ -527,6 +529,7 @@ export class Hub extends DurableObject<Env> {
         if (msg.type === "visibility") return this.onVisibility(ws, attachment, msg.visible);
         if (msg.type === "lookup") return this.onLookup(ws, attachment, msg, now);
         if (msg.type === "loadout") return this.onLoadout(ws, attachment, msg);
+        if (msg.type === "profile_skin") return this.onProfileSkin(ws, attachment, msg);
         if (msg.type === "emote_state") return this.onEmoteState(ws, attachment, msg, now);
         if (msg.type === "setup_save" || msg.type === "setup_delete" || msg.type === "setup_list") {
           return this.onSetup(ws, attachment, msg, now);
@@ -632,6 +635,28 @@ export class Hub extends DurableObject<Env> {
     if (latest && compareReleases(latest.version, latest.build, pending.clientVersion, pending.clientBuild) > 0) {
       send(ws, { type: "release", ...latest });
     }
+  }
+
+  /** Syncs a visible socket's own skin. Invalid content is recoverable, including an oversized base64 field. */
+  private async onProfileSkin(ws: WebSocket, state: Ready, msg: Extract<ClientMessage, { type: "profile_skin" }> | null): Promise<void> {
+    if (!state.visible) return;
+    const target = this.profiles.skinTarget(state.xuid);
+    if (!target) return;
+    const bytes = msg && await clientSkin(msg.png_base64);
+    if (!bytes) return send(ws, { type: "error", code: "invalid_skin" });
+    const hash = await sha256(bytes);
+    const visible = () => {
+      const current = this.sessions.get(ws);
+      return ws.readyState === WebSocket.OPEN && current?.stage === "ready" && current.xuid === state.xuid && current.visible;
+    };
+    await this.profiles.syncSkin(target.id, state.xuid, hash, msg.slim, Date.now(), { socket: ws, visible }, async () => {
+      try {
+        await this.env.MOD_FILES.put(`skins/${hash}`, bytes, { httpMetadata: { contentType: "image/png" } });
+      } catch {
+        return false;
+      }
+      return true;
+    });
   }
 
   /** Uses only the signed game identity for setup changes and the private list returned on success. */
@@ -1093,6 +1118,12 @@ export class Hub extends DurableObject<Env> {
     }
     return null;
   }
+
+  /** Checks the live public page before the Worker streams a skin. */
+  skinPublic(hash: string): boolean { return this.profiles.skinPublic(hash); }
+
+  /** Checks the editor's session and current digest without loading the cosmetics catalog. */
+  ownsSkin(caller: Caller, hash: string): boolean { return this.profiles.ownsSkin(caller, hash, Date.now()); }
 
   /** Answers one profile request against the current catalog. */
   async profile(call: ProfileCall): Promise<ProfileResult> {

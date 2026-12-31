@@ -22,9 +22,9 @@ const OAUTH_COOKIE = "cinnabar_oauth";
 const SIGNATURE_HEADER = "X-Cinnabar-Signature";
 const CSRF_HEADER = "X-Cinnabar-CSRF";
 const MAX_JSON_BYTES = 64 * 1024;
-const SHA256 = /^[0-9a-f]{64}$/;
+export const SHA256 = /^[0-9a-f]{64}$/;
 /** Keeps stored images inert even if a browser is tricked into rendering one as a document. */
-const IMAGE_CSP = "default-src 'none'; sandbox";
+export const IMAGE_CSP = "default-src 'none'; sandbox";
 const REVALIDATE = "public, max-age=0, must-revalidate";
 
 export type Ctx = Context<{ Bindings: Env }>;
@@ -85,7 +85,7 @@ async function publicFile(c: Ctx, request: MarketCall): Promise<boolean> {
 }
 
 /** Streams a stored object with `headers`, or Hono's 404 when it's missing. */
-async function stream(c: Ctx, key: string, headers: Record<string, string>): Promise<Response> {
+export async function stream(c: Ctx, key: string, headers: Record<string, string>): Promise<Response> {
   const object = await c.env.MOD_FILES.get(key);
   return object ? c.body(object.body, 200, headers) : c.notFound();
 }

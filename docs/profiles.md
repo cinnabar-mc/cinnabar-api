@@ -26,22 +26,26 @@ delete its profile but not the reports about it.
 
 ## Routes
 
-All bodies are JSON. Writes need the session cookie, the website `Origin` and `X-Cinnabar-CSRF`.
+Bodies are JSON except for skin PNGs. Writes need the session cookie, the website `Origin` and `X-Cinnabar-CSRF`.
 
 | Route | Caller | Result |
 | --- | --- | --- |
 | `GET /v1/profiles/:handle` | anyone | `PublicProfile`, never cached |
+| `GET /v1/profiles/skins/:sha256` | anyone | PNG while a public character displays it |
 | `POST /v1/profiles/:handle/reports` | signed in | `{reason, details}`, see [Reports](#reports) |
 | `GET /v1/me/profile` | owner | saved profile, exact public view, badges, wearable items and editor options |
 | `POST /v1/me/profile` | owner | replaces the profile with a `ProfileEdit` |
 | `POST /v1/me/profile/username` | owner | `{username}` claims or changes the handle |
 | `POST /v1/me/profile/delete` | owner | erases the profile |
+| `POST /v1/me/profile/skin?slim=true` | owner | raw `image/png` body, returns the updated editor |
+| `POST /v1/me/profile/skin/delete` | owner | removes the skin and returns the updated editor |
+| `GET /v1/me/profile/skin/:sha256` | owner | private preview of the current skin |
 | `GET /v1/staff/profiles/reports` | moderator | 200 reports, open first; follow the `Link` header's `next` for more |
 | `POST /v1/staff/profiles/reports/:id/resolve` | moderator | `{note}`; 409 once resolved |
 | `POST /v1/staff/profiles/hide` | moderator | `{id, hidden, reason, player_reason?}`, see [Moderation](#moderation) |
 
-Private, hidden, suspended, reserved and unused handles all answer the same 404. An account can save or delete its profile
-20 times per ten minutes in total, and try five usernames per ten minutes. `schema/v1.json` defines `PublicProfile`,
+Private, hidden, suspended, reserved and unused handles all answer the same 404. Profile saves, deletions and skin changes
+share a limit of 20 edits per account per ten minutes. Players can try five usernames per ten minutes. `schema/v1.json` defines `PublicProfile`,
 `ProfileEdit` and every choice and limit; the editor receives them as `options`.
 
 ## Content
@@ -54,6 +58,28 @@ Private, hidden, suspended, reserved and unused handles all answer the same 404.
 - `character` is the outfit last worn in game on the linked Xbox account while presence was visible. It is stored only
   for players who saved a profile with that section on. Unlinking Xbox clears the stored outfit.
 - A hidden section is left out of the public body.
+
+## Skins
+
+Upload a still PNG of 64×64, 64×32 or 128×128 pixels, up to 64 KiB. Set `slim` to `true` or `1` for slim arms.
+Use `false`, `0` or omit it for classic arms. Invalid input returns 400 and oversized uploads return 413.
+Completing an upload rechecks the session and account permissions after storing the PNG. If those checks pass, the
+API returns 409 when a newer upload or removal superseded the admission.
+Suspended players can remove their skin.
+
+The editor returns `skin: null` or a `ProfileEditorSkin` with a private `url`, `slim` and `source` (`upload` or `client`).
+Public profiles include only `skin: {url, slim}` when the character is shown and has a skin. Both URLs require a fresh
+access check on each request. The public URL supports anonymous cross-origin canvas reads and returns 404 when the
+last public character using that digest disappears.
+
+Visible game clients can send `{"type":"profile_skin","png_base64":"…","slim":false}` with standard base64
+(up to 14,000 characters, 10 KiB decoded). The linked account must be active with a saved profile showing the character
+section, even for a private preview. Invalid skins return `{"type":"error","code":"invalid_skin"}` without disconnecting.
+Ineligible, unchanged and rate-limited updates are silent.
+
+A website upload takes priority until removed. Hiding the character section or unlinking Xbox clears a synced skin
+and keeps a website upload. Removing a skin or deleting the profile removes the account's reference. Shared PNG
+bytes can remain in object storage after removal or after an upload is superseded before it can update the profile.
 
 ## Badges
 

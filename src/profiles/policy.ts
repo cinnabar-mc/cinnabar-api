@@ -1,8 +1,91 @@
 import schema from "../../schema/v1.json";
+import { pngError } from "../marketplace/icon";
 import { clip, trimmed } from "../marketplace/policy";
 import { validatorFor } from "../protocol";
 
 const { $defs } = schema;
+export const MAX_SKIN_BYTES = 64 * 1024;
+export const MAX_WS_SKIN_BYTES = 10 * 1024;
+export const MAX_WS_SKIN_BASE64 = $defs.ProfileSkin.properties.png_base64.maxLength;
+
+/** The byte width of each scanline, including its filter, in PNG storage order. */
+function pngScanlines(bytes: Uint8Array, width: number, height: number): number[] {
+  const channels = [1, 0, 3, 1, 2, 0, 4];
+  const bits = bytes[24]! * channels[bytes[25]!]!;
+  const passes = bytes[28] === 0 ? [[0, 0, 1, 1]] as const
+    : [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]] as const;
+  const lines: number[] = [];
+  for (const [startX, startY, stepX, stepY] of passes) {
+    const columns = Math.ceil((width - startX) / stepX);
+    if (columns <= 0) continue;
+    const line = 1 + Math.ceil(columns * bits / 8);
+    for (let y = startY; y < height; y += stepY) lines.push(line);
+  }
+  return lines;
+}
+
+/** After framing validation, inflates the joined IDAT stream within the scanline budget and checks each filter. */
+async function validPixels(bytes: Uint8Array, view: DataView, lines: number[]): Promise<boolean> {
+  const compressed = new Uint8Array(bytes.length);
+  let size = 0;
+  for (let offset = 33; offset < bytes.length;) {
+    const length = view.getUint32(offset), data = offset + 8;
+    if (view.getUint32(offset + 4) === 0x49444154) { // IDAT
+      compressed.set(bytes.subarray(data, data + length), size);
+      size += length;
+    }
+    offset = data + length + 4;
+  }
+
+  const pixels = new Uint8Array(lines.reduce((total, line) => total + line, 0));
+  const reader = new Blob([compressed.subarray(0, size)]).stream().pipeThrough(new DecompressionStream("deflate")).getReader();
+  let offset = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (offset + value.length > pixels.length) {
+        await reader.cancel();
+        return false;
+      }
+      pixels.set(value, offset);
+      offset += value.length;
+    }
+  } catch {
+    return false;
+  }
+  if (offset !== pixels.length) return false;
+  offset = 0;
+  for (const line of lines) {
+    if (pixels[offset]! > 4) return false;
+    offset += line;
+  }
+  return true;
+}
+
+/** Accepts a bounded still PNG in a supported player texture layout. */
+export async function skinError(bytes: Uint8Array): Promise<string | null> {
+  if (!bytes.length || bytes.length > MAX_SKIN_BYTES) return "Choose a skin PNG up to 64 KiB.";
+  const error = pngError(bytes, "The skin", 128, false);
+  if (error) return error;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = view.getUint32(16), height = view.getUint32(20);
+  if (!((width === 64 && (height === 64 || height === 32)) || (width === 128 && height === 128))) {
+    return "Use a 64x64, 64x32 or 128x128 skin.";
+  }
+  return await validPixels(bytes, view, pngScanlines(bytes, width, height)) ? null : "The skin has invalid PNG image data.";
+}
+
+/** Decodes canonical standard base64, rejecting whitespace, bad padding and oversized or invalid skins. */
+export async function clientSkin(encoded: string): Promise<Uint8Array | null> {
+  if (encoded.length > MAX_WS_SKIN_BASE64) return null;
+  let raw: string;
+  try { raw = atob(encoded); } catch { return null; }
+  if (raw.length > MAX_WS_SKIN_BYTES || btoa(raw) !== encoded) return null;
+  const bytes = Uint8Array.from(raw, c => c.charCodeAt(0));
+  return await skinError(bytes) ? null : bytes;
+}
+
 // TypeScript reads a JSON enum as plain strings, so these lists supply the types and a test holds them to the schema.
 /** Shown in this order. */
 export const BADGES = ["developer", "contributor", "partner", "verified_creator", "early_adopter"] as const;

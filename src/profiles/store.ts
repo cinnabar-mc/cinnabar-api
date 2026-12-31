@@ -10,6 +10,12 @@ const MAX_REPORTS_PER_DAY = 10;
 const REPORT_PAGE = 200;
 type Slots = Record<string, string | null>;
 type Owned = ReadonlySet<string>;
+type SkinRow = { sha256: string; slim: number; source_xuid: string | null };
+type SkinEdit = "admit" | "delete" | { sha256: string; slim: boolean; token: string };
+type SkinSender = { socket: WebSocket; visible: () => boolean };
+
+/** Durable admission for the latest in-flight upload, independently of the selected skin. */
+const skinUploadKey = (id: string) => `profile_skin_upload:${id}`;
 
 /** What the Hub knows about an account's cosmetics. A null XUID is an account with no linked Xbox. */
 export interface Wardrobe {
@@ -47,9 +53,14 @@ export type ProfileResult = MarketResult & { renamed?: boolean; next?: string };
 export class ProfileStore {
   /** Handles linked from in-game player lists by XUID, kept until a profile or identity changes so lookups read no storage. */
   private listed?: { identities: number; handles: Map<string, string> };
+  /** A later edit or unlink invalidates a client write while its object is in flight. */
+  private readonly syncing = new Map<string, { hash: string; slim: boolean; senders: Map<WebSocket, () => boolean> }>();
+  private readonly sql: SqlStorage;
 
-  constructor(private readonly sql: SqlStorage, private readonly market: MarketplaceStore, private readonly wardrobe: Wardrobe,
-    private readonly publicByDefault: boolean) {}
+  constructor(private readonly storage: Pick<DurableObjectStorage, "sql" | "kv">, private readonly market: MarketplaceStore, private readonly wardrobe: Wardrobe,
+    private readonly publicByDefault: boolean) {
+    this.sql = storage.sql;
+  }
 
   private row(accountId: string): ProfileRow | undefined {
     return this.sql.exec<ProfileRow>("SELECT * FROM profiles WHERE account_id = ?", accountId).toArray()[0];
@@ -129,12 +140,13 @@ export class ProfileStore {
    * The public body, leaving out every section its owner hides and every cosmetic they may no longer wear, or null
    * without a public page. `known` carries what the caller has already read.
    */
-  private view(subject: Subject, known?: { owned: Owned; badges: Badge[] }) {
+  private view(subject: Subject, known?: { owned: Owned; badges: Badge[]; skin: SkinRow | undefined }) {
     const page = this.shown(subject);
     if (!page) return null;
     const { handle, profile } = page, shown = sections(profile), { xuid } = subject;
     const owned = known?.owned ?? (shown.has("character") || shown.has("showcase") ? this.wardrobe.owned(xuid) : new Set<string>());
     const wearable = shown.has("showcase") ? new Set(this.wardrobe.wearable(owned)) : null;
+    const skin = shown.has("character") && (known ? known.skin : this.skin(subject.id));
     return {
       id: subject.id, handle, bio: profile.bio, banner: profile.banner, color: profile.color,
       ...(shown.has("member_since") ? { member_since: new Date(subject.created_at).toISOString().slice(0, 10) } : {}),
@@ -142,6 +154,7 @@ export class ProfileStore {
       ...(shown.has("character") ? {
         character: xuid && xuid === profile.outfit_xuid ? this.wardrobe.admit(owned, JSON.parse(profile.outfit) as Slots) : {},
       } : {}),
+      ...(skin ? { skin: { url: `/v1/profiles/skins/${skin.sha256}`, slim: !!skin.slim } } : {}),
       ...(wearable ? { showcase: (JSON.parse(profile.showcase) as string[]).filter(item => wearable.has(item)) } : {}),
     };
   }
@@ -161,6 +174,103 @@ export class ProfileStore {
   /** Erases the character snapshot when the Xbox account that supplied it is unlinked. */
   clearOutfit(accountId: string): void {
     this.sql.exec("UPDATE profiles SET outfit = '{}', outfit_xuid = NULL WHERE account_id = ?", accountId);
+    this.syncing.delete(accountId);
+    this.sql.exec("DELETE FROM profile_skins WHERE account_id = ? AND source_xuid IS NOT NULL", accountId);
+  }
+
+  /** The editor's current skin, independent of publication. */
+  private skin(id: string): SkinRow | undefined {
+    return this.sql.exec<SkinRow>("SELECT sha256, slim, source_xuid FROM profile_skins WHERE account_id = ?", id).toArray()[0];
+  }
+
+  /** A shared digest is public while at least one eligible page displays it. */
+  skinPublic(hash: string): boolean {
+    const rows = this.sql.exec<{ username: string | null; visible: string }>(`SELECT a.username, p.visible
+      FROM profile_skins s JOIN accounts a ON a.id = s.account_id JOIN profiles p ON p.account_id = s.account_id
+      LEFT JOIN profile_blocks b ON b.account_id = s.account_id
+      WHERE s.sha256 = ? AND p.published = 1 AND a.suspended = 0 AND b.account_id IS NULL`, hash);
+    for (const row of rows) {
+      if (validUsername(row.username) && sections(row).has("character")) return true;
+    }
+    return false;
+  }
+
+  /** Private URLs authorize only the signed-in owner's current digest. */
+  ownsSkin(caller: Caller, hash: string, now: number): boolean {
+    const session = this.market.session(caller, now);
+    return !!session && this.skin(session.account.id)?.sha256 === hash;
+  }
+
+  /** Points the profile at a successfully stored object, retaining the source for unlink and manual priority. */
+  private recordSkin(id: string, hash: string, slim: boolean, xuid: string | null, now: number): void {
+    this.syncing.delete(id);
+    this.sql.exec("INSERT OR REPLACE INTO profile_skins (account_id, sha256, slim, source_xuid, updated_at) VALUES (?, ?, ?, ?, ?)",
+      id, hash, Number(slim), xuid, now);
+  }
+
+  /** Forgets the account's reference without deleting bytes another profile may use. */
+  private deleteSkin(id: string): void {
+    this.syncing.delete(id);
+    this.storage.kv.delete(skinUploadKey(id));
+    this.sql.exec("DELETE FROM profile_skins WHERE account_id = ?", id);
+  }
+
+  /** Charge before storage, then recheck the writer and in-flight token after upload. A suspended owner can still remove the skin. */
+  editSkin(caller: Caller, edit: SkinEdit, now: number): MarketResult {
+    const session = this.market.writer(caller, now);
+    if ("status" in session) return session;
+    const { id, suspended } = session.account;
+    if (suspended && edit !== "delete") return SUSPENDED;
+    if (typeof edit === "string" && !this.admitEdit(id, now)) return TOO_MANY_EDITS;
+    if (edit === "admit") {
+      const token = crypto.randomUUID();
+      this.syncing.delete(id);
+      this.storage.kv.put(skinUploadKey(id), token);
+      return ok({ token });
+    }
+    if (edit === "delete") this.deleteSkin(id);
+    else {
+      const key = skinUploadKey(id);
+      if (this.storage.kv.get(key) !== edit.token) return { status: 409, body: { error: "Skin upload did not finish. Try again." } };
+      this.recordSkin(id, edit.sha256, edit.slim, null, now);
+      this.storage.kv.delete(key);
+    }
+    return this.mine(caller, now);
+  }
+
+  /** Only linked, active players with a saved character section and no website override accept game skins. */
+  skinTarget(xuid: string) {
+    const row = this.sql.exec<{ id: string; visible: string; sha256: string | null; slim: number | null }>(
+      `SELECT a.id, p.visible, s.sha256, s.slim FROM xbox_links x JOIN accounts a ON a.id = x.account_id
+       JOIN profiles p ON p.account_id = a.id LEFT JOIN profile_skins s ON s.account_id = a.id
+       WHERE x.xuid = ? AND a.suspended = 0 AND (s.account_id IS NULL OR s.source_xuid IS NOT NULL)`, xuid).toArray()[0];
+    return row && sections(row).has("character") ? row : null;
+  }
+
+  /** Share one storage write per pending skin and require a submitting socket to still be visible when it completes. */
+  async syncSkin(id: string, xuid: string, hash: string, slim: boolean, now: number, sender: SkinSender,
+    put: () => Promise<boolean>): Promise<void> {
+    const target = this.skinTarget(xuid), pending = this.syncing.get(id);
+    if (target?.id !== id || !sender.visible()) return;
+    if (pending?.hash === hash && pending.slim === slim) {
+      pending.senders.set(sender.socket, sender.visible);
+      return;
+    }
+    if (target.sha256 === hash && !!target.slim === slim) {
+      this.syncing.delete(id);
+      return;
+    }
+    if (!this.admitEdit(id, now, Math.floor(MAX_EDITS / 2))) return;
+    const update = { hash, slim, senders: new Map([[sender.socket, sender.visible]]) };
+    this.syncing.set(id, update);
+    try {
+      if (await put() && this.syncing.get(id) === update && this.skinTarget(xuid)?.id === id
+        && [...update.senders.values()].some(visible => visible())) {
+        this.recordSkin(id, hash, slim, xuid, now);
+      }
+    } finally {
+      if (this.syncing.get(id) === update) this.syncing.delete(id);
+    }
   }
 
   /** The public page of a handle. */
@@ -179,16 +289,18 @@ export class ProfileStore {
       showcase: JSON.parse(preference.showcase) as string[], visible: [...sections(preference)] } : NEW_PROFILE;
     const owned = this.wardrobe.owned(subject.xuid), badges = this.badges(subject, session.account);
     const changeAt = this.market.usernameChangeAt(id, now);
+    const skin = this.skin(id);
     return ok({ handle: username, handle_allowed: validUsername(username), handle_change_at: changeAt === null ? null : new Date(changeAt).toISOString(),
-      saved: subject.account_id !== null, profile, public: this.view(subject, { owned, badges }),
+      saved: subject.account_id !== null, profile, public: this.view(subject, { owned, badges, skin }),
+      skin: skin ? { url: `/v1/me/profile/skin/${skin.sha256}`, slim: !!skin.slim, source: skin.source_xuid ? "client" : "upload" } : null,
       hidden_reason: subject.hidden ? subject.player_reason ?? HIDDEN_BY_STAFF : null,
       xbox_linked: !!subject.xuid, badges, wearable: this.wardrobe.wearable(owned), options: PROFILE_OPTIONS });
   }
 
   /** Spends one of the account's edits, shared by saving and deleting. */
-  private admitEdit(accountId: string, now: number): boolean {
+  private admitEdit(accountId: string, now: number, limit = MAX_EDITS): boolean {
     this.sql.exec("DELETE FROM profile_edits WHERE at <= ?", now - EDIT_WINDOW_MS);
-    if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM profile_edits WHERE account_id = ?", accountId).one().n >= MAX_EDITS) return false;
+    if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM profile_edits WHERE account_id = ?", accountId).one().n >= limit) return false;
     this.sql.exec("INSERT INTO profile_edits (account_id, at) VALUES (?, ?)", accountId, now);
     return true;
   }
@@ -238,6 +350,7 @@ export class ProfileStore {
     const { id, suspended } = session.account;
     if (!this.admitEdit(id, now)) return TOO_MANY_EDITS;
     this.sql.exec("DELETE FROM profiles WHERE account_id = ?", id);
+    this.deleteSkin(id);
     this.sql.exec("INSERT OR IGNORE INTO profile_deletions (account_id) VALUES (?)", id);
     this.listed = undefined;
     if (!suspended) {
@@ -334,7 +447,7 @@ export class ProfileStore {
   }
 }
 
-const sections = (profile: ProfileRow): Set<Section> => new Set(JSON.parse(profile.visible) as Section[]);
+const sections = (profile: Pick<ProfileRow, "visible">): Set<Section> => new Set(JSON.parse(profile.visible) as Section[]);
 
 /** A bounded staff note, or the refusal for one that is malformed or `missing`. */
 export const staffNote = (value: unknown, missing: string): string | MarketResult =>
@@ -342,6 +455,7 @@ export const staffNote = (value: unknown, missing: string): string | MarketResul
 
 /** One profile request from the Worker, carrying the caller's session hash and CSRF header. */
 export type ProfileCall = Caller & (
+  | { op: "skin"; edit: SkinEdit }
   | { op: "read"; handle: string } | { op: "mine" } | { op: "save"; body: unknown } | { op: "rename"; body: unknown } | { op: "remove" }
   | { op: "report"; handle: string; body: unknown } | { op: "reports"; after?: string } | { op: "resolve"; id: number; body: unknown }
   | { op: "hide"; body: unknown }
@@ -352,6 +466,7 @@ export function handleProfile(store: ProfileStore, call: ProfileCall, now: numbe
   switch (call.op) {
     case "read": return store.read(call.handle);
     case "mine": return store.mine(call, now);
+    case "skin": return store.editSkin(call, call.edit, now);
     case "save": return store.save(call, call.body, now);
     case "rename": return store.rename(call, call.body, now);
     case "remove": return store.remove(call, now);
