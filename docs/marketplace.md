@@ -308,7 +308,7 @@ With the `MARKETPLACE_DISCORD_WEBHOOK` secret set, the API posts an embed for ea
 the Official Mod's) and each pulled version, once the public snapshots are written. It sends one request and doesn't retry.
 
 Submissions, rejections, change requests, reports and reviewers are never posted, and nothing is posted for a hidden listing or a
-suspended creator. A pull shows the reason staff gave. Creator text is escaped, so it can't format, link or mention.
+suspended creator. A pull shows the reason staff gave. Creator text is escaped, so it can't link, mention or format, apart from bullet lists in release notes.
 
 ## Official Mod publication and shipped clients
 

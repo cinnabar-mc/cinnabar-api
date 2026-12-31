@@ -814,16 +814,16 @@ export class MarketplaceStore {
     return true;
   }
 
-  /** What to announce about a version just published or pulled, or null while its listing is hidden. */
-  announcement(id: number): Announcement | null {
+  /** What to announce about a version, or null if its listing is hidden or it was pulled before its publication was announced. */
+  announcement(id: number, event: "published" | "pulled"): Announcement | null {
     const v = this.versionRow(id)!, p = this.pipeline(id)!;
-    if (this.listing(v.slug)!.hidden || this.account(v.creator)?.suspended) return null;
+    if ((event === "published" && v.pulled) || this.listing(v.slug)!.hidden || this.account(v.creator)?.suspended) return null;
     const { name, summary, category, notes } = snapshotOf(p);
     const icon = (JSON.parse(p.media) as MediaFile[]).find(item => item.role === "icon")?.sha256;
     const previous = this.sql.exec<{ version: string }>(`SELECT version FROM mod_versions
       WHERE slug = ? AND status = 'approved' AND id != ? ORDER BY decided_at DESC, id DESC LIMIT 1`, v.slug, id).toArray()[0];
     return { slug: v.slug, name, summary, category, creator: this.name(v.creator), version: v.version, notes,
-      previous: previous?.version ?? null, pulled: v.pulled ? v.pull_reason : null,
+      previous: previous?.version ?? null, pulled: event === "pulled" ? v.pull_reason : null,
       icon: icon && this.mediaAllowed(icon) ? icon : null, listed: !!this.liveVersion(v.slug) };
   }
 

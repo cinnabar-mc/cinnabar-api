@@ -71,8 +71,33 @@ it("still approves a mod when Discord fails", async () => {
   expect(posts).toHaveLength(1);
 });
 
+it("announces a publication the cron recovers", async () => {
+  const id = await submit("recovered-mod", "1.0.0"), key = `mods/${await sha256(component([]))}`;
+  await env.MOD_FILES.delete(key);
+  expect((await market({ op: "decide", ...staff, id, body: { decision: "approve" } })).status).toBe(503);
+  expect(posts).toEqual([]);
+  await env.MOD_FILES.put(key, component([]));
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() + 3_600_000);
+  await hub().recoverModPublications();
+  expect(posts.map(post => post.embeds[0]!.author.name)).toEqual(["New mod"]);
+});
+
+it("posts only the pull when a version is pulled while it is being published", async () => {
+  const id = await submit("raced-mod", "1.0.0");
+  const put = env.API_CACHE.put.bind(env.API_CACHE);
+  let pull: Promise<MarketResult> | undefined;
+  vi.spyOn(env.API_CACHE, "put").mockImplementation(((...args: Parameters<typeof put>) => {
+    pull ??= market({ op: "pull", ...staff, id, body: { reason: "Broken." } });
+    return new Promise(resolve => setTimeout(resolve, 50)).then(() => put(...args));
+  }) as typeof put);
+  await approve(id);
+  expect((await pull!).status).toBe(200);
+  expect(posts.map(post => post.embeds[0]!.author.name)).toEqual(["Version pulled"]);
+});
+
 it("doesn't announce rejected versions or hidden mods", async () => {
   await market({ op: "decide", ...staff, id: await submit("rejected-mod", "1.0.0"), body: { decision: "reject", note: "No." } });
+  expect(posts).toEqual([]);
   const hidden = await submit("hidden-mod", "1.0.0");
   await approve(hidden);
   posts = [];
