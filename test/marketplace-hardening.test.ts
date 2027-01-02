@@ -133,20 +133,22 @@ describe("staff authority", () => {
     expect((await hide(admin, false)).status).toBe(200);
   });
 
-  it("needs a recent sign-in to approve, pull and suspend, but not to reject or hide", async () => {
+  it("needs a recent sign-in to pull and suspend, but not to approve, reject or hide", async () => {
     const owner = await person(OWNER), admin = await staff(owner, "admin"), creator = await person();
     const live = await submit(creator, "fresh-sign-in", "1.0.0"), next = await submit(creator, "fresh-sign-in", "1.1.0");
+    const rejected = await submit(creator, "fresh-sign-in", "1.2.0");
     expect((await approve(admin, live.id)).status).toBe(200);
     const suspend = () => admin.post("/staff/people/suspend", { account_id: creator.id, suspended: false, reason: "Fixture" });
     const pull = () => admin.post(`/staff/versions/${live.id}/pull`, { reason: "Fixture" });
     await admin.age();
-    for (const attempt of [() => approve(admin, next.id), pull, suspend]) {
+    for (const attempt of [pull, suspend]) {
       const refused = await attempt();
       expect(refused.status).toBe(401);
       expect((await refused.json() as { error: string }).error).toMatch(/sign out and sign in again/);
     }
-    expect(await (await admin.get(`/staff/versions/${next.id}`)).json()).toMatchObject({ status: "submitted", approvals: [] });
-    expect((await admin.post(`/staff/versions/${next.id}/decision`, { decision: "reject", note: "Fixture" })).status).toBe(200);
+    expect((await approve(admin, next.id)).status).toBe(200);
+    expect(await (await admin.get(`/staff/versions/${next.id}`)).json()).toMatchObject({ status: "approved" });
+    expect((await admin.post(`/staff/versions/${rejected.id}/decision`, { decision: "reject", note: "Fixture" })).status).toBe(200);
     expect((await admin.post("/staff/mods/fresh-sign-in/hide", { hidden: true, reason: "Fixture" })).status).toBe(200);
     // A moderator learns they lack the authority, not that their sign-in is old.
     const moderator = await staff(owner, "moderator");

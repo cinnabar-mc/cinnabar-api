@@ -1101,7 +1101,7 @@ export class MarketplaceStore {
     return v ? ok(this.versionView(v)) : fail(404, "No such version.");
   }
 
-  /** Records an approval, rejection or change request; approvals publish once the reach's rule is met. */
+  /** Records an approval, rejection or change request with an optional note; approvals publish once the reach's rule is met. */
   decide(caller: Caller, id: number, input: unknown, now: number): MarketResult {
     const staff = this.staff(caller, now, true);
     if ("status" in staff) return staff;
@@ -1116,8 +1116,6 @@ export class MarketplaceStore {
     if (body.decision === "approve") {
       const allowed = canApprove(staff, state);
       if (!allowed.ok) return fail(403, allowed.reason);
-      const stale = staleSignIn(staff, "approving mods", now);
-      if (stale) return stale;
       if (this.account(v.creator)?.suspended || this.listing(v.slug)?.hidden) return fail(409, "Restore the creator and listing before approving.");
       const admin = atLeast(staff, "admin");
       this.sql.exec("INSERT INTO mod_approvals (version_id, account_id, admin, at) VALUES (?, ?, ?, ?)", v.id, staff.id, admin ? 1 : 0, now);
@@ -1133,7 +1131,6 @@ export class MarketplaceStore {
     if (body.decision !== "reject" && body.decision !== "changes") return fail(400, "Unknown decision.");
     const allowed = canReview(staff, state);
     if (!allowed.ok) return fail(403, allowed.reason);
-    if (!note) return fail(400, "Tell the creator why.");
     const status = body.decision === "reject" ? "rejected" : "changes";
     this.sql.exec("UPDATE mod_versions SET status = ?, decided_at = ?, note = ? WHERE id = ?", status, now, note, v.id);
     this.log(staff.id, status === "rejected" ? "rejected" : "requested changes", target, note, now);
