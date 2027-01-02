@@ -261,8 +261,9 @@ POST takes a reason, an optional `kind` (`contributor` by default or `partner`),
 Writes require CSRF and a sign-in within ten minutes. Both audit views restrict these changes to admins and owners.
 
 Any staff member can hide a listing, but only admins can hide the Official Mod or restore a listing.
-Approving, pulling and suspending need a sign-in from the last ten minutes, like role changes; an older
-one gets a 401 asking the person to sign in again. `GET /v1/staff/people` includes emails only for admins. The hide route's
+Pulling and suspending need a sign-in from the last ten minutes, like role changes; an older
+one gets a 401 asking the person to sign in again. Approving, rejecting and requesting changes work from any
+live session, and their `note` to the creator is optional. `GET /v1/staff/people` includes emails only for admins. The hide route's
 `hidden` field and the suspend route's `suspended` field must be booleans; anything
 else is a 422 and changes nothing. Role and suspension requests from callers who can't
 make them are refused with 403 before the account ID is looked up, so they reveal

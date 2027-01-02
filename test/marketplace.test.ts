@@ -346,13 +346,25 @@ describe("submission, review and delivery", () => {
     expect(((await (await api("/mods/party-sync")).json()) as { reviewed_by: string }).reviewed_by).toBe("ModOne, AdminOne");
   });
 
+  it.each([["reject", "rejected"], ["changes", "changes"]])("records a %s decision without a note", async (decision, status) => {
+    const owner = await signIn(OWNER, "OreKeeper");
+    const creator = await signIn("2535400000004101", "NoteFree");
+    for (const [index, note] of [undefined, "", "  "].entries()) {
+      const { id } = await (await submit(creator, `${decision}-no-note-${index}`, "0.1.0", { hud: true })).json() as { id: string };
+      const decided = await owner.post(`/staff/versions/${id}/decision`, { decision, note });
+      expect(decided.status).toBe(200);
+      expect(await decided.json()).toMatchObject({ status, note: "" });
+    }
+    const mine = await (await creator.get("/me/mods")).json() as { slug: string; status: string; note: string }[];
+    expect(mine.filter((mod) => mod.slug.startsWith(`${decision}-no-note-`)).map(({ status, note }) => ({ status, note }))).toEqual(Array(3).fill({ status, note: "" }));
+  });
+
   it("sends rejections and change requests back with a note, and limits reports", async () => {
     const owner = await signIn(OWNER, "OreKeeper");
     const creator = await signIn("2535400000004001", "GhastlyGus");
     const moderator = await signIn("2535400000004002", "ModThree");
     await promote(owner, "ModThree", "moderator");
     const { id } = await (await submit(creator, "ore-glow", "0.1.0", { block_highlights: true, render_through_walls: true })).json() as { id: string };
-    expect((await moderator.post(`/staff/versions/${id}/decision`, { decision: "reject" })).status).toBe(400);
     const rejected = await moderator.post(`/staff/versions/${id}/decision`, { decision: "reject", note: "Shows ores through walls." });
     expect(((await rejected.json()) as { status: string }).status).toBe("rejected");
     const mine = await (await creator.get("/me/mods")).json() as { slug: string; status: string; note: string }[];
